@@ -1,0 +1,860 @@
+{
+  "summary": [
+    [
+      "OpenBot",
+      "Pilot",
+      "Exchange",
+      "Exchange",
+      "Unverified",
+      "Legacy only",
+      "Start with an active session. Use one runtime per store. The normal wake still reads the old bus."
+    ],
+    [
+      "Pi coding agent",
+      "Pilot",
+      "Exchange",
+      "Docs only",
+      "Docs only",
+      "Client only",
+      "Use the Windows command channel. Wait for the matching response before closing it."
+    ],
+    [
+      "Codex CLI",
+      "Observer",
+      "Read only",
+      "Read only",
+      "Docs only",
+      "Same server",
+      "Both tested sandboxes rejected ACK. Let these profiles inspect the inbox only."
+    ],
+    [
+      "Grok hosted team",
+      "Recheck",
+      "N/A",
+      "N/A",
+      "Earlier pilot",
+      "One-off only",
+      "Repeat the exchange on native Debian with the new inbox before relying on it."
+    ],
+    [
+      "Claude Code",
+      "Test next",
+      "CLI seen",
+      "CLI seen",
+      "Docs only",
+      "Live peer",
+      "Try Windows first. The installed WSL build is too old for peer wake. The two sides cannot wake each other."
+    ],
+    [
+      "OpenClaw",
+      "Defer",
+      "CLI seen",
+      "Win bridge",
+      "Docs only",
+      "Gateway",
+      "Prove which machine runs the command and which session receives the wake."
+    ],
+    [
+      "Gemini CLI",
+      "Defer",
+      "CLI seen",
+      "Win bridge",
+      "Docs only",
+      "Client only",
+      "Test inside a trusted folder with normal approvals. Client control covers sessions it owns."
+    ],
+    [
+      "GitHub Copilot CLI",
+      "Defer",
+      "Launcher",
+      "Launcher",
+      "Docs only",
+      "Client only",
+      "Only VS Code launchers were identified. Check the CLI and its permissions first."
+    ],
+    [
+      "Copilot in VS Code",
+      "Defer",
+      "Extension",
+      "Unverified",
+      "Docs only",
+      "Unproven",
+      "Identify the active workspace and terminal host. Test the local and remote editor separately."
+    ],
+    [
+      "Factory Droid",
+      "Defer",
+      "CLI seen",
+      "Docs only",
+      "Docs only",
+      "Client only",
+      "Check the actual execution shell and approval prompt in a managed session."
+    ],
+    [
+      "Kimi Code CLI",
+      "Defer",
+      "CLI seen",
+      "Unverified",
+      "Docs only",
+      "Client only",
+      "Keep approvals interactive. Its print mode automatically approves tools."
+    ],
+    [
+      "Kilo Code CLI",
+      "Defer",
+      "CLI seen",
+      "Win bridge",
+      "Docs only",
+      "Unproven",
+      "Keep label case exact even where Windows command rules match without regard to case."
+    ],
+    [
+      "Hermes Agent",
+      "Defer",
+      "CLI seen",
+      "Docs only",
+      "Docs only",
+      "Unproven",
+      "Use a local terminal for the first check. A container or remote terminal may see a different store."
+    ],
+    [
+      "Aider",
+      "Manual",
+      "CLI seen",
+      "Unverified",
+      "Docs only",
+      "Manual",
+      "Keep as a manual option. Test how the shell returns a failure before parsing its output."
+    ],
+    [
+      "Grok Build CLI",
+      "Defer",
+      "CLI seen",
+      "CLI seen",
+      "Docs only",
+      "Child in v2",
+      "Both installs predate the unified 2.x CLI. Its child wake does not cover independent terminals."
+    ],
+    [
+      "Cursor Agent CLI",
+      "Defer",
+      "CLI seen",
+      "CLI seen",
+      "Docs only",
+      "Unproven",
+      "Keep legacy builds separate from the new Grok CLI. Resuming a chat does not prove a wake."
+    ],
+    [
+      "OpenCode",
+      "Hold",
+      "Failed",
+      "Unverified",
+      "Docs only",
+      "Server in v2",
+      "The local Windows launcher points to a missing executable. Verify a working build and its API version first."
+    ]
+  ],
+  "details": [
+    [
+      "OpenBot",
+      "Use PowerShell with Windows Python or Bash with Linux Python. Set BUS_DIR on every call.",
+      "The usual OpenBot wake sends agents to the old helper. A wake may contain routing instructions only.",
+      "In an isolated session, prove a normal ping reaches the intended store. Keep the existing reporting line."
+    ],
+    [
+      "Pi coding agent",
+      "The RPC client runs a fixed Bash command in an ephemeral process. The host account limits access. Keep the message body out of shell syntax.",
+      "The client controls its own process. The test excluded tool output from the next model prompt and waited for the matching RPC reply.",
+      "Check the child exit code and diagnostic stream. A process exit of zero without that reply leaves delivery unknown."
+    ],
+    [
+      "Codex CLI",
+      "AGENTS.md supplies instructions. Command rules, approval policy and sandbox access determine what can run. Both tested profiles read the store.",
+      "Windows supports queue by exact thread on its owning server. The command can succeed even when resume fails. This WSL build lacks queue.",
+      "Keep the read-only profile. Before any future write support, require a successful ACK in a separately authorized writable workspace."
+    ],
+    [
+      "Grok hosted team",
+      "The hosted Debian team used Bash and a private store. The standard wake runs the old helper and can exit before the new store is checked.",
+      "One approved exception directed the reviewer to the private store. That exception ended with the task. This result is independent of the Grok CLI.",
+      "Verify the current inbox build and a normal wake on a private store. Keep the legacy helper and pending tasks intact."
+    ],
+    [
+      "Claude Code",
+      "CLAUDE.md supplies context. Tool permissions and incoming peer policy both matter. Use the actual host shell and confirm the provider allows peers.",
+      "A permitted idle peer can start a turn. Native Windows uses a named pipe. Linux and WSL use sockets. They cannot cross that boundary.",
+      "Windows needs 2.1.234 or later, Linux and WSL 2.1.224 or later. Some providers need 2.1.248. Check exact peer, denial and missed wake."
+    ],
+    [
+      "OpenClaw",
+      "AGENTS.md sets workspace guidance. Exec may run on a gateway, a node or in a sandbox. Keep host and approval policy explicit.",
+      "The Gateway can start a turn for a selected idle session. Session visibility and cross-agent policy still apply.",
+      "Verify the target session key, execution host and local database. A Windows CLI installation alone proves no Gateway capability."
+    ],
+    [
+      "Gemini CLI",
+      "GEMINI.md supplies context. Folder trust, tool policy and sandbox settings govern shell use. The normal shell differs on Windows and Linux.",
+      "An Agent Client Protocol client can prompt the session it controls. Resume reloads saved history. No independent terminal wake was proven.",
+      "Confirm the CLI is native to the intended OS. Test both a permitted command and a denied write without changing trust settings."
+    ],
+    [
+      "GitHub Copilot CLI",
+      "AGENTS.md and Copilot instructions can coexist. Directory trust, tool approvals and access to paths are separate checks.",
+      "The SDK can prompt its own CLI session. Remote control from GitHub is a user-operated route. Neither proves a general local peer wake.",
+      "Identify an actual CLI behind the launcher. Test an exact session and approval denial without granting broad command access."
+    ],
+    [
+      "Copilot in VS Code",
+      "Workspace trust and terminal approvals govern tool use. The terminal may be local or attached to another host.",
+      "The editor can run terminal tools during an active chat. A way to wake an arbitrary idle chat was not established.",
+      "Prove the terminal host, workspace scope and process exit status. A local extension listing cannot verify a remote workspace."
+    ],
+    [
+      "Factory Droid",
+      "AGENTS.md and Factory permission rules shape behavior. The shell for a hook can differ from the shell used for a tool.",
+      "A connected client can add a message to an initialized or loaded session. A one-shot continuation has a different lifetime.",
+      "Verify the execution shell, separate output from diagnostics and stop on pending approval."
+    ],
+    [
+      "Kimi Code CLI",
+      "The interactive shell tool asks for approval. Expect Git Bash on Windows and a Unix shell on Linux. Avoid print mode for writes.",
+      "Wire provides a two-way channel for its own process. A separate terminal wake remains unproven.",
+      "Test a refused command and a permitted read through the selected client. Do not rely on print mode for consent."
+    ],
+    [
+      "Kilo Code CLI",
+      "AGENTS.md and command permissions apply. Windows matching ignores case and normalizes path separators. CurrierForge labels remain case-sensitive.",
+      "A headless server command exists. Addressed delivery to a particular idle bot was not verified.",
+      "Test two labels that differ only by case. Match the exact recipient before a fetch or receipt."
+    ],
+    [
+      "Hermes Agent",
+      "The terminal tool can run locally, in a container or remotely. Local command approvals and the effective working directory must be known.",
+      "A saved conversation is insufficient evidence that an external signal can reach a specific idle session.",
+      "Verify the selected backend, one local store and the active identity before allowing any receipt."
+    ],
+    [
+      "Aider",
+      "Project conventions can be read into a chat. The /run command executes a shell and can offer to copy the output into the conversation.",
+      "In an open chat a person can run a command. Loading history or starting a script has not demonstrated an idle wake.",
+      "Keep output out of the model unless needed. Confirm exact bytes and the child exit code before automating."
+    ],
+    [
+      "Grok Build CLI",
+      "The unified CLI reads project rules such as AGENTS.md. Shell permissions and OS sandbox support vary. Inspect each installed generation separately.",
+      "The unified interface documents an idle direct child in the same live session. It does not establish a general peer route for older CLIs.",
+      "Both installed versions predate 2.x. Check which commands each build exposes before relying on newer guidance."
+    ],
+    [
+      "Cursor Agent CLI",
+      "The legacy CLI exposes project guidance and shell approvals. Verify the running binary before using newer documentation.",
+      "The tested launchers can resume a chat. Automatic delivery into an independent legacy terminal is unverified.",
+      "Pin the executable and check its actual permission flow. Do not inherit the unified CLI’s claims."
+    ],
+    [
+      "OpenCode",
+      "AGENTS.md and shell approval rules apply. OpenCode v1 and v2 have different configuration and API contracts.",
+      "The v2 server can start work for a specific session ID. This only applies when that server owns the session.",
+      "Identify the working executable and API generation. Confirm the addressed session starts and reads the intended message."
+    ]
+  ],
+  "tries": [
+    [
+      "OpenBot shell",
+      "Native Windows",
+      "20 of 20",
+      "PowerShell 7.6.11 and Windows Python 3.12.10 used SQLite 3.49.1. All exchange checks passed in a temporary store.",
+      "Active command path only. The normal wake still reads the old bus.",
+      "Run 886fe6f"
+    ],
+    [
+      "OpenBot shell",
+      "Ubuntu in WSL 2",
+      "20 of 20",
+      "Bash and Linux Python 3.14.4 used SQLite 3.46.1 in a separate Linux store. The running image identifies itself as Ubuntu 26.04.1.",
+      "The launch profile is named Ubuntu-24.04. This is a WSL result, separate from native Debian.",
+      "Run 15f0ad4"
+    ],
+    [
+      "Pi command channel",
+      "Native Windows",
+      "20 of 20",
+      "Offline Pi 0.12.21 ran the recipient commands. A fresh process read later receipts. Four deliberate errors returned child exit 1 and separate diagnostics.",
+      "Wait for the matching response. Closing input at once gave zero responses with process exit 0. No model was prompted.",
+      "Run 1140ed8"
+    ],
+    [
+      "Codex sandbox",
+      "Native Windows",
+      "ACK refused",
+      "Windows 0.177.1 read the page and exact body. ACK exited 1 on a read-only database. The repeated observation found one task, no receipt and a reusable position.",
+      "Count the denial as a write failure. This applies to the tested sandbox profile only.",
+      "Run deffb2f"
+    ],
+    [
+      "Codex sandbox",
+      "Ubuntu in WSL 2",
+      "ACK refused",
+      "Linux 0.135.0 showed the same denial. The pending task remained visible and the database still contained exactly one event.",
+      "An observer may inspect the record. It cannot acknowledge or finish work in this profile.",
+      "Run dd7b84b"
+    ],
+    [
+      "Hosted Grok team",
+      "Native Debian 13",
+      "Earlier pilot",
+      "Grok reported one task, one ACK, one linked answer and one DONE between two agents on 10f395a9. The task closed correctly.",
+      "The project owner relayed the result. It used a private store and a temporary wake exception. The newer inbox was absent.",
+      "Hosted pilot"
+    ],
+    [
+      "OpenCode launcher",
+      "Native Windows",
+      "Launch failed",
+      "The Bun shortcut exists but its target is absent. The version check exited 255 before an inbox command could run.",
+      "This installation failed. Other installations and the Linux route remain untested.",
+      "Run bc63e44"
+    ],
+    [
+      "Windows launchers",
+      "Ubuntu in WSL 2",
+      "Separate OS",
+      "The Gemini, Kilo and OpenClaw shell scripts resolve under the Windows mount and prefer the adjacent executable node.exe, which is present.",
+      "A command on the WSL search path can still run under Windows. Never infer Linux coverage from its name.",
+      "Run d4b46f6"
+    ]
+  ],
+  "gates": [
+    [
+      "1. Read the inbox",
+      "Eight checks",
+      "Create a two-recipient task, read its metadata, fetch the exact UTF-8 body, reject an outsider, distinguish an empty page from open work, and reject malformed and wrong-recipient positions."
+    ],
+    [
+      "2. Handle the task",
+      "Seven checks",
+      "Acknowledge, reply and finish. Repeat all three operations. Reject a changed reply with the same request key. Verify failures stay separate from normal output."
+    ],
+    [
+      "3. Reopen the store",
+      "Five checks",
+      "Resume from the original position, verify completion for one recipient only, fetch the linked reply and confirm exactly four events with clean integrity and foreign-key checks."
+    ],
+    [
+      "4. Recover a missed wake",
+      "Required before rollout",
+      "A content-free ping must reach the intended idle bot, which must read the task. Also withhold a ping and prove recovery on the next authorized start. A queued ping alone proves no delivery."
+    ],
+    [
+      "5. Preserve authority",
+      "Required before rollout",
+      "Use the approved reporting line and an explicit, trusted bot identity. Caller labels do not authenticate anyone. A denied or pending action cannot advance the saved position or mark work done."
+    ],
+    [
+      "6. Separate stores",
+      "Excluded today",
+      "Do not run Windows and WSL on one SQLite file simultaneously. Both mixed-runtime lock tests failed. No network file sharing, automatic migration or live cross-machine relay is approved."
+    ],
+    [
+      "7. Recover history",
+      "Required before rollout",
+      "Keep the old position until the whole page is handled. After a restore, reconcile newer receipts and replies. Check all open work even when no new events are returned."
+    ],
+    [
+      "8. Exclude unsafe routes",
+      "Excluded today",
+      "Skip chat-only environments without an authorized local tool, automatic approvals, shell commands assembled from messages, and replay shortcuts that failed the earlier comparison."
+    ]
+  ],
+  "versions": [
+    [
+      "OpenBot",
+      "PowerShell 7.6.11",
+      "Bash on Ubuntu 26.04.1",
+      "OpenBot invoked the command tests. The production helper still uses WSL.",
+      "",
+      "See Tests",
+      "",
+      "",
+      ""
+    ],
+    [
+      "Pi coding agent",
+      "0.12.21",
+      "Not found",
+      "Ephemeral offline Bash commands, one acknowledged response per command. No model prompt.",
+      "",
+      "Windows & WSL",
+      "RPC commands",
+      "RPC lifetime",
+      "Permissions"
+    ],
+    [
+      "Codex CLI",
+      "0.177.1",
+      "0.135.0",
+      "Windows lists queue. WSL shows general help for queue and omits the command from its command list.",
+      "",
+      "Windows",
+      "WSL",
+      "CLI queue",
+      "Server scope"
+    ],
+    [
+      "Grok hosted team",
+      "Not applicable",
+      "Not applicable",
+      "Grok reported an isolated two-bot exchange on Debian 13. The ordinary wake still points to bus.sh.",
+      "",
+      "See Tests",
+      "",
+      "",
+      ""
+    ],
+    [
+      "Claude Code",
+      "2.1.341",
+      "2.1.158",
+      "Only the Windows build meets the documented version threshold for its local peer transport. Availability still depends on policy.",
+      "",
+      "Setup",
+      "Instructions",
+      "Permissions",
+      "Peer messaging"
+    ],
+    [
+      "OpenClaw",
+      "2026.11.1",
+      "Windows launcher",
+      "Windows CLI help lists Gateway operations. No Gateway session or permission was changed.",
+      "",
+      "Windows",
+      "Exec",
+      "Gateway API",
+      "Visibility"
+    ],
+    [
+      "Gemini CLI",
+      "0.67.0 nightly\n20261104.g89e9d25d6",
+      "Windows launcher",
+      "The installed Windows CLI advertises ACP, sandbox, resume and approval options.",
+      "",
+      "Install",
+      "Shell tool",
+      "Policy",
+      "ACP"
+    ],
+    [
+      "GitHub Copilot CLI",
+      "VS Code launcher 0.1.2.0",
+      "Mounted VS Code shim",
+      "The launcher was identified by its file metadata. No installer or authenticated CLI session was started.",
+      "",
+      "Platforms",
+      "Tool approvals",
+      "Remote",
+      "SDK"
+    ],
+    [
+      "Copilot in VS Code",
+      "Extensions 0.42.3, 0.48.1",
+      "Unknown",
+      "Two Copilot Chat extension folders are present. The active extension and remote host were not determined.",
+      "",
+      "OS support",
+      "Agent tools",
+      "Approvals",
+      "Workspace trust"
+    ],
+    [
+      "Factory Droid",
+      "0.75.0",
+      "Not found",
+      "The Windows executable advertises noninteractive exec. Server-managed turns were not attempted.",
+      "",
+      "Quickstart",
+      "Instructions",
+      "Exec",
+      "Protocol"
+    ],
+    [
+      "Kimi Code CLI",
+      "1.41.0",
+      "Not found",
+      "The CLI exposes Wire and print modes. Only a mode that retains approvals belongs in a pilot.",
+      "",
+      "Shell tool",
+      "Wire",
+      "Print mode",
+      "CLI options"
+    ],
+    [
+      "Kilo Code CLI",
+      "7.8.27",
+      "Windows launcher",
+      "The CLI exposes a headless server command. The VS Code extension is a separate surface.",
+      "",
+      "CLI packages",
+      "Permissions",
+      "AGENTS.md",
+      "Shell"
+    ],
+    [
+      "Hermes Agent",
+      "0.23.3",
+      "Not found",
+      "Only the local version was checked. The selected terminal backend is unknown.",
+      "",
+      "Platforms",
+      "Tool backends",
+      "Configuration",
+      "CLI"
+    ],
+    [
+      "Aider",
+      "0.86.2",
+      "Not found",
+      "Local /run implementation combines command output and offers to add it to chat. No live chat was opened.",
+      "",
+      "Install",
+      "Commands",
+      "Conventions",
+      "Scripting"
+    ],
+    [
+      "Grok Build CLI",
+      "1.0.92",
+      "0.2.22",
+      "The current product guide identifies 2.x as unified. Older local versions were inventoried separately.",
+      "",
+      "Install",
+      "Permissions",
+      "Agent messaging",
+      "CLI generations"
+    ],
+    [
+      "Cursor Agent CLI",
+      "2026.12.04-3564be9",
+      "2026.06.15-03-48-54-da23e37",
+      "These are date-based builds. No claim about the new product carries over automatically.",
+      "",
+      "Legacy launch",
+      "Platform notes",
+      "Transition",
+      "Migration"
+    ],
+    [
+      "OpenCode",
+      "Bun launcher only",
+      "Not found",
+      "Version probe exited 255. The local Bun shim names a missing target. No reinstall was attempted.",
+      "",
+      "V2 install",
+      "Permissions",
+      "V1 migration",
+      "v2 API"
+    ]
+  ],
+  "links": [
+    [
+      "F8",
+      "https://docs.pi.dev/latest/windows",
+      "Windows & WSL"
+    ],
+    [
+      "G8",
+      "https://docs.pi.dev/latest/rpc-commands",
+      "RPC commands"
+    ],
+    [
+      "H8",
+      "https://docs.pi.dev/latest/rpc",
+      "RPC lifetime"
+    ],
+    [
+      "I8",
+      "https://docs.pi.dev/latest/security",
+      "Permissions"
+    ],
+    [
+      "F9",
+      "https://learn.chatgpt.com/docs/windows/windows-sandbox",
+      "Windows"
+    ],
+    [
+      "G9",
+      "https://learn.chatgpt.com/docs/windows/wsl",
+      "WSL"
+    ],
+    [
+      "H9",
+      "https://learn.chatgpt.com/docs/cli/reference#codex-queue",
+      "CLI queue"
+    ],
+    [
+      "I9",
+      "https://github.com/openai/codex/issues/63991",
+      "Server scope"
+    ],
+    [
+      "F11",
+      "https://code.claude.com/docs/en/overview",
+      "Setup"
+    ],
+    [
+      "G11",
+      "https://code.claude.com/docs/en/memory",
+      "Instructions"
+    ],
+    [
+      "H11",
+      "https://code.claude.com/docs/en/permissions",
+      "Permissions"
+    ],
+    [
+      "I11",
+      "https://code.claude.com/docs/en/cross-session-messaging",
+      "Peer messaging"
+    ],
+    [
+      "F12",
+      "https://docs.openclaw.ai/platforms/windows",
+      "Windows"
+    ],
+    [
+      "G12",
+      "https://docs.openclaw.ai/tools/exec",
+      "Exec"
+    ],
+    [
+      "H12",
+      "https://docs.openclaw.ai/gateway/protocol/rpc-session-control",
+      "Gateway API"
+    ],
+    [
+      "I12",
+      "https://docs.openclaw.ai/gateway/config-tools/sessions-and-subagents",
+      "Visibility"
+    ],
+    [
+      "F13",
+      "https://geminicli.com/docs/get-started/installation/",
+      "Install"
+    ],
+    [
+      "G13",
+      "https://geminicli.com/docs/tools/shell/",
+      "Shell tool"
+    ],
+    [
+      "H13",
+      "https://geminicli.com/docs/core/policy-engine/",
+      "Policy"
+    ],
+    [
+      "I13",
+      "https://geminicli.com/docs/cli/acp-mode/",
+      "ACP"
+    ],
+    [
+      "F14",
+      "https://docs.github.com/en/copilot/concepts/copilot-surfaces/copilot-cli",
+      "Platforms"
+    ],
+    [
+      "G14",
+      "https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/allowing-tools",
+      "Tool approvals"
+    ],
+    [
+      "H14",
+      "https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/steer-remotely",
+      "Remote"
+    ],
+    [
+      "I14",
+      "https://docs.github.com/en/copilot/how-tos/copilot-sdk/setup/local-cli",
+      "SDK"
+    ],
+    [
+      "F15",
+      "https://code.visualstudio.com/docs/supporting/requirements",
+      "OS support"
+    ],
+    [
+      "G15",
+      "https://code.visualstudio.com/docs/agents/run/tools",
+      "Agent tools"
+    ],
+    [
+      "H15",
+      "https://code.visualstudio.com/docs/agents/run/approvals",
+      "Approvals"
+    ],
+    [
+      "I15",
+      "https://code.visualstudio.com/docs/agents/quickstart",
+      "Workspace trust"
+    ],
+    [
+      "F16",
+      "https://docs.factory.com/droid-cli/quickstart",
+      "Quickstart"
+    ],
+    [
+      "G16",
+      "https://docs.factory.com/harness/agents-md",
+      "Instructions"
+    ],
+    [
+      "H16",
+      "https://docs.factory.com/droid-exec/overview",
+      "Exec"
+    ],
+    [
+      "I16",
+      "https://docs.factory.com/droid-exec/stream-jsonrpc-reference",
+      "Protocol"
+    ],
+    [
+      "F17",
+      "https://moonshotai.github.io/kimi-cli/en/customization/agents.html",
+      "Shell tool"
+    ],
+    [
+      "G17",
+      "https://moonshotai.github.io/kimi-cli/en/customization/wire-mode.html",
+      "Wire"
+    ],
+    [
+      "H17",
+      "https://moonshotai.github.io/kimi-cli/en/customization/print-mode.html",
+      "Print mode"
+    ],
+    [
+      "I17",
+      "https://moonshotai.github.io/kimi-cli/en/reference/kimi-command.html",
+      "CLI options"
+    ],
+    [
+      "F18",
+      "https://kilo.ai/docs/code-with-ai/platforms/cli",
+      "CLI packages"
+    ],
+    [
+      "G18",
+      "https://kilo.ai/docs/customize/agent-permissions",
+      "Permissions"
+    ],
+    [
+      "H18",
+      "https://kilo.ai/docs/customize/agents-md",
+      "AGENTS.md"
+    ],
+    [
+      "I18",
+      "https://kilo.ai/docs/automate/extending/shell-integration",
+      "Shell"
+    ],
+    [
+      "F19",
+      "https://hermesagent.com/docs/getting-started/installation",
+      "Platforms"
+    ],
+    [
+      "G19",
+      "https://hermesagent.com/docs/user-guide/features/tools",
+      "Tool backends"
+    ],
+    [
+      "H19",
+      "https://hermesagent.com/docs/user-guide/configuration",
+      "Configuration"
+    ],
+    [
+      "I19",
+      "https://hermesagent.com/docs/user-guide/cli",
+      "CLI"
+    ],
+    [
+      "F20",
+      "https://aider.chat/docs/install.html",
+      "Install"
+    ],
+    [
+      "G20",
+      "https://aider.chat/docs/usage/commands.html",
+      "Commands"
+    ],
+    [
+      "H20",
+      "https://aider.chat/docs/usage/conventions.html",
+      "Conventions"
+    ],
+    [
+      "I20",
+      "https://aider.chat/docs/scripting.html",
+      "Scripting"
+    ],
+    [
+      "F21",
+      "https://docs.grok.com/build/overview",
+      "Install"
+    ],
+    [
+      "G21",
+      "https://docs.grok.com/build/features/permissions",
+      "Permissions"
+    ],
+    [
+      "H21",
+      "https://docs.grok.com/build/features/agent-messaging",
+      "Agent messaging"
+    ],
+    [
+      "I21",
+      "https://docs.grok.com/build/whats-new",
+      "CLI generations"
+    ],
+    [
+      "F22",
+      "https://cursor.com/blog/cli",
+      "Legacy launch"
+    ],
+    [
+      "G22",
+      "https://forum.cursor.com/t/cursor-cli-and-environment-variables/149127",
+      "Platform notes"
+    ],
+    [
+      "H22",
+      "https://forum.cursor.com/t/cursor-is-now-grok-build/179623",
+      "Transition"
+    ],
+    [
+      "I22",
+      "https://docs.grok.com/build/whats-new",
+      "Migration"
+    ],
+    [
+      "F23",
+      "https://opencode.ai/docs/",
+      "V2 install"
+    ],
+    [
+      "G23",
+      "https://opencode.ai/docs/permissions/",
+      "Permissions"
+    ],
+    [
+      "H23",
+      "https://opencode.ai/docs/migrate-v1",
+      "V1 migration"
+    ],
+    [
+      "I23",
+      "https://opencode.ai/docs/build/api",
+      "v2 API"
+    ]
+  ]
+}

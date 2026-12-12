@@ -1,0 +1,96 @@
+{
+  "recipient": "BENCH",
+  "initial_hidden_events": 1,
+  "initial_body_bytes": [
+    25,
+    41,
+    57,
+    59400
+  ],
+  "measurements": {
+    "initial_legacy_full": {
+      "events": 4,
+      "cli_invocations": 1,
+      "stdout_bytes": 60223,
+      "o200k_base_tokens": 11585
+    },
+    "initial_index_metadata": {
+      "events": 4,
+      "cli_invocations": 1,
+      "stdout_bytes": 787,
+      "o200k_base_tokens": 351
+    },
+    "initial_index_plus_one_selected_short_body": {
+      "events": 4,
+      "cli_invocations": 2,
+      "stdout_bytes": 987,
+      "o200k_base_tokens": 433
+    },
+    "initial_index_plus_all_bodies": {
+      "events": 4,
+      "cli_invocations": 5,
+      "stdout_bytes": 61010,
+      "o200k_base_tokens": 11936
+    },
+    "repeat_after_progress_legacy_full": {
+      "events": 4,
+      "cli_invocations": 1,
+      "stdout_bytes": 60223,
+      "o200k_base_tokens": 11585
+    },
+    "repeat_after_progress_index": {
+      "events": 0,
+      "cli_invocations": 1,
+      "stdout_bytes": 0,
+      "o200k_base_tokens": 0
+    },
+    "one_new_legacy_full": {
+      "events": 5,
+      "cli_invocations": 1,
+      "stdout_bytes": 60428,
+      "o200k_base_tokens": 11672
+    },
+    "one_new_index_metadata": {
+      "events": 1,
+      "cli_invocations": 1,
+      "stdout_bytes": 301,
+      "o200k_base_tokens": 155
+    },
+    "one_new_index_plus_new_body": {
+      "events": 1,
+      "cli_invocations": 2,
+      "stdout_bytes": 506,
+      "o200k_base_tokens": 242
+    }
+  },
+  "query_plans": {
+    "INBOX_PAGE": {
+      "sql": "WITH originals AS (\n    SELECT e.message_id, e.audience, e.thread, e.sender, e.hour\n    FROM events AS e WHERE \n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n\n)\n    SELECT \n    e.sequence, e.message_id, e.operation, e.sender, e.audience, e.thread, e.kind, e.status, e.parent\n, \n    (\n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n) AS is_original,\n    parent.audience AS parent_audience, parent.thread AS parent_thread,\n    parent.sender AS parent_sender\n\n    \n    FROM events AS e LEFT JOIN originals AS parent ON parent.message_id = e.parent\n\n    WHERE e.sequence > ?\n    ORDER BY e.sequence",
+      "parameter": 4,
+      "steps": [
+        "SEARCH e USING INTEGER PRIMARY KEY (rowid>?)",
+        "SEARCH e USING INDEX sqlite_autoindex_events_1 (message_id=?) LEFT-JOIN"
+      ]
+    },
+    "INBOX_ANCHOR": {
+      "sql": "WITH originals AS (\n    SELECT e.message_id, e.audience, e.thread, e.sender, e.hour\n    FROM events AS e WHERE \n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n\n)\n    SELECT e.sequence, e.sender, e.audience, \n    (\n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n) AS is_original,\n    parent.audience AS parent_audience, parent.thread AS parent_thread,\n    parent.sender AS parent_sender\n\n    \n    FROM events AS e LEFT JOIN originals AS parent ON parent.message_id = e.parent\n\n    WHERE e.message_id = ?",
+      "parameter": "MSG-2026-12-10T23:59:30+00:00-FIXTURE-8f69f140713552d7b28a4d94897b52a3",
+      "steps": [
+        "SEARCH e USING INDEX sqlite_autoindex_events_1 (message_id=?)",
+        "SEARCH e USING INDEX sqlite_autoindex_events_1 (message_id=?) LEFT-JOIN"
+      ]
+    },
+    "FETCH_EVENT": {
+      "sql": "WITH originals AS (\n    SELECT e.message_id, e.audience, e.thread, e.sender, e.hour\n    FROM events AS e WHERE \n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n\n)\n    SELECT e.*, \n    (\n    e.operation = 'post' AND e.parent IS NULL\n    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'\n             AND e.status IN ('ACK', 'DONE', 'REJECTED') AND e.reference <> '-')\n) AS is_original,\n    parent.audience AS parent_audience, parent.thread AS parent_thread,\n    parent.sender AS parent_sender\n\n    \n    FROM events AS e LEFT JOIN originals AS parent ON parent.message_id = e.parent\n\n    WHERE e.message_id = ?",
+      "parameter": "MSG-2026-12-10T23:59:30+00:00-FIXTURE-8f69f140713552d7b28a4d94897b52a3",
+      "steps": [
+        "SEARCH e USING INDEX sqlite_autoindex_events_1 (message_id=?)",
+        "SEARCH e USING INDEX sqlite_autoindex_events_1 (message_id=?) LEFT-JOIN"
+      ]
+    }
+  },
+  "base_sha256": "a3ce5e94c443ff49ef6b944a2ee3ab795188d0f79a860cadb6df1bbccc84f6d8",
+  "candidate_sha256": "ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493",
+  "token_count_error": null,
+  "sqlite_version": "3.49.1"
+}
