@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Staged forwarder for the existing WSL bus launcher path.
+set -euo pipefail
+exec /usr/bin/python3 -I -B -c "$(cat <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+def native_path(value, *, argv_path=False):
+    slashes = value.replace("\\", "/")
+    # Git Bash can collapse the initial UNC pair before wsl.exe receives argv.
+    if argv_path and value.startswith("\\") and re.match(r"/(?:wsl\$|wsl\.localhost|wsl)/", slashes, re.IGNORECASE):
+        slashes = "/" + slashes
+    unc = re.fullmatch(r"//(?:wsl\$|wsl\.localhost|wsl)/([^/]+)(/.*)", slashes, re.IGNORECASE)
+    if unc:
+        if unc[1].casefold() != os.environ.get("WSL_DISTRO_NAME", "").casefold():
+            raise ValueError("WSL path belongs to a different distribution")
+        return unc[2]
+    drive = re.fullmatch(r"(?:([A-Za-z]):|/([A-Za-z]))/(.*)", slashes, re.DOTALL)
+    if drive:
+        mount = Path("/mnt") / (drive[1] or drive[2]).lower()
+        if not mount.is_mount():
+            raise ValueError("Windows drive is unavailable in WSL")
+        return str(mount / drive[3])
+    if slashes.startswith("//"):
+        raise ValueError("network paths are unavailable")
+    if "\\" in value or re.match(r"^[A-Za-z]:", value):
+        raise ValueError("Windows path cannot be represented in WSL")
+    return value
+
+
+def body_file_args(argv):
+    for index, value in enumerate(argv):
+        if value == "--body-file" and index + 1 < len(argv):
+            yield value
+            yield native_path(argv[index + 1], argv_path=True)
+            continue
+        if index and argv[index - 1] == "--body-file":
+            continue
+        if value.startswith("--body-file="):
+            yield "--body-file=" + native_path(value.partition("=")[2], argv_path=True)
+        else:
+            yield value
+
+
+def note_write_intent(root):
+    # A writer can commit before reporting an error. Fence off blind rollback
+    # even for an explicit isolated BUS_DIR that is outside the default store.
+    path = root / "cutover.write-intent"
+    try:
+        with path.open("xb") as marker:
+            marker.write(b"A post or receipt was attempted after the launcher switch.\n")
+            marker.flush()
+            os.fsync(marker.fileno())
+    except FileExistsError:
+        return
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def run():
+    launcher = Path(sys.argv.pop(1)).resolve(strict=True)
+    legacy = str(launcher.parent)
+    configured_root = os.environ.get("CURRIERFORGE_SWITCH_ROOT")
+    if not configured_root:
+        raise ValueError("CURRIERFORGE_SWITCH_ROOT is required")
+    root = Path(native_path(configured_root))
+    if not root.is_absolute():
+        raise ValueError("switch root must be absolute")
+    root = root.resolve(strict=True)
+    for entry in os.environ.get("WSLENV", "").split(":"):
+        name, _, flags = entry.partition("/")
+        if name in {"BUS_DIR", "CURRIERFORGE_SWITCH_ROOT", "CURRIERFORGE_LEGACY_WINDOWS_ALIAS"} and "p" in flags:
+            raise ValueError("caller must forward store and switch paths without WSL path conversion")
+    explicit = os.environ.get("BUS_DIR", "").rstrip("\r")
+    native = os.path.normpath(native_path(explicit)) if explicit else legacy
+    alias = os.environ.get("CURRIERFORGE_LEGACY_WINDOWS_ALIAS")
+    if alias:
+        alias = os.path.normpath(native_path(alias))
+        if not Path(alias).is_absolute():
+            raise ValueError("legacy Windows alias must be absolute")
+    if native == legacy or (alias and native.casefold() == alias.casefold()):
+        native = str(root / "store")
+    if not Path(native).is_absolute():
+        raise ValueError("BUS_DIR must name an absolute local path")
+    argv = sys.argv[1:]
+    if argv and argv[0] == "post":
+        argv = list(body_file_args(argv))
+    with (root / "cutover.lock").open("rb") as gate:
+        try:
+            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("bus: CurrierForge maintenance in progress", file=sys.stderr)
+            return 75
+        state = json.loads((root / "switch-state.json").read_bytes())
+        if not isinstance(state, dict) or state.get("root") != str(root) or state.get("legacy_root") != legacy:
+            raise ValueError("switch state does not belong to this launcher")
+        if state.get("phase") not in {"activating", "switched"}:
+            print("bus: CurrierForge maintenance in progress", file=sys.stderr)
+            return 75
+        directory = launcher.parent.stat()
+        if state.get("new_directory") != [directory.st_dev, directory.st_ino]:
+            raise ValueError("launcher directory does not match the reviewed switch")
+        core_pin = state.get("core_sha256")
+        if not isinstance(core_pin, str) or re.fullmatch(r"[0-9a-f]{64}", core_pin) is None:
+            raise ValueError("reviewed CurrierForge source pin is required")
+        source = (root / "currierforge.py").read_bytes()
+        if hashlib.sha256(source).hexdigest() != core_pin:
+            raise ValueError("CurrierForge source pin did not match")
+        namespace = {"__name__": "pinned_currierforge"}
+        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
+        os.environ["BUS_DIR"] = native
+        if argv and (argv[0] in {"post", "ack", "done", "seen", "archive"}
+                     or (argv[0] == "read" and not (Path(native) / "currierforge.sqlite3").exists())):
+            note_write_intent(root)
+        return namespace["main"](argv)
+
+
+try:
+    raise SystemExit(run())
+except (OSError, ValueError) as error:
+    print(f"bus: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+)" "${BASH_SOURCE[0]}" "$@"
