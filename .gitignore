@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+currierforge.sqlite3
+currierforge.sqlite3-journal
+currierforge.sqlite3-shm
+currierforge.sqlite3-wal
