@@ -23,7 +23,7 @@ The first full catch-up cost 351 more output tokens with the inbox and all four 
 To reproduce from this directory, export the baseline from Git first. The comparison uses the original core as the candidate. The Terminal Commander job `Run 8e9094a` exited 0 on native Windows.
 
 ```powershell
-git -C ../../../../.. archive --format=zip --output=cf-baseline.zip 10f395a9 -- currierforge.py
+git -c core.autocrlf=false -C ../../../../.. archive --format=zip --output=cf-baseline.zip 10f395a9 -- currierforge.py
 Expand-Archive ../../../../../cf-baseline.zip -DestinationPath ./frozen-final
 python.exe -B .\compare_inbox.py .\frozen-final\currierforge.py ../../../../../currierforge.py --base-sha256 a3ce5e94c443ff49ef6b944a2ee3ab795188d0f79a860cadb6df1bbccc84f6d8 --candidate-sha256 ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493
 ```
