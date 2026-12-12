@@ -177,6 +177,186 @@ class CurrierForge(unittest.TestCase):
             rows = db.execute('SELECT * FROM events ORDER BY sequence').fetchall()
         return version, rows
 
+    @unittest.skipUnless(os.name == 'posix', 'requires closing POSIX stdout before exec')
+    def test_receipt_with_closed_stdout_leaves_no_rows(self):
+        original = self.message_id(self.post('Task awaiting a receipt'))
+        before = self.stored_rows(self.bus)
+        env = dict(os.environ, BUS_DIR=str(self.bus), TZ='UTC')
+        for verb in ('ack', 'done', 'seen'):
+            argv = ['/bin/sh', '-c', 'exec 1>&-; exec "$@"', 'sh', sys.executable,
+                    '-X', 'utf8', CLI, verb, original, '--from', 'B']
+            result = command(argv, env)
+            with self.subTest(verb=verb, observation='no mutation'):
+                self.assertEqual(self.stored_rows(self.bus), before)
+            with self.subTest(verb=verb, observation='clean failure'):
+                self.assert_failed_without_success(result)
+                self.assertIn(b'stdout', result.stderr.lower())
+                self.assertNotIn(b'Traceback', result.stderr)
+
+    def assert_receipt_recovers_after_output_failure(self, verb, sink, store):
+        original = self.message_id(self.post('Task awaiting a receipt', store=store))
+        before = self.stored_rows(store)[1]
+        env = dict(os.environ, BUS_DIR=str(store), TZ='UTC')
+        result = subprocess.run(
+            [sys.executable, '-X', 'utf8', CLI, verb, original, '--from', ' B '],
+            env=env, stdout=sink, stderr=subprocess.PIPE, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        committed = self.stored_rows(store)[1]
+        with self.subTest(verb=verb, observation='committed before output failure'):
+            self.assertEqual(committed[:len(before)], before)
+            self.assertEqual(len(committed), len(before) + 1)
+            with closing(sqlite3.connect(store / 'currierforge.sqlite3')) as db:
+                self.assertEqual(db.execute("""
+                    SELECT operation, sender, parent FROM events WHERE operation != 'post'
+                """).fetchall(), [(verb, 'B', original)])
+        with self.subTest(verb=verb, observation='clean committed diagnostic'):
+            self.assertNotIn(result.returncode, (0, 120), result.stderr)
+            self.assertIn(b'committed', result.stderr.lower())
+            self.assertNotIn(b'Traceback', result.stderr)
+            self.assertNotIn(b'Exception ignored', result.stderr)
+        with self.subTest(verb=verb, observation='retry returns ok without another receipt'):
+            self.assertEqual(self.call(verb, original, '--from', 'B', store=store).stdout, b'ok\n')
+            self.assertEqual(self.stored_rows(store)[1], committed)
+            self.assertEqual(self.read('A', '--type', 'STATUS', '--all-hours', store=store)
+                             .count(f'READ {original} BY B '.encode()), 1)
+
+    def test_receipt_broken_pipe_reports_commit_and_retry_keeps_one_row(self):
+        for verb in ('ack', 'done', 'seen'):
+            with self.subTest(verb=verb):
+                reader, writer = os.pipe()
+                os.close(reader)
+                with os.fdopen(writer, 'wb') as sink:
+                    self.assert_receipt_recovers_after_output_failure(verb, sink, self.root / verb)
+
+    @unittest.skipUnless(Path('/dev/full').is_char_device(), 'requires /dev/full')
+    def test_receipt_full_device_reports_commit_and_retry_keeps_one_row(self):
+        for verb in ('ack', 'done', 'seen'):
+            with self.subTest(verb=verb), Path('/dev/full').open('wb') as sink:
+                self.assert_receipt_recovers_after_output_failure(verb, sink, self.root / verb)
+
+    def test_concurrent_retries_of_one_receipt_store_one_row(self):
+        original = self.message_id(self.post('Shared task', to='B,C'))
+        barrier = threading.Barrier(6, timeout=10)
+
+        def finish(index):
+            barrier.wait()
+            return self.call('done', original, '--from', ('B', ' B ')[index % 2], check=False)
+
+        self.assertIn(original.encode(), self.read('B', '--open'))
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(finish, range(6)))
+        outcomes = [(result.returncode, result.stdout) for result in results]
+        self.assertEqual(outcomes, [(0, b'ok\n')] * 6)
+        self.assertEqual(len(self.stored_rows(self.bus)[1]), 2)
+        self.assertEqual(self.read('A', '--type', 'STATUS').count(f'READ {original} BY B '.encode()), 1)
+        self.assertNotIn(original.encode(), self.read('B', '--open'))
+        self.assertIn(original.encode(), self.read('C', '--open'))
+
+    def test_receipt_retries_require_valid_stored_fields(self):
+        cases = (
+            ('status', 'done', 'ACK'),
+            ('reference', 'seen', None),
+            ('kind', 'ack', 'FYI'),
+        )
+        for field, verb, damaged in cases:
+            store = self.root / field
+            original = self.message_id(self.post('Shared task', to='B,C', store=store))
+            another = self.message_id(self.post('Other task', to='B,C', store=store))
+            self.call(verb, original, '--from', 'B', store=store)
+            with closing(sqlite3.connect(store / 'currierforge.sqlite3')) as db, db:
+                # Damage only one field while leaving the stored lookup key intact.
+                db.execute(f'UPDATE events SET {field} = ? WHERE operation = ? AND parent = ?',
+                           (another if field == 'reference' else damaged, verb, original))
+            before = self.stored_rows(store)[1]
+            original_heading = f'### {original}\n'.encode()
+            audit = f'READ {original} BY B '.encode()
+            old_audit = f'READ {another} BY B '.encode()
+            with self.subTest(field=field, observation='damaged row before retry'):
+                if verb == 'done':
+                    self.assertIn(original_heading, self.read('B', '--open', store=store))
+                if verb == 'seen':
+                    status = self.read('A', '--type', 'STATUS', store=store)
+                    self.assertEqual(status.count(audit), 0)
+                    self.assertEqual(status.count(old_audit), 1)
+
+            barrier = threading.Barrier(6, timeout=10)
+
+            def retry(index):
+                barrier.wait()
+                return self.call(verb, original, '--from', ('B', ' B ')[index % 2],
+                                 store=store, check=False)
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                results = list(pool.map(retry, range(6)))
+            with self.subTest(field=field, observation='all callers confirmed'):
+                self.assertEqual([(result.returncode, result.stdout) for result in results],
+                                 [(0, b'ok\n')] * 6)
+            after = self.stored_rows(store)[1]
+            with self.subTest(field=field, observation='historical rows preserved'):
+                self.assertEqual(after[:len(before)], before)
+            with self.subTest(field=field, observation='one valid receipt added'):
+                with closing(sqlite3.connect(store / 'currierforge.sqlite3')) as db:
+                    new_receipts = db.execute("""
+                        SELECT operation, sender, parent, kind, status, reference
+                        FROM events WHERE sequence > ? ORDER BY sequence
+                    """, (before[-1][0],)).fetchall()
+                self.assertEqual(new_receipts,
+                                 [(verb, 'B', original, 'STATUS', verb.upper(), original)])
+            with self.subTest(field=field, observation='sequential retry keeps all rows'):
+                self.assertEqual(self.call(verb, original, '--from', ' B ', store=store).stdout,
+                                 b'ok\n')
+                self.assertEqual(self.stored_rows(store)[1], after)
+            if verb == 'done':
+                with self.subTest(field=field, observation='completion applies only to B'):
+                    open_for_b = self.read('B', '--open', store=store)
+                    self.assertNotIn(original_heading, open_for_b)
+                    self.assertIn(f'### {another}\n'.encode(), open_for_b)
+                    self.assertIn(original_heading, self.read('C', '--open', store=store))
+            if verb == 'seen':
+                with self.subTest(field=field, observation='correct audit line with history retained'):
+                    status = self.read('A', '--type', 'STATUS', store=store)
+                    self.assertEqual(status.count(audit), 1)
+                    self.assertEqual(status.count(old_audit), 1)
+                with self.subTest(field=field, observation='audit follows original audience'):
+                    self.assertNotIn(audit, self.read('D', '--type', 'STATUS', store=store))
+                    self.assertEqual(self.read('C', '--type', 'STATUS', store=store).count(audit), 1)
+
+    def test_receipt_retries_preserve_legacy_rows_and_distinct_commands(self):
+        original = self.message_id(self.post('Shared task', to='B,C'))
+        another = self.message_id(self.post('Another task', to='B'))
+        self.call('ack', original, '--from', 'B')
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db, db:
+            # Reproduce two command receipts written before retries were deduplicated.
+            legacy_id = original.rsplit('-', 1)[0] + '-' + '0' * 32
+            db.execute("""
+                INSERT INTO events (message_id, operation, timestamp, hour, sender, audience,
+                                    thread, kind, priority, status, reference, parent, body)
+                SELECT ?, operation, timestamp, hour, sender, audience,
+                       thread, kind, priority, status, reference, parent, body
+                FROM events WHERE operation = 'ack' AND parent = ?
+            """, (legacy_id, original))
+            db.execute("UPDATE events SET sender = ' B ' WHERE operation = 'ack' AND parent = ?",
+                       (original,))
+        manual = self.message_id(self.call('post', '--from', 'B', '--to', '@ALL', '--type',
+                                           'STATUS', '--status', 'DONE', '--re', original,
+                                           '--body', 'Manual completion'))
+        before = self.stored_rows(self.bus)[1]
+        self.assertEqual(self.call('ack', original, '--from', ' B ').stdout, b'ok\n')
+        with self.subTest(observation='no additional ACK and no historical changes'):
+            self.assertEqual(self.stored_rows(self.bus)[1], before)
+        distinct = [('ack', 'C', original), ('seen', 'B', original),
+                    ('done', 'B', original), ('ack', 'B', another)]
+        for verb, sender, target in distinct:
+            self.assertEqual(self.call(verb, target, '--from', sender).stdout, b'ok\n')
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db:
+            self.assertEqual(db.execute("""
+                SELECT operation, sender, parent FROM events
+                WHERE operation != 'post' OR message_id = ? ORDER BY sequence
+            """, (manual,)).fetchall(),
+                [('ack', ' B ', original)] * 2 + [('post', 'B', original)] + distinct)
+        self.assertEqual(self.stored_rows(self.bus)[1][:len(before)], before)
+
     def restore_preview_schema(self, db, version):
         db.execute('DROP TABLE IF EXISTS post_requests')
         db.execute(f'PRAGMA user_version = {version}')

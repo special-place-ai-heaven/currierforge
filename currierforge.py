@@ -224,6 +224,13 @@ def add_event(db: sqlite3.Connection, args: argparse.Namespace, now: datetime | 
                 raise BusError("receipt target must be an existing original message ID")
             if addressed_receipt_sender(args.sender, audience_names(target["audience"])) is None:
                 raise BusError("receipt sender is not a recipient of the original message")
+            if args.command != "post":
+                receipts = db.execute("""
+                    SELECT sender FROM events
+                    WHERE parent = ? AND operation = ? AND reference = ? AND kind = ? AND status = ?
+                """, (parent, args.command, reference, kind, status))
+                if any(stored_label(receipt["sender"]) == args.sender for receipt in receipts):
+                    return "ok"
         current = now if now is not None else datetime.now().astimezone()
         stamp = current.isoformat(timespec="seconds")
         message_id = f"MSG-{stamp}-{args.sender}-{uuid4().hex}"
@@ -414,15 +421,16 @@ def cli() -> argparse.ArgumentParser:
     return parser
 
 
-def require_post_stdout() -> None:
+def require_write_stdout(operation: str) -> None:
+    unavailable = f"stdout is unavailable; {operation} was not attempted"
     if sys.stdout is None or sys.stdout.closed or not sys.stdout.writable():
-        raise BusError("stdout is unavailable; post was not attempted")
+        raise BusError(unavailable)
     try:
         os.fstat(sys.stdout.fileno())
     except UnsupportedOperation:
         return  # In-memory streams have no file descriptor to check.
     except OSError as error:
-        raise BusError("stdout is unavailable; post was not attempted") from error
+        raise BusError(unavailable) from error
 
 
 def discard_failed_output(stream) -> None:
@@ -434,12 +442,14 @@ def discard_failed_output(stream) -> None:
         pass
 
 
-def emit_post_id(message_id: str) -> None:
+def emit_write_result(result: str, command: str) -> None:
     try:
-        print(message_id, flush=True)
+        print(result, flush=True)
     except (OSError, ValueError) as error:
         discard_failed_output(sys.stdout)
-        raise BusError(f"post committed as {message_id}; could not write ID to stdout: {error}") from error
+        if command == "post":
+            raise BusError(f"post committed as {result}; could not write ID to stdout: {error}") from error
+        raise BusError(f"{command} receipt committed; could not write confirmation to stdout: {error}") from error
 
 
 def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
@@ -451,9 +461,10 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     if args.command in (None, "help"):
         parser.print_help()
         return 0
+    writes_event = args.command not in ("read", "archive")
     try:
-        if args.command == "post":
-            require_post_stdout()
+        if writes_event:
+            require_write_stdout("post" if args.command == "post" else "receipt")
         with open_store() as db:
             if args.command == "read":
                 read_inbox(db, args, now)
@@ -464,10 +475,8 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
                 print("archived")
             else:
                 result = add_event(db, args, now)
-                if args.command != "post":
-                    print(result)
-        if args.command == "post":
-            emit_post_id(result)
+        if writes_event:
+            emit_write_result(result, args.command)
     except (BusError, OSError, UnicodeError, sqlite3.Error) as error:
         detail = str(error)
         if isinstance(error, sqlite3.Error):
