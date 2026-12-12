@@ -9,6 +9,8 @@ Use a distinct directory for CurrierForge and the older Bash message bus. Set it
 
 Recovery from a damaged older helper store belongs to the reviewed WSL repair. A retained legacy archive is a source for reconciliation. The portable core works with the new store.
 
-If you used the earlier CurrierForge preview with local-hour buckets, close it and copy its complete store before opening it with this version. The first open upgrades the stored hour buckets to UTC in one transaction. To use the earlier preview again, use its matching pre-upgrade checkpoint and reconcile work accepted after the upgrade.
+Before opening an existing CurrierForge store with this version, stop all callers and copy the complete store. Check the upgrade on a copy first. The first open upgrades schema versions 1 and 2 to version 3 and adds the request-key table. Version 2 already uses UTC buckets. For the version 1 preview, the same transaction also recalculates the local-hour buckets in UTC. If a version 1 timestamp cannot be read with its offset, the transaction rolls back and reports the affected event.
 
-Preview receipts with a missing target, a receipt as their target, or a label outside the addressed audience remain in the database for recovery. They stay out of current and historical inboxes and cannot close a task.
+Roll back with the older program and its matching pre-upgrade checkpoint. Preserve the upgraded store separately, then reconcile messages and receipts accepted after the checkpoint before resuming work. Versions 1 and 2 refuse the upgraded database. A request key can recover an ID only from a store that has recorded the key. Posts accepted before the upgrade have no request key.
+
+Receipts with no valid original target or with a sender outside the addressed audience remain in the database for recovery. They stay out of current and historical inboxes and cannot close a task. Standalone preview status broadcasts with a placeholder reference stay visible as original posts.

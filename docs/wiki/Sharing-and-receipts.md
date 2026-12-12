@@ -1,6 +1,6 @@
 # Sharing and receipts
 
-A successful post becomes available to the names in `--to`. Each recipient controls their own ACK and DONE status. When Bob finishes a task sent to Bob and Carol, Carol can still find it with `read --to CAROL --open`. A broadcast is visible to the bus audience and each recipient can finish their own copy.
+A successful post becomes available to the names in `--to`. Each recipient controls their own ACK and DONE status. When Bob finishes a task sent to Bob and Carol, Carol can still find it with `read --open --all-hours --to CAROL`. A broadcast is visible to the bus audience and each recipient can finish their own copy. For a directed post, the sender can record completion only if they also appear in the audience.
 
 ## Try a sequential handoff
 

@@ -6,19 +6,32 @@ import os
 import re
 import sqlite3
 import sys
+import unicodedata
 from collections import defaultdict
 from contextlib import closing, contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
+from io import UnsupportedOperation
 from pathlib import Path
 from uuid import uuid4
 
 
 STORE_NAME = "currierforge.sqlite3"
 APP_ID = 0x43524647
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 BUSY_TIMEOUT_SECONDS = 2.0
 HOUR_FORMAT = "%Y-%m-%d-%H"
 TERMINAL_CONTROLS = re.compile(r"[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f]|\r(?!\n)")
+LINE_BOUNDARIES = frozenset("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+MANUAL_RECEIPT_STATUSES = ("ACK", "DONE", "REJECTED")
+# The preview used a dash reference for standalone STATUS broadcasts.
+IS_ORIGINAL_POST = f"""
+    e.operation = 'post' AND e.parent IS NULL
+    AND NOT (e.kind = 'STATUS' AND e.thread = '-' AND e.audience = '@ALL'
+             AND e.status IN {MANUAL_RECEIPT_STATUSES} AND e.reference <> '-')
+"""
+ORIGINAL_POSTS = f"""
+    SELECT e.* FROM events AS e WHERE {IS_ORIGINAL_POST}
+"""
 
 
 class BusError(Exception):
@@ -42,8 +55,39 @@ def utc_hour(timestamp: datetime) -> str:
     return timestamp.astimezone(timezone.utc).strftime(HOUR_FORMAT)
 
 
+def event_timestamp(event: sqlite3.Row) -> datetime:
+    try:
+        value = datetime.fromisoformat(event["timestamp"])
+        if value.utcoffset() is not None:
+            return value.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise BusError(f'invalid offset-aware timestamp for event {escape_header(event["message_id"])}')
+
+
+def local_cutoff(current: datetime, clock: str, zone: tzinfo | None) -> datetime:
+    hour, minute = map(int, clock.split(":"))
+    wall = current.replace(hour=hour, minute=minute, second=0, microsecond=0, tzinfo=None, fold=0)
+    current_utc = current.astimezone(timezone.utc)
+    # A clock time can occur twice or be skipped altogether at a local offset change.
+    while True:
+        candidates = set()
+        for fold in (0, 1):
+            instant = wall.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc)
+            if instant <= current_utc and instant.astimezone(zone).replace(tzinfo=None) == wall:
+                candidates.add(instant)
+        if candidates:
+            return max(candidates)
+        wall -= timedelta(days=1)
+
+
+def stored_label(value: str) -> str:
+    # Keep unfamiliar line boundaries visible without matching a different label.
+    return value if LINE_BOUNDARIES.intersection(value) else value.strip()
+
+
 def audience_names(audience: str) -> set[str]:
-    return {name.strip() for name in audience.split(",")}
+    return {stored_label(name) for name in audience.split(",")}
 
 
 def addressed_receipt_sender(sender: str, audience: set[str]) -> str | None:
@@ -54,10 +98,14 @@ def addressed_receipt_sender(sender: str, audience: set[str]) -> str | None:
     return name if "@ALL" in audience or name in audience else None
 
 
+def is_manual_receipt(kind: str, thread: str, audience: str, status: str) -> bool:
+    return kind == "STATUS" and thread == "-" and audience == "@ALL" and status in MANUAL_RECEIPT_STATUSES
+
+
 def schema_version(db: sqlite3.Connection) -> int:
     app_id = db.execute("PRAGMA application_id").fetchone()[0]
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if app_id == APP_ID and version in (1, SCHEMA_VERSION):
+    if app_id == APP_ID and version in (1, 2, SCHEMA_VERSION):
         return version
     has_objects = db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
     if app_id or version or has_objects:
@@ -77,35 +125,45 @@ def initialize_schema(db: sqlite3.Connection) -> None:
             return
         if version == 1:
             # Version 1 stored hours in the writer's local offset.
-            events = db.execute("SELECT sequence, timestamp FROM events").fetchall()
-            db.executemany("UPDATE events SET hour = ? WHERE sequence = ?", (
-                (utc_hour(datetime.fromisoformat(event["timestamp"])), event["sequence"])
-                for event in events
-            ))
-            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            return
+            hours = [(utc_hour(event_timestamp(event)), event["sequence"]) for event in db.execute(
+                "SELECT sequence, message_id, timestamp FROM events ORDER BY sequence"
+            )]
+            db.executemany("UPDATE events SET hour = ? WHERE sequence = ?", hours)
+        if version == 0:
+            create_events_table(db)
         db.execute("""
-            CREATE TABLE events (
-                sequence INTEGER PRIMARY KEY,
-                message_id TEXT NOT NULL UNIQUE,
-                operation TEXT NOT NULL,
-                timestamp TEXT NOT NULL,
-                hour TEXT NOT NULL,
+            CREATE TABLE IF NOT EXISTS post_requests (
                 sender TEXT NOT NULL,
-                audience TEXT NOT NULL,
-                thread TEXT NOT NULL,
-                kind TEXT NOT NULL,
-                priority TEXT NOT NULL,
-                status TEXT NOT NULL,
-                reference TEXT NOT NULL,
-                parent TEXT,
-                body TEXT NOT NULL
+                request_id TEXT NOT NULL,
+                message_id TEXT NOT NULL REFERENCES events(message_id),
+                PRIMARY KEY (sender, request_id)
             )
         """)
-        db.execute("CREATE INDEX events_hour ON events(hour, sequence)")
-        db.execute("CREATE INDEX events_parent ON events(parent, status)")
-        db.execute(f"PRAGMA application_id = {APP_ID}")
         db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+
+def create_events_table(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE events (
+            sequence INTEGER PRIMARY KEY,
+            message_id TEXT NOT NULL UNIQUE,
+            operation TEXT NOT NULL,
+            timestamp TEXT NOT NULL,
+            hour TEXT NOT NULL,
+            sender TEXT NOT NULL,
+            audience TEXT NOT NULL,
+            thread TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            status TEXT NOT NULL,
+            reference TEXT NOT NULL,
+            parent TEXT,
+            body TEXT NOT NULL
+        )
+    """)
+    db.execute("CREATE INDEX events_hour ON events(hour, sequence)")
+    db.execute("CREATE INDEX events_parent ON events(parent, status)")
+    db.execute(f"PRAGMA application_id = {APP_ID}")
 
 
 @contextmanager
@@ -123,6 +181,7 @@ def open_store():
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
             raise BusError("store must use SQLite DELETE journal mode")
         db.execute("PRAGMA synchronous = FULL")
+        db.execute("PRAGMA foreign_keys = ON")
         initialize_schema(db)
         yield db
 
@@ -135,21 +194,31 @@ def add_event(db: sqlite3.Connection, args: argparse.Namespace, now: datetime | 
         audience, thread, kind = args.to, args.thread, args.type
         priority, status, reference = args.prio, args.status, args.re
         # Preserve the frozen helper's manually posted status receipt shape.
-        parent = (reference if (kind == "STATUS" and thread == "-" and audience == "@ALL"
-                                and status in {"ACK", "DONE", "REJECTED"})
-                  else None)
+        parent = reference if is_manual_receipt(kind, thread, audience, status) else None
+        request_id = args.request_id
     else:
         audience, thread, kind, priority = "@ALL", "-", "STATUS", "normal"
         status, reference = args.command.upper(), args.message_id
         parent = reference
         body = f"{args.sender} {status} on {reference}"
+        request_id = None
 
     with db:
         db.execute("BEGIN IMMEDIATE")
+        if request_id is not None:
+            existing = db.execute("""
+                SELECT e.message_id, e.audience, e.thread, e.kind, e.priority, e.status, e.reference, e.body
+                FROM post_requests AS request JOIN events AS e ON e.message_id = request.message_id
+                WHERE request.sender = ? AND request.request_id = ?
+            """, (args.sender, request_id)).fetchone()
+            if existing is not None:
+                if existing[1:] != (audience, thread, kind, priority, status, reference, body):
+                    raise BusError("request ID conflicts with a different post by this sender")
+                return existing["message_id"]
         if parent is not None:
-            target = db.execute("""
-                SELECT audience FROM events
-                WHERE message_id = ? AND operation = 'post' AND parent IS NULL
+            target = db.execute(f"""
+                WITH originals AS ({ORIGINAL_POSTS})
+                SELECT audience FROM originals WHERE message_id = ?
             """, (parent,)).fetchone()
             if target is None:
                 raise BusError("receipt target must be an existing original message ID")
@@ -165,6 +234,9 @@ def add_event(db: sqlite3.Connection, args: argparse.Namespace, now: datetime | 
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (message_id, args.command, stamp, utc_hour(current),
               args.sender, audience, thread, kind, priority, status, reference, parent, body))
+        if request_id is not None:
+            db.execute("INSERT INTO post_requests (sender, request_id, message_id) VALUES (?, ?, ?)",
+                       (args.sender, request_id, message_id))
     return message_id if args.command == "post" else "ok"
 
 
@@ -172,24 +244,43 @@ def escape_terminal_controls(value: str) -> str:
     return TERMINAL_CONTROLS.sub(lambda match: f"\\x{ord(match[0]):02x}", value)
 
 
+def escape_header(value: str) -> str:
+    result = []
+    for char in value:
+        if char in LINE_BOUNDARIES or TERMINAL_CONTROLS.fullmatch(char) or unicodedata.category(char) == "Cf":
+            code = ord(char)
+            if code <= 0xFF:
+                result.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                result.append(f"\\u{code:04x}")
+            else:
+                result.append(f"\\U{code:08x}")
+        else:
+            result.append(char)
+    return "".join(result)
+
+
 def render_event(event: sqlite3.Row, *, raw: bool) -> str:
+    def field(name: str) -> str:
+        value = event[name]
+        return value if raw else escape_header(value)
+
     prefix = ""
     if event["operation"] != "post":
-        prefix = f'READ {event["reference"]} BY {event["sender"]} @ {event["timestamp"]}\n'
+        prefix = f'READ {field("reference")} BY {field("sender")} @ {field("timestamp")}\n'
         if event["operation"] == "seen":
-            return prefix if raw else escape_terminal_controls(prefix)
+            return prefix
     body = event["body"]
     framing = ""
-    if re.search(r"^===\r*$", body, re.MULTILINE) or "### MSG-" in body:
+    if "===" in body.splitlines() or "### MSG-" in body:
         line_count = body.count("\n") + 1
         framing = f"BODY-LINES: {line_count}\n"
     header = prefix + (
-        f'### {event["message_id"]}\nFROM: {event["sender"]}\nTO: {event["audience"]}\n'
-        f'THREAD: {event["thread"]}\nTYPE: {event["kind"]}\nPRIORITY: {event["priority"]}\n'
-        f'STATUS: {event["status"]}\nRE: {event["reference"]}\n{framing}---\n'
+        f'### {field("message_id")}\nFROM: {field("sender")}\nTO: {field("audience")}\n'
+        f'THREAD: {field("thread")}\nTYPE: {field("kind")}\nPRIORITY: {field("priority")}\n'
+        f'STATUS: {field("status")}\nRE: {field("reference")}\n{framing}---\n'
     )
     if not raw:
-        header = escape_terminal_controls(header)
         body = escape_terminal_controls(body)
     return f"{header}{body}\n===\n"
 
@@ -198,57 +289,51 @@ def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime |
     current = now if now is not None else datetime.now().astimezone()
     current_utc = current.astimezone(timezone.utc)
     hours = (utc_hour(current_utc - timedelta(hours=1)), utc_hour(current_utc))
-    cutoff = None
-    if args.since:
-        hour, minute = map(int, args.since.split(":"))
-        cutoff = current.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if current.hour == 0 and hour == 23:
-            cutoff -= timedelta(days=1)
-        cutoff = cutoff.astimezone(timezone.utc)
+    cutoff = local_cutoff(current, args.since, now.tzinfo if now is not None else None) if args.since else None
     hour_filter = "" if args.all_hours else "WHERE e.hour IN (?, ?)"
     hour_params = () if args.all_hours else hours
     finished = defaultdict(set)
     with db:
         db.execute("BEGIN")
         records = db.execute(f"""
-            SELECT e.*, parent.audience AS parent_audience, parent.thread AS parent_thread,
+            WITH originals AS ({ORIGINAL_POSTS})
+            SELECT e.*, ({IS_ORIGINAL_POST}) AS is_original,
+                   parent.audience AS parent_audience, parent.thread AS parent_thread,
                    parent.sender AS parent_sender
             FROM events AS e
-            LEFT JOIN events AS parent ON parent.message_id = e.parent
-                AND parent.operation = 'post' AND parent.parent IS NULL
+            LEFT JOIN originals AS parent ON parent.message_id = e.parent
             {hour_filter}
             ORDER BY e.hour, e.sequence
         """, hour_params).fetchall()
         if args.open:
             for record in db.execute(f"""
+                WITH originals AS ({ORIGINAL_POSTS})
                 SELECT completion.parent, completion.sender, e.audience
-                FROM events AS e
+                FROM originals AS e
                 JOIN events AS completion ON completion.parent = e.message_id
                     AND completion.status IN ('DONE', 'REJECTED')
-                    AND e.operation = 'post' AND e.parent IS NULL
                 {hour_filter}
             """, hour_params):
                 sender = addressed_receipt_sender(record["sender"], audience_names(record["audience"]))
                 if sender is not None:
                     finished[record["parent"]].add(sender)
 
-    for event in records:
-        if cutoff is not None and datetime.fromisoformat(event["timestamp"]) < cutoff:
-            continue
-        receipt = event["parent"] is not None
+    matching = records if cutoff is None else [event for event in records if event_timestamp(event) >= cutoff]
+    for event in matching:
+        receipt = not event["is_original"]
         if receipt and event["parent_audience"] is None:
             continue
         audience_text = event["parent_audience"] if receipt else event["audience"]
-        sender = (event["parent_sender"] if receipt else event["sender"]).strip()
-        thread = event["parent_thread"] if receipt else event["thread"]
+        sender = stored_label(event["parent_sender"] if receipt else event["sender"])
+        thread = stored_label(event["parent_thread"] if receipt else event["thread"])
         audience = audience_names(audience_text)
         if receipt and addressed_receipt_sender(event["sender"], audience) is None:
             continue
         if args.to and "@ALL" not in audience and args.to not in audience:
             if not receipt or args.to != sender:
                 continue
-        if ((args.thread and args.thread != thread.strip())
-                or (args.type and args.type != event["kind"].strip())):
+        if ((args.thread and args.thread != thread)
+                or (args.type and args.type != stored_label(event["kind"]))):
             continue
         if args.open:
             if receipt or event["status"] != "OPEN":
@@ -263,8 +348,10 @@ def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime |
 
 def header_value(value: str) -> str:
     label = value.strip()
-    if not label or any(char in value for char in "\r\n") or TERMINAL_CONTROLS.search(label):
-        raise argparse.ArgumentTypeError("expected a nonempty single-line value")
+    if not label or LINE_BOUNDARIES.intersection(value) or TERMINAL_CONTROLS.search(label):
+        raise argparse.ArgumentTypeError("expected a nonempty single-line value without control characters")
+    if any(unicodedata.category(char) == "Cf" for char in label):
+        raise argparse.ArgumentTypeError("Unicode format controls are not allowed in headers")
     return label
 
 
@@ -306,6 +393,7 @@ def cli() -> argparse.ArgumentParser:
     post.add_argument("--prio", type=header_value, default="normal")
     post.add_argument("--status", type=header_value, default="OPEN")
     post.add_argument("--re", type=header_value, default="-")
+    post.add_argument("--request-id", type=header_value, help="sender-scoped key for safe retries")
     body = post.add_mutually_exclusive_group(required=True)
     body.add_argument("--body")
     body.add_argument("--body-file", type=Path)
@@ -326,9 +414,37 @@ def cli() -> argparse.ArgumentParser:
     return parser
 
 
+def require_post_stdout() -> None:
+    if sys.stdout is None or sys.stdout.closed or not sys.stdout.writable():
+        raise BusError("stdout is unavailable; post was not attempted")
+    try:
+        os.fstat(sys.stdout.fileno())
+    except UnsupportedOperation:
+        return  # In-memory streams have no file descriptor to check.
+    except OSError as error:
+        raise BusError("stdout is unavailable; post was not attempted") from error
+
+
+def discard_failed_output(stream) -> None:
+    # Prevent a second flush to the broken destination during interpreter shutdown.
+    try:
+        with open(os.devnull, "wb") as sink:
+            os.dup2(sink.fileno(), stream.fileno())
+    except (OSError, ValueError):
+        pass
+
+
+def emit_post_id(message_id: str) -> None:
+    try:
+        print(message_id, flush=True)
+    except (OSError, ValueError) as error:
+        discard_failed_output(sys.stdout)
+        raise BusError(f"post committed as {message_id}; could not write ID to stdout: {error}") from error
+
+
 def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
+        if hasattr(stream, "reconfigure") and not stream.closed:
             stream.reconfigure(encoding="utf-8", newline="\n")
     parser = cli()
     args = parser.parse_args(argv)
@@ -336,6 +452,8 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
         parser.print_help()
         return 0
     try:
+        if args.command == "post":
+            require_post_stdout()
         with open_store() as db:
             if args.command == "read":
                 read_inbox(db, args, now)
@@ -345,14 +463,22 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
                     db.execute("BEGIN IMMEDIATE")
                 print("archived")
             else:
-                print(add_event(db, args, now))
+                result = add_event(db, args, now)
+                if args.command != "post":
+                    print(result)
+        if args.command == "post":
+            emit_post_id(result)
     except (BusError, OSError, UnicodeError, sqlite3.Error) as error:
         detail = str(error)
         if isinstance(error, sqlite3.Error):
             code = getattr(error, "sqlite_errorcode", 0) & 0xFF
             if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 detail = "store busy; retry"
-        print(f"currierforge: {detail}", file=sys.stderr)
+        if sys.stderr is not None:
+            try:
+                print(f"currierforge: {detail}", file=sys.stderr, flush=True)
+            except (OSError, ValueError):
+                discard_failed_output(sys.stderr)
         return 1
     return 0
 

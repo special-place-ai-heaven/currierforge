@@ -8,8 +8,9 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 CLI = Path(__file__).with_name('currierforge.py')
@@ -167,6 +168,351 @@ class CurrierForge(unittest.TestCase):
         self.assertEqual(result.stdout, b'')
         self.assertTrue(result.stderr)
 
+    def stored_rows(self, store):
+        database = store / 'currierforge.sqlite3'
+        if not database.exists():
+            return None, []
+        with closing(sqlite3.connect(database)) as db:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            rows = db.execute('SELECT * FROM events ORDER BY sequence').fetchall()
+        return version, rows
+
+    def restore_preview_schema(self, db, version):
+        db.execute('DROP TABLE IF EXISTS post_requests')
+        db.execute(f'PRAGMA user_version = {version}')
+
+    def test_closed_stdout_rejects_post_before_creating_store(self):
+        if os.name != 'posix':
+            self.skipTest('requires closing POSIX stdout before exec')
+        env = dict(os.environ, BUS_DIR=str(self.bus), TZ='UTC')
+        argv = ['/bin/sh', '-c', 'exec 1>&-; exec "$@"', 'sh', sys.executable,
+                '-X', 'utf8', CLI, 'post', '--from', 'A', '--to', 'B', '--body', 'closed']
+        result = command(argv, env)
+        with self.subTest(observation='clean failure'):
+            self.assertEqual(result.returncode, 1)
+            self.assert_failed_without_success(result)
+            self.assertNotIn(b'Traceback', result.stderr)
+        with self.subTest(observation='no store mutation'):
+            self.assertFalse(self.bus.exists())
+
+    def post_with_failed_output(self, sink, *, request_id=None):
+        env = dict(os.environ, BUS_DIR=str(self.bus), TZ='UTC')
+        body = 'Recoverable output failure'
+        args = ['post', '--from', 'A', '--to', 'B', '--body', body]
+        if request_id is not None:
+            args.extend(('--request-id', request_id))
+        result = subprocess.run(
+            [sys.executable, '-X', 'utf8', CLI, *args],
+            env=env, stdout=sink, stderr=subprocess.PIPE, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(result.stderr)
+        self.assertNotIn(b'Traceback', result.stderr)
+        self.assertNotIn(b'Exception ignored', result.stderr)
+        _, rows = self.stored_rows(self.bus)
+        if request_id is not None:
+            self.assertEqual(len(rows), 1, 'full output device must fail after the keyed commit')
+        if not rows:
+            self.assertIn(b'not attempted', result.stderr.lower())
+            self.assertNotIn(b'MSG-', result.stderr)
+            return
+        self.assertEqual(len(rows), 1)
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db:
+            message, stored_body = db.execute('SELECT message_id, body FROM events').fetchone()
+        self.assertEqual(stored_body, body)
+        self.assertIn(b'committed', result.stderr.lower())
+        self.assertIn(message.encode(), result.stderr)
+        if request_id is not None:
+            self.assertEqual(self.message_id(self.call(*args)), message)
+        view = self.read('B', '--all-hours')
+        self.assertEqual(view.count(b'### MSG-'), 1)
+        self.assert_message(view, message, body.encode())
+
+    def test_post_with_unread_pipe_reports_storage_outcome(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, 'wb') as sink:
+            self.post_with_failed_output(sink)
+
+    @unittest.skipUnless(Path('/dev/full').is_char_device(), 'requires /dev/full')
+    def test_post_with_full_output_device_reports_storage_outcome(self):
+        with Path('/dev/full').open('wb') as sink:
+            self.post_with_failed_output(sink)
+
+    @unittest.skipUnless(Path('/dev/full').is_char_device(), 'requires /dev/full')
+    def test_request_id_recovers_post_when_output_was_lost(self):
+        with Path('/dev/full').open('wb') as sink:
+            self.post_with_failed_output(sink, request_id='recover-lost-output')
+
+    def test_request_id_replays_identical_posts_and_is_scoped_to_sender(self):
+        def keyed(sender, body, now=NOW, request_id='job-1', **opts):
+            return self.call('post', '--from', sender, '--to', 'B', '--body', body,
+                             '--request-id', request_id, now=now, **opts)
+
+        original = self.message_id(keyed('A', 'Original request'))
+        self.assertEqual(self.message_id(keyed('A', 'Original request',
+                                               now='2026-12-11T00:01:00+00:00',
+                                               request_id=' job-1 ')), original)
+        body = self.root / 'same-request.txt'
+        body.write_bytes(b'Original request')
+        replay = self.call('post', '--from', 'A', '--to', 'B', '--body-file', body,
+                           '--request-id', 'job-1')
+        self.assertEqual(self.message_id(replay), original)
+        before = self.stored_rows(self.bus)
+        for change in (('--body', 'Original request\n'), ('--to', 'C'), ('--thread', 'different')):
+            with self.subTest(changed_field=change[0]):
+                base = ['--to', 'B', '--body', 'Original request']
+                if change[0] in base:
+                    base[base.index(change[0]) + 1] = change[1]
+                else:
+                    base.extend(change)
+                conflict = self.call('post', '--from', 'A', '--request-id', 'job-1', *base,
+                                     check=False)
+                self.assertEqual(conflict.returncode, 1)
+                self.assert_failed_without_success(conflict)
+                self.assertIn(b'request', conflict.stderr.lower())
+        self.assertEqual(self.stored_rows(self.bus), before)
+        other = self.message_id(keyed('C', 'Other sender'))
+        self.assertNotEqual(other, original)
+        first = self.message_id(self.post('Unkeyed', thread='-'))
+        second = self.message_id(self.post('Unkeyed', thread='-'))
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.read('B', '--all-hours').count(b'### MSG-'), 4)
+
+    def test_concurrent_retries_of_one_request_id_store_one_post(self):
+        barrier = threading.Barrier(6, timeout=10)
+
+        def submit(_):
+            barrier.wait()
+            return self.call('post', '--from', 'A', '--to', 'B', '--body', 'One post',
+                             '--request-id', 'concurrent-job', check=False)
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(submit, range(6)))
+        self.assertEqual([result.returncode for result in results], [0] * len(results),
+                         [result.stderr for result in results])
+        ids = {self.message_id(result) for result in results}
+        self.assertEqual(len(ids), 1)
+        view = self.read('B', '--all-hours')
+        self.assertEqual(view.count(b'### MSG-'), 1)
+        self.assert_message(view, ids.pop(), b'One post')
+
+    def test_standalone_status_and_orphan_receipt_routing_survives_upgrades(self):
+        original = self.message_id(self.post('Directed task'))
+        orphan_target = self.message_id(self.post('Broadcast task', to='@ALL'))
+        for verb in ('ack', 'done'):
+            self.call(verb, orphan_target, '--from', 'B')
+        manual = self.message_id(self.call('post', '--from', 'B', '--to', '@ALL',
+                                          '--type', 'STATUS', '--status', 'DONE', '--re',
+                                          orphan_target, '--body', 'Manual receipt'))
+        standalone = self.message_id(self.post('Standalone status', to='@ALL', kind='STATUS'))
+        legacy_statuses = {
+            status: self.message_id(self.post(f'Legacy standalone {status}', to='@ALL',
+                                             kind='STATUS', thread='-'))
+            for status in ('ACK', 'DONE', 'REJECTED')
+        }
+        self.call('ack', original, '--from', 'B')
+        database = self.bus / 'currierforge.sqlite3'
+        with closing(sqlite3.connect(database)) as db, db:
+            # Preview posts used a dash reference and no parent for these statuses.
+            db.executemany('UPDATE events SET status = ? WHERE message_id = ?',
+                           legacy_statuses.items())
+            preview_shape = db.execute("""
+                SELECT operation, status, reference, parent FROM events
+                WHERE body LIKE 'Legacy standalone %' ORDER BY sequence
+            """).fetchall()
+            self.assertEqual(preview_shape,
+                             [('post', status, '-', None) for status in legacy_statuses])
+            orphans = [row[0].encode() for row in db.execute(
+                'SELECT message_id FROM events WHERE parent = ?', (orphan_target,))]
+            self.assertEqual(len(orphans), 3)
+            db.execute('UPDATE events SET parent = NULL WHERE parent = ?', (orphan_target,))
+        before = self.stored_rows(self.bus)
+        stores = [self.bus]
+        for version in (1, 2):
+            preview = self.root / f'orphan v{version}'
+            shutil.copytree(self.bus, preview)
+            with closing(sqlite3.connect(preview / database.name)) as db, db:
+                self.restore_preview_schema(db, version)
+            stores.append(preview)
+        for store in stores:
+            for flags in ((), ('--raw', '--all-hours')):
+                stranger = self.read('STRANGER', '--type', 'STATUS', *flags, store=store)
+                with self.subTest(store=store.name, flags=flags):
+                    self.assertIn(standalone.encode(), stranger)
+                    self.assertEqual([mid for mid in orphans if mid in stranger], [])
+                    author = self.read('A', '--type', 'STATUS', *flags, store=store)
+                    self.assertIn(f'B ACK on {original}'.encode(), author)
+                    self.assertNotIn(orphan_target.encode(), author)
+                    opened = self.read('B', '--open', *flags, store=store)
+                    self.assertIn(original.encode(), opened)
+                    self.assertIn(orphan_target.encode(), opened)
+                    self.assertEqual([mid for mid in orphans if mid in opened], [])
+                for status, message in legacy_statuses.items():
+                    with self.subTest(store=store.name, flags=flags, standalone=status):
+                        self.assert_message(stranger, message, f'Legacy standalone {status}'.encode())
+                        record = stranger.split(f'### {message}\n'.encode(), 1)[1]
+                        header = record.partition(b'\n---\n')[0]
+                        self.assertIn(f'STATUS: {status}\nRE: -'.encode(), header)
+            with self.subTest(store=store.name, observation='reject child receipt'):
+                failed = self.call('done', manual, '--from', 'B', store=store, check=False)
+                self.assert_failed_without_success(failed)
+                self.assertIn(b'original', failed.stderr.lower())
+            with self.subTest(store=store.name, observation='retain all rows'):
+                self.assertEqual(self.stored_rows(store), before)
+            for status, message in legacy_statuses.items():
+                with self.subTest(store=store.name, ack_target=status):
+                    receipt = self.call('ack', message, '--from', 'B', store=store)
+                    self.assertEqual(receipt.stdout, b'ok\n')
+                    author = self.read('A', '--type', 'STATUS', '--raw', store=store)
+                    self.assertEqual(author.count(f'READ {message} BY B '.encode()), 1)
+
+    def test_timestamp_errors_are_clean_and_leave_store_intact(self):
+        for version in (1, 'current'):
+            for stamp in ('malformed timestamp', '2026-12-12T09:46:00'):
+                with self.subTest(version=version, stored_timestamp=stamp):
+                    store = self.root / f'bad time {version} {stamp[:4]}'
+                    self.post('Valid first row', now='2026-12-12T15:15:00+05:30', store=store)
+                    invalid = self.message_id(self.post('Invalid second row',
+                                                       now='2026-12-12T15:16:00+05:30',
+                                                       store=store))
+                    with closing(sqlite3.connect(store / 'currierforge.sqlite3')) as db, db:
+                        if version == 1:
+                            self.restore_preview_schema(db, version)
+                            db.execute("UPDATE events SET hour = '2026-12-12-15'")
+                        db.execute('UPDATE events SET timestamp = ? WHERE message_id = ?',
+                                   (stamp, invalid))
+                    before = self.stored_rows(store)
+                    args = () if version == 1 else ('--since', '09:00')
+                    result = self.call('read', '--all-hours', *args, now='2026-12-12T10:00:00+00:00',
+                                       store=store, check=False)
+                    self.assertEqual(self.stored_rows(store), before)
+                    self.assert_failed_without_success(result)
+                    self.assertNotIn(b'Traceback', result.stderr)
+                    self.assertEqual(len(result.stderr.splitlines()), 1)
+                    self.assertIn(b'timestamp', result.stderr.lower())
+                    self.assertIn(invalid.encode(), result.stderr)
+
+    def test_routing_labels_reject_invisible_and_multiline_characters(self):
+        target = self.message_id(self.post('Existing broadcast', to='@ALL'))
+        for char in ('\u200b', '\u202e', '\u2028', '\u2029'):
+            name = f'Left{char}Right'
+            cases = (
+                ('post', '--from', name, '--to', 'B', '--body', 'New row'),
+                ('post', '--from', 'A', '--to', name, '--body', 'New row'),
+                ('post', '--from', 'A', '--to', 'B', '--thread', name, '--body', 'New row'),
+                ('read', '--to', name),
+                ('read', '--thread', name),
+                ('ack', target, '--from', name),
+            )
+            for args in cases:
+                with self.subTest(character=ascii(char), operation=args):
+                    self.assert_failed_without_success(self.call(*args, check=False))
+        self.assertEqual(len(self.stored_rows(self.bus)[1]), 1)
+
+    def test_legacy_suspect_labels_are_visible_without_changing_routing(self):
+        label = 'legacy\u202ethread\u2028split'
+        sender = 'AL\u200bICE'
+        recipient = 'B\u200bOB'
+        legacy = self.message_id(self.post('Historic private body', to='BOB', thread='legacy'))
+        control = self.call('post', '--from', '  Åsa  ', '--to', ' 李 ', '--thread', ' café ',
+                            '--body', 'Ordinary Unicode')
+        self.assertRegex(control.stdout.decode('utf-8'), r'^MSG-\S+-Åsa-[0-9a-f]{32}\n$')
+        healthy = self.read(' 李 ', '--thread', ' café ')
+        self.assertIn('FROM: Åsa\nTO: 李\nTHREAD: café\n'.encode(), healthy)
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db, db:
+            db.execute('UPDATE events SET sender = ?, audience = ?, thread = ? WHERE message_id = ?',
+                       (sender, recipient, label, legacy))
+        before = self.stored_rows(self.bus)
+        self.assertNotIn(legacy.encode(), self.read('BOB', '--all-hours'))
+        normal = self.call('read', '--all-hours').stdout
+        self.assertIn(legacy.encode(), normal)
+        for text, prefix in ((label, b'THREAD: '), (sender, b'FROM: '), (recipient, b'TO: ')):
+            with self.subTest(header=prefix):
+                header = next(line for line in normal.split(b'\n') if line.startswith(prefix))
+                self.assertNotIn(text.encode(), header)
+                for char in (char for char in text if ord(char) > 127):
+                    self.assertIn(f'{ord(char):04x}'.encode(), header.lower())
+        self.assertEqual(self.stored_rows(self.bus), before)
+
+    def test_raw_body_framing_has_no_false_boundary_and_preserves_bytes(self):
+        path = self.root / 'framed.txt'
+        separators = ('\r', '\u2028', '\u2029', '\x85', '\v', '\f',
+                      '\x1c', '\x1d', '\x1e', '\n', '\r\n')
+        for count, separator in enumerate(separators):
+            with self.subTest(separator=ascii(separator)):
+                recipient = f'CASE-{count}'
+                body = f'prefix{separator}===\r\nsuffix\r\n'.encode()
+                path.write_bytes(body)
+                first = self.message_id(self.post(path, to=recipient, option='--body-file'))
+                next_message = self.message_id(self.post('Next body', to=recipient))
+                raw = self.read(recipient, '--raw')
+                header, _, payload = raw.partition(b'\n---\n')
+                self.assertIn(first.encode(), header)
+                framing = [line for line in header.split(b'\n') if line.startswith(b'BODY-LINES: ')]
+                self.assertEqual(len(framing), 1, header)
+                line_count = int(framing[0].split(b': ')[1])
+                lines = payload.split(b'\n')
+                self.assertEqual(b'\n'.join(lines[:line_count]), body)
+                self.assertEqual(lines[line_count:line_count + 2],
+                                 [b'===', f'### {next_message}'.encode()])
+
+    def test_all_hours_recovers_pending_work_until_an_addressed_sender_finishes(self):
+        older = self.message_id(self.post('Older pending work', to='B,C',
+                                          now='2026-12-12T12:59:59+00:00'))
+        recent = self.message_id(self.post('First current bucket', now='2026-12-12T13:00:00+00:00'))
+        now = '2026-12-12T14:00:00+00:00'
+        self.assertNotIn(older.encode(), self.read('B', '--open', now=now))
+        self.assertIn(recent.encode(), self.read('B', '--open', now=now))
+        self.assertIn(older.encode(), self.read('B', '--open', '--all-hours', now=now))
+        before = self.stored_rows(self.bus)
+        refused = self.call('done', older, '--from', 'A', now=now, check=False)
+        self.assert_failed_without_success(refused)
+        self.assertEqual(self.stored_rows(self.bus), before)
+        self.call('done', older, '--from', 'B', now=now)
+        self.assertNotIn(older.encode(), self.read('B', '--open', '--all-hours', now=now))
+        self.assertIn(older.encode(), self.read('C', '--open', '--all-hours', now=now))
+        own = self.message_id(self.post('Self-addressed pending work', to='A', now=now))
+        self.assertIn(own.encode(), self.read('A', '--open', '--all-hours', now=now))
+        self.call('done', own, '--from', 'A', now=now)
+        self.assertNotIn(own.encode(), self.read('A', '--open', '--all-hours', now=now))
+
+    def test_since_uses_latest_local_cutoff_inclusively(self):
+        cases = (
+            ('2026-12-12T10:00:00+00:00', '14:00', '2026-12-11T14:00:00+00:00'),
+            ('2026-12-12T01:00:00+00:00', '23:00', '2026-12-11T23:00:00+00:00'),
+            ('2026-12-12T00:15:00+00:00', '23:00', '2026-12-11T23:00:00+00:00'),
+            ('2026-12-12T00:15:00+05:30', '00:15', '2026-12-11T18:45:00+00:00'),
+        )
+        for number, (now, cutoff, at) in enumerate(cases):
+            with self.subTest(now=now, cutoff=cutoff):
+                to = f'CUTOFF-{number}'
+                earlier = datetime.fromisoformat(at) - timedelta(seconds=1)
+                before = self.message_id(self.post('Before cutoff', to=to, now=earlier.isoformat()))
+                match = self.message_id(self.post('At cutoff', to=to, now=at))
+                all_hours = self.read(to, '--all-hours', '--since', cutoff, now=now)
+                self.assertNotIn(before.encode(), all_hours)
+                self.assertIn(match.encode(), all_hours)
+                if number in (0, 1):
+                    self.assertNotIn(match.encode(), self.read(to, '--since', cutoff, now=now))
+
+    def test_since_selects_correct_occurrence_in_repeated_local_hour(self):
+        zone = 'America/New_York'
+        try:
+            ZoneInfo(zone)
+        except ZoneInfoNotFoundError:
+            self.skipTest('requires IANA tzdata for America/New_York')
+        first = self.message_id(self.post('First 01:45', now='2026-11-01T01:45:00-04:00'))
+        second = self.message_id(self.post('Second 01:45', now='2026-11-01T01:45:00-05:00'))
+        between = self.read('B', '--since', '01:45', '--all-hours',
+                            now=f'2026-11-01T01:30:00-05:00[{zone}]')
+        self.assertIn(first.encode(), between)
+        after = self.read('B', '--since', '01:45', '--all-hours',
+                          now=f'2026-11-01T01:46:00-05:00[{zone}]')
+        self.assertNotIn(first.encode(), after)
+        self.assertIn(second.encode(), after)
+
     def test_padded_addresses_filters_and_broadcast_keep_recipient_scope(self):
         original = self.message_id(self.call(
             'post', '--from', ' A ', '--to', ' B , C ', '--thread', ' alpha ',
@@ -280,7 +626,7 @@ class CurrierForge(unittest.TestCase):
             # Version 1 used the same table with the writer's local hour in each row.
             with db:
                 db.execute("UPDATE events SET hour = '2026-12-10-13'")
-                db.execute('PRAGMA user_version = 1')
+                self.restore_preview_schema(db, 1)
             preserved = db.execute(
                 'SELECT message_id, timestamp, body, parent FROM events ORDER BY sequence'
             ).fetchall()
@@ -289,7 +635,7 @@ class CurrierForge(unittest.TestCase):
         self.assertNotIn(original.encode(), self.read('B', '--open', now=read_at))
         self.assertIn(f'B DONE on {original}\n'.encode(), self.read('A', '--type', 'STATUS', now=read_at))
         with closing(sqlite3.connect(database)) as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(db.execute('SELECT DISTINCT hour FROM events').fetchall(),
                              [('2026-12-10-08',)])
             self.assertEqual(db.execute(
@@ -343,10 +689,10 @@ class CurrierForge(unittest.TestCase):
             store.mkdir()
             test_database = store / database.name
             shutil.copyfile(database, test_database)
-            if version == 1:
-                with closing(sqlite3.connect(test_database)) as db, db:
+            with closing(sqlite3.connect(test_database)) as db, db:
+                self.restore_preview_schema(db, version)
+                if version == 1:
                     db.execute("UPDATE events SET hour = '2026-12-10-13'")
-                    db.execute('PRAGMA user_version = 1')
             read_options = dict(store=store, now=read_at)
 
             for output in ((), ('--raw',)):
@@ -377,7 +723,7 @@ class CurrierForge(unittest.TestCase):
                 self.assert_message(all_open, addressed, b'Directed FYI')
                 with closing(sqlite3.connect(test_database)) as db:
                     self.assertEqual(stored_history(db), original_history)
-                    self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+                    self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
                     self.assertEqual([row[0] for row in db.execute('SELECT DISTINCT hour FROM events')],
                                      ['2026-12-10-08'])
 
@@ -575,7 +921,11 @@ if __name__ == '__main__':
     if sys.argv[1:2] == ['--invoke-cli']:
         from currierforge import main
 
-        raise SystemExit(main(sys.argv[3:], now=datetime.fromisoformat(sys.argv[2])))
+        stamp, separator, zone = sys.argv[2].partition('[')
+        now = datetime.fromisoformat(stamp)
+        if separator:
+            now = now.astimezone(ZoneInfo(zone.removesuffix(']')))
+        raise SystemExit(main(sys.argv[3:], now=now))
     if sys.argv[1:2] == ['--hold-sqlite-lock']:
         with closing(sqlite3.connect(sys.argv[2])) as db:
             db.execute('BEGIN IMMEDIATE')

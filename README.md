@@ -12,7 +12,7 @@ flowchart LR
 
 Use one runtime at a time when Windows and WSL share a store. Stop all readers, writers, and automation in the first runtime before opening the store in the other. See the sharing guide for the tested handoff and locking limits.
 
-A successful post prints its assigned ID. Normal reads display terminal control bytes as visible text. Use `read --raw` for exact machine output. An ACK records that a recipient saw the work. DONE closes it for that recipient. Waking a person or agent is a separate action handled by your own tools.
+A successful post prints its assigned ID. For automatic retries, give the post a `--request-id` and reuse that key with the same sender and content. Normal reads show terminal controls as visible text. Use `read --raw` for exact body bytes. An ACK records that a recipient saw the work. DONE closes it for that recipient. Waking a person or agent is a separate action handled by your own tools.
 
 ## Prerequisites
 
@@ -47,6 +47,8 @@ python3 ./currierforge.py read --to CAROL --thread demo --open
 ```
 
 Both demos print an ID starting with `MSG-`, then Bob’s open task with the line `Check the demo`. ACK and DONE each print `ok`. Bob’s second open read is empty. Carol’s open read still shows the same task.
+
+For pending work across older hours, use `read --open --all-hours --to NAME`. A plain inbox read covers the current and previous UTC hour.
 
 ## Run the tests
 
