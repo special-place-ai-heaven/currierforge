@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import sqlite3
@@ -69,6 +70,193 @@ class CurrierForge(unittest.TestCase):
         self.assertEqual(inbox.count(heading), 1)
         record_body = inbox.split(heading, 1)[1].partition(b'\n---\n')[2]
         self.assertTrue(record_body.startswith(body + b'\n===\n'), record_body[:200])
+
+    def inbox_page(self, recipient, *options, **kwargs):
+        output = self.call('inbox', '--to', recipient, *options, **kwargs).stdout
+        self.assertTrue(output.endswith(b'\n'))
+        self.assertEqual(output.count(b'\n'), 1)
+        page = json.loads(output.decode('utf-8'))
+        self.assertEqual(set(page), {'events', 'position'})
+        self.assertIsInstance(page['position'], str)
+        self.assertTrue(page['position'])
+        self.assertTrue(page['events'])
+        return page
+
+    def test_inbox_resume_uses_insertion_order_and_delivers_late_receipts(self):
+        old = '2026-11-01T04:30:00+00:00'
+        first = self.message_id(self.post('Archived task', to='B,C', now=old))
+        second = self.message_id(self.post('Same timestamp', to='B', now=old))
+        self.post('Private to D', to='D', now=old)
+        third = self.message_id(self.post('Backdated', to='B',
+                                          now='2026-10-01T04:30:00+00:00'))
+        before = self.stored_rows(self.bus)
+        page = self.inbox_page(' B ', '--limit', '2')
+        self.assertEqual([event['id'] for event in page['events']], [first, second])
+        self.assertEqual(self.inbox_page('B', '--limit', '2'), page)
+        tail = self.inbox_page('B', '--after', page['position'], '--limit', '2')
+        self.assertEqual([event['id'] for event in tail['events']], [third])
+        self.assertEqual(self.inbox_page('B', '--after', page['position'], '--limit', '2'),
+                         tail)
+        self.assertEqual(self.call('inbox', '--to', 'B', '--after', tail['position']).stdout,
+                         b'')
+        self.assertEqual(self.stored_rows(self.bus), before)
+        self.call('done', first, '--from', 'B')
+        saved = self.stored_rows(self.bus)
+        following = self.inbox_page('B', '--after', tail['position'])
+        self.assertEqual(len(following['events']), 1)
+        receipt = following['events'][0]
+        self.assertEqual(receipt, {'id': saved[1][-1][1], 'op': 'done', 'from': 'B',
+                                   'thread': '-', 'type': 'STATUS', 'status': 'DONE',
+                                   'parent': first})
+        self.assertEqual(self.inbox_page('B', '--after', tail['position']), following)
+        self.assertEqual(self.call('inbox', '--to', 'B', '--after',
+                                   following['position']).stdout, b'')
+        self.assertEqual(self.stored_rows(self.bus), saved)
+        def heading(message):
+            return f'### {message}\n'.encode()
+
+        self.assertNotIn(heading(first), self.read('B', '--all-hours', '--open'))
+        self.assertIn(heading(second), self.read('B', '--all-hours', '--open'))
+        self.assertIn(heading(first), self.read('C', '--all-hours', '--open'))
+        self.assertNotIn(heading(first), self.read('C', '--open'))
+
+    def test_inbox_rejects_bad_positions_and_recovers_saved_shared_prefix(self):
+        empty_store = self.root / 'absent store'
+        with self.subTest(observation='uninitialized store stays absent'):
+            self.assertEqual(self.call('inbox', '--to', 'B', store=empty_store).stdout, b'')
+            self.assert_cli_unavailable('fetch', 'MSG-absent-fixture', '--to', 'B',
+                                        store=empty_store)
+            self.assertFalse(empty_store.exists())
+        anchor = self.message_id(self.post('Anchor', to='B,C'))
+        saved = self.inbox_page('B')['position']
+        self.assertNotEqual(self.inbox_page('C')['position'], saved)
+        next_id = self.message_id(self.post('Next', to='B'))
+        database = self.bus / 'currierforge.sqlite3'
+        clone = self.root / 'cloned store'
+        clone.mkdir()
+        shutil.copyfile(database, clone / database.name)
+        continued = self.inbox_page('B', '--after', saved, store=clone)
+        self.assertEqual([event['id'] for event in continued['events']], [next_id])
+        with closing(sqlite3.connect(clone / database.name)) as db, db:
+            db.execute("UPDATE events SET audience = 'C' WHERE message_id = ?", (anchor,))
+        self.assert_cli_unavailable('inbox', '--to', 'B', '--after', saved, store=clone)
+        with closing(sqlite3.connect(clone / database.name)) as db, db:
+            db.execute('DELETE FROM events WHERE message_id = ?', (anchor,))
+        self.assert_cli_unavailable('inbox', '--to', 'B', '--after', saved, store=clone)
+        before = self.stored_rows(self.bus)
+        for recipient, position in [('C', saved), ('b', saved), ('B', '!invalid!'),
+                                    ('B', ''), ('B', ' ')]:
+            with self.subTest(recipient=recipient, position=position):
+                self.assert_cli_unavailable('inbox', '--to', recipient, '--after', position)
+        for bad_label in ('@ALL', 'B,C', ' '):
+            with self.subTest(label=bad_label):
+                self.assert_cli_unavailable('inbox', '--to', bad_label)
+        for limit in ('0', '201', '-1', 'many'):
+            with self.subTest(limit=limit):
+                self.assert_cli_unavailable('inbox', '--to', 'B', '--limit', limit)
+        self.assertEqual(self.stored_rows(self.bus), before)
+
+    def assert_cli_unavailable(self, *args, **kwargs):
+        result = self.call(*args, check=False, **kwargs)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+        return result
+
+    def test_inbox_limits_bound_visible_events_across_filtered_pages(self):
+        self.post('Seed', to='D')
+        expected = [f'MSG-fixture-B-{index:032x}' for index in range(210)]
+        hidden = [f'MSG-fixture-D-{index:032x}' for index in range(210)]
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db, db:
+            db.executemany("""
+                INSERT INTO events (message_id, operation, timestamp, hour, sender, audience,
+                                    thread, kind, priority, status, reference, parent, body)
+                SELECT ?, operation, timestamp, hour, sender, ?,
+                       thread, kind, priority, status, reference, parent, body
+                FROM events WHERE sequence = 1
+            """, [(message, recipient) for pair in zip(expected, hidden)
+                  for message, recipient in zip(pair, ('B', 'D'))])
+        position = None
+        ids = []
+        for remaining in (50, 50, 50, 50, 10):
+            options = ('--after', position) if position else ()
+            page = self.inbox_page('B', *options)
+            self.assertEqual(len(page['events']), remaining)
+            ids.extend(event['id'] for event in page['events'])
+            position = page['position']
+        self.assertEqual(ids, expected)
+        self.assertEqual(self.call('inbox', '--to', 'B', '--after', position).stdout, b'')
+        largest = self.inbox_page('B', '--limit', '200')
+        self.assertEqual([event['id'] for event in largest['events']], expected[:200])
+        single = self.inbox_page('B', '--limit', '1')
+        self.assertEqual([event['id'] for event in single['events']], expected[:1])
+
+    def test_fetch_matches_normal_and_raw_output_without_bulk_body_delivery(self):
+        body = 'Long standalone body Ł ' * 3500 + '\nUTF-8 raw control \x1b[31mred\x1b[0m\n'
+        source = self.root / 'long body.txt'
+        source.write_bytes(body.encode('utf-8'))
+        message = self.message_id(self.post(source, option='--body-file'))
+        before = self.stored_rows(self.bus)
+        for options in ((), ('--raw',)):
+            expected = self.read('B', '--all-hours', *options)
+            actual = self.call('fetch', message, '--to', ' B ', *options).stdout
+            self.assertEqual(actual, expected)
+            self.assertIn(b'Long standalone body', actual)
+            self.assertEqual(b'\x1b[31m' in actual, bool(options))
+        metadata = self.inbox_page('B')
+        self.assertEqual(metadata['events'], [{'id': message, 'op': 'post', 'from': 'A',
+                                              'thread': 'alpha', 'type': 'TASK',
+                                              'status': 'OPEN'}])
+        output = self.call('inbox', '--to', 'B').stdout
+        self.assertNotIn(b'Long standalone body', output)
+        self.assertLess(len(output), 1024)
+        denied = self.assert_cli_unavailable('fetch', message, '--to', 'C')
+        absent = self.assert_cli_unavailable('fetch', 'MSG-absent-fixture', '--to', 'C')
+        self.assertEqual(denied.returncode, absent.returncode)
+        self.assertEqual(denied.stderr, absent.stderr)
+        self.assertTrue(denied.stderr)
+        self.assert_cli_unavailable('fetch', message[:-1], '--to', 'B')
+        self.assert_cli_unavailable('fetch', message, '--to', '@ALL')
+        self.assertEqual(self.stored_rows(self.bus), before)
+
+    def test_incremental_visibility_follows_legacy_parent_routing(self):
+        first = self.message_id(self.post('Directed task', to='B,C'))
+        broadcast = self.message_id(self.post('Broadcast task', to='@ALL',
+                                              thread='broadcast'))
+        self.call('ack', first, '--from', 'B')
+        self.call('seen', first, '--from', 'B')
+        ack, seen = (row[1] for row in self.stored_rows(self.bus)[1][-2:])
+        invalid = 'MSG-fixture-D-invalid-receipt'
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as db, db:
+            db.execute("""
+                INSERT INTO events (message_id, operation, timestamp, hour, sender, audience,
+                                    thread, kind, priority, status, reference, parent, body)
+                SELECT ?, operation, timestamp, hour, 'D', audience,
+                       thread, kind, priority, status, reference, parent, body
+                FROM events WHERE message_id = ?
+            """, (invalid, ack))
+        before = self.stored_rows(self.bus)
+        for recipient, expected in [('A', [broadcast, ack, seen]),
+                                    ('B', [first, broadcast, ack, seen]),
+                                    ('C', [first, broadcast, ack, seen]),
+                                    ('D', [broadcast])]:
+            with self.subTest(recipient=recipient):
+                events = self.inbox_page(recipient)['events']
+                self.assertEqual([event['id'] for event in events], expected)
+                status = self.read(recipient, '--all-hours', '--thread', 'alpha',
+                                   '--type', 'STATUS')
+                self.assertNotIn(b' BY D ', status)
+                self.assert_cli_unavailable('fetch', invalid, '--to', recipient)
+                if ack in expected:
+                    self.assertEqual([event['parent'] for event in events[-2:]], [first] * 2)
+                    ack_text = self.call('fetch', ack, '--to', recipient).stdout
+                    seen_text = self.call('fetch', seen, '--to', recipient).stdout
+                    self.assertIn(f'### {ack}\n'.encode(), ack_text)
+                    self.assertEqual(ack_text + seen_text, status)
+                    self.assertRegex(seen_text, rb'^READ [^ ]+ BY B @ [^\n]+\n$')
+                else:
+                    self.assertNotIn(f'READ {first} BY B '.encode(), status)
+                    self.assert_cli_unavailable('fetch', ack, '--to', recipient)
+        self.assertEqual(self.stored_rows(self.bus), before)
 
     def test_exact_unicode_crlf_and_trailing_lf_from_native_body_file(self):
         path = self.root / 'źródło hello 世界.txt'

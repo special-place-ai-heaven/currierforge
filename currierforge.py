@@ -2,6 +2,8 @@
 """CurrierForge, a local team message bus for Windows and Linux."""
 
 import argparse
+import base64
+import json
 import os
 import re
 import sqlite3
@@ -30,7 +32,38 @@ IS_ORIGINAL_POST = f"""
              AND e.status IN {MANUAL_RECEIPT_STATUSES} AND e.reference <> '-')
 """
 ORIGINAL_POSTS = f"""
-    SELECT e.* FROM events AS e WHERE {IS_ORIGINAL_POST}
+    SELECT e.message_id, e.audience, e.thread, e.sender, e.hour
+    FROM events AS e WHERE {IS_ORIGINAL_POST}
+"""
+EVENT_ROUTING = f"""
+    ({IS_ORIGINAL_POST}) AS is_original,
+    parent.audience AS parent_audience, parent.thread AS parent_thread,
+    parent.sender AS parent_sender
+"""
+EVENT_ROWS = """
+    FROM events AS e LEFT JOIN originals AS parent ON parent.message_id = e.parent
+"""
+INBOX_FIELDS = """
+    e.sequence, e.message_id, e.operation, e.sender, e.audience, e.thread, e.kind, e.status, e.parent
+"""
+INBOX_PAGE = f"""
+    WITH originals AS ({ORIGINAL_POSTS})
+    SELECT {INBOX_FIELDS}, {EVENT_ROUTING}
+    {EVENT_ROWS}
+    WHERE e.sequence > ?
+    ORDER BY e.sequence
+"""
+INBOX_ANCHOR = f"""
+    WITH originals AS ({ORIGINAL_POSTS})
+    SELECT e.sequence, e.sender, e.audience, {EVENT_ROUTING}
+    {EVENT_ROWS}
+    WHERE e.message_id = ?
+"""
+FETCH_EVENT = f"""
+    WITH originals AS ({ORIGINAL_POSTS})
+    SELECT e.*, {EVENT_ROUTING}
+    {EVENT_ROWS}
+    WHERE e.message_id = ?
 """
 
 
@@ -166,16 +199,21 @@ def create_events_table(db: sqlite3.Connection) -> None:
     db.execute(f"PRAGMA application_id = {APP_ID}")
 
 
-@contextmanager
-def open_store():
+def store_path() -> Path:
     root = store_directory()
     if ((root / ".lock").exists()
             or ((root / "queue").is_dir() and (root / "archive").is_dir())
             or any(root.glob("BUS-[0-9]*.md"))
             or any((root / "archive").glob("BUS-[0-9]*.md"))):
         raise BusError("BUS_DIR is a legacy Bash store; choose a separate CurrierForge directory")
-    root.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(root / STORE_NAME, timeout=BUSY_TIMEOUT_SECONDS,
+    return root / STORE_NAME
+
+
+@contextmanager
+def open_store():
+    path = store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS,
                                  isolation_level=None)) as db:
         db.row_factory = sqlite3.Row
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
@@ -184,6 +222,24 @@ def open_store():
         db.execute("PRAGMA foreign_keys = ON")
         initialize_schema(db)
         yield db
+
+
+@contextmanager
+def open_query_store():
+    path = store_path()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        yield None
+        return
+    uri = path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_SECONDS,
+                                 isolation_level=None)) as db, db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
+        if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+            raise BusError("store must use SQLite DELETE journal mode")
+        yield db if schema_version(db) else None
 
 
 def add_event(db: sqlite3.Connection, args: argparse.Namespace, now: datetime | None) -> str:
@@ -292,6 +348,20 @@ def render_event(event: sqlite3.Row, *, raw: bool) -> str:
     return f"{header}{body}\n===\n"
 
 
+def visible_audience(event: sqlite3.Row, recipient: str | None) -> set[str] | None:
+    receipt = not event["is_original"]
+    audience_text = event["parent_audience"] if receipt else event["audience"]
+    if audience_text is None:
+        return None
+    audience = audience_names(audience_text)
+    if receipt and addressed_receipt_sender(event["sender"], audience) is None:
+        return None
+    if recipient and "@ALL" not in audience and recipient not in audience:
+        if not receipt or recipient != stored_label(event["parent_sender"]):
+            return None
+    return audience
+
+
 def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime | None) -> None:
     current = now if now is not None else datetime.now().astimezone()
     current_utc = current.astimezone(timezone.utc)
@@ -304,11 +374,8 @@ def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime |
         db.execute("BEGIN")
         records = db.execute(f"""
             WITH originals AS ({ORIGINAL_POSTS})
-            SELECT e.*, ({IS_ORIGINAL_POST}) AS is_original,
-                   parent.audience AS parent_audience, parent.thread AS parent_thread,
-                   parent.sender AS parent_sender
-            FROM events AS e
-            LEFT JOIN originals AS parent ON parent.message_id = e.parent
+            SELECT e.*, {EVENT_ROUTING}
+            {EVENT_ROWS}
             {hour_filter}
             ORDER BY e.hour, e.sequence
         """, hour_params).fetchall()
@@ -327,18 +394,11 @@ def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime |
 
     matching = records if cutoff is None else [event for event in records if event_timestamp(event) >= cutoff]
     for event in matching:
+        audience = visible_audience(event, args.to)
+        if audience is None:
+            continue
         receipt = not event["is_original"]
-        if receipt and event["parent_audience"] is None:
-            continue
-        audience_text = event["parent_audience"] if receipt else event["audience"]
-        sender = stored_label(event["parent_sender"] if receipt else event["sender"])
         thread = stored_label(event["parent_thread"] if receipt else event["thread"])
-        audience = audience_names(audience_text)
-        if receipt and addressed_receipt_sender(event["sender"], audience) is None:
-            continue
-        if args.to and "@ALL" not in audience and args.to not in audience:
-            if not receipt or args.to != sender:
-                continue
         if ((args.thread and args.thread != thread)
                 or (args.type and args.type != stored_label(event["kind"]))):
             continue
@@ -351,6 +411,66 @@ def read_inbox(db: sqlite3.Connection, args: argparse.Namespace, now: datetime |
         sys.stdout.write(render_event(event, raw=args.raw))
     if not records:
         print("(no messages this hour)")
+
+
+def encode_position(recipient: str, message_id: str) -> str:
+    payload = json.dumps([1, recipient, message_id], separators=(",", ":")).encode("ascii")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def inbox_anchor(db: sqlite3.Connection | None, recipient: str, position: str) -> int:
+    invalid = "invalid inbox position for this recipient and store"
+    try:
+        padded = position + "=" * (-len(position) % 4)
+        payload = base64.b64decode(padded, altchars=b"-_", validate=True)
+        version, label, message_id = json.loads(payload)
+    except (ValueError, TypeError, RecursionError):
+        raise BusError(invalid) from None
+    if (type(version) is not int or version != 1 or label != recipient
+            or not isinstance(message_id, str) or encode_position(recipient, message_id) != position):
+        raise BusError(invalid)
+    try:
+        anchor = db.execute(INBOX_ANCHOR, (message_id,)).fetchone() if db is not None else None
+    except UnicodeError:
+        raise BusError(invalid) from None
+    if anchor is None or visible_audience(anchor, recipient) is None:
+        raise BusError(invalid)
+    return anchor["sequence"]
+
+
+def inbox_page(db: sqlite3.Connection | None, args: argparse.Namespace) -> str:
+    anchor = inbox_anchor(db, args.to, args.after) if args.after is not None else 0
+    if db is None:
+        return ""
+    events = []
+    with closing(db.execute(INBOX_PAGE, (anchor,))) as rows:
+        for event in rows:
+            if visible_audience(event, args.to) is None:
+                continue
+            item = {
+                "id": event["message_id"],
+                "op": event["operation"],
+                "from": event["sender"],
+                "thread": event["thread"],
+                "type": event["kind"],
+                "status": event["status"],
+            }
+            if not event["is_original"]:
+                item["parent"] = event["parent"]
+            events.append(item)
+            if len(events) == args.limit:
+                break
+    if not events:
+        return ""
+    position = encode_position(args.to, events[-1]["id"])
+    return json.dumps({"events": events, "position": position}, separators=(",", ":")) + "\n"
+
+
+def fetch_event(db: sqlite3.Connection | None, args: argparse.Namespace) -> str:
+    event = db.execute(FETCH_EVENT, (args.message_id,)).fetchone() if db is not None else None
+    if event is None or visible_audience(event, args.to) is None:
+        raise BusError("message unavailable for this recipient")
+    return render_event(event, raw=args.raw)
 
 
 def header_value(value: str) -> str:
@@ -389,6 +509,16 @@ def since_value(value: str) -> str:
     return value
 
 
+def inbox_limit(value: str) -> int:
+    try:
+        limit = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected an integer from 1 through 200") from None
+    if not 1 <= limit <= 200:
+        raise argparse.ArgumentTypeError("expected an integer from 1 through 200")
+    return limit
+
+
 def cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="currierforge", description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command")
@@ -412,6 +542,14 @@ def cli() -> argparse.ArgumentParser:
     read.add_argument("--open", action="store_true")
     read.add_argument("--all-hours", action="store_true")
     read.add_argument("--raw", action="store_true", help="write stored text without escaping terminal controls")
+    inbox = commands.add_parser("inbox", allow_abbrev=False, help="page through visible event metadata")
+    inbox.add_argument("--to", required=True, type=sender_value)
+    inbox.add_argument("--after", metavar="POSITION")
+    inbox.add_argument("--limit", type=inbox_limit, default=50)
+    fetch = commands.add_parser("fetch", allow_abbrev=False, help="read one visible event by ID")
+    fetch.add_argument("message_id")
+    fetch.add_argument("--to", required=True, type=sender_value)
+    fetch.add_argument("--raw", action="store_true", help="write stored text without escaping terminal controls")
     for operation in ("ack", "done", "seen"):
         receipt = commands.add_parser(operation, allow_abbrev=False, help=f"record {operation}")
         receipt.add_argument("message_id", type=header_value)
@@ -452,6 +590,18 @@ def emit_write_result(result: str, command: str) -> None:
         raise BusError(f"{command} receipt committed; could not write confirmation to stdout: {error}") from error
 
 
+def emit_query_result(result: str) -> None:
+    if not result:
+        return
+    require_write_stdout("output")
+    try:
+        sys.stdout.write(result)
+        sys.stdout.flush()
+    except (OSError, ValueError) as error:
+        discard_failed_output(sys.stdout)
+        raise BusError(f"could not write output to stdout: {error}") from error
+
+
 def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure") and not stream.closed:
@@ -461,8 +611,14 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
     if args.command in (None, "help"):
         parser.print_help()
         return 0
-    writes_event = args.command not in ("read", "archive")
     try:
+        if args.command in ("inbox", "fetch"):
+            query = inbox_page if args.command == "inbox" else fetch_event
+            with open_query_store() as db:
+                result = query(db, args)
+            emit_query_result(result)
+            return 0
+        writes_event = args.command not in ("read", "archive")
         if writes_event:
             require_write_stdout("post" if args.command == "post" else "receipt")
         with open_store() as db:
