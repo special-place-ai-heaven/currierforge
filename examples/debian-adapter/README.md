@@ -7,19 +7,25 @@ Use this adapter on a local Linux filesystem when you need the legacy Bash comma
 From the repository root in Bash, use an empty private directory for this rehearsal. The adapter prints wake instructions for the caller. It does not send notifications.
 
 ```bash
-export BUS_DIR="$(mktemp -d)"
-adapter=./examples/debian-adapter/bus.sh
-posted="$(bash "$adapter" post --from ALICE --to BOB --wake BOB --type TASK \
-  --thread demo --request-id demo-task --body 'Check the sample')"
-task="$(printf '%s\n' "$posted" | head -n 1)"
-printf '%s\n' "$posted"
-bash "$adapter" wakecheck --to BOB
-bash "$adapter" read --to BOB
-bash "$adapter" ack "$task" --from BOB
-bash "$adapter" post --from BOB --to ALICE --wake ALICE --type ANSWER \
-  --thread demo --re "$task" --request-id demo-answer --body 'Sample checked'
-bash "$adapter" done "$task" --from BOB
-bash "$adapter" read --to ALICE --all --all-hours
+if scratch="$(mktemp -d)" &&
+   [[ -n "$scratch" && -d "$scratch" ]] &&
+   export BUS_DIR="$scratch"; then
+  adapter=./examples/debian-adapter/bus.sh
+  posted="$(bash "$adapter" post --from ALICE --to BOB --wake BOB --type TASK \
+    --thread demo --request-id demo-task --body 'Check the sample')"
+  task="$(printf '%s\n' "$posted" | head -n 1)"
+  printf '%s\n' "$posted"
+  bash "$adapter" wakecheck --to BOB
+  bash "$adapter" read --to BOB
+  bash "$adapter" ack "$task" --from BOB
+  bash "$adapter" post --from BOB --to ALICE --wake ALICE --type ANSWER \
+    --thread demo --re "$task" --request-id demo-answer --body 'Sample checked'
+  bash "$adapter" done "$task" --from BOB
+  bash "$adapter" read --to ALICE --all --all-hours
+else
+  echo 'Could not prepare the demo store' >&2
+  false
+fi
 ```
 
 The first line of the task output contains its message ID. For a named `ANSWER`, supply the original `TASK` or direct `QUESTION` ID with `--re`. The person replying must have been addressed on the original. Set both `--to` and `--wake` to its sender. A receipt records progress silently.
@@ -52,19 +58,26 @@ Leave the running installation, routing and store unchanged. This update require
 Use a quiescent, offline copy of the legacy history. Choose a new destination and a separate private directory for dispute details. Keep both outside the legacy directory and the checkout. The following example assumes `LEGACY` points to a synthetic legacy fixture.
 
 ```bash
-: "${LEGACY:?Set LEGACY to the offline fixture directory}"
-scratch="$(mktemp -d)"
-mkdir -m 700 "$scratch/private"
-importer=./examples/debian-adapter/cf_import_debian.py
-python3 -B "$importer" import --legacy "$LEGACY" \
-  --store "$scratch/store" --private-dir "$scratch/private" &&
-python3 -B "$importer" reconcile --legacy "$LEGACY" \
-  --store "$scratch/store" --private-dir "$scratch/private"
+(
+  : "${LEGACY:?Set LEGACY to the offline fixture directory}"
+  [[ -d "$LEGACY" ]] || { echo 'Missing fixture directory' >&2; exit 1; }
+  scratch="$(mktemp -d)" || exit 1
+  [[ -n "$scratch" && -d "$scratch" ]] || exit 1
+  mkdir -m 700 -- "$scratch/private" || exit 1
+  printf 'Rehearsal directory: %s\n' "$scratch"
+  importer=./examples/debian-adapter/cf_import_debian.py
+  python3 -B "$importer" import --legacy "$LEGACY" \
+    --store "$scratch/store" --private-dir "$scratch/private" &&
+  python3 -B "$importer" reconcile --legacy "$LEGACY" \
+    --store "$scratch/store" --private-dir "$scratch/private"
+)
 ```
 
 Check the source path and copy before importing. Supply at least one complete message or `READ` receipt in a `BUS-YYYY-MM-DD-HH.md` file at the top level or under `archive/`, or in a `queue/*.msg` file. Use UTF-8 and end each line with a newline. Each message must close with a `===` line in the file where it started, even when an archive and a current file cover the same hour. If a file is incomplete, recover the original bytes from the offline source before retrying. Adding a delimiter by hand could hide missing work.
 
 If a header includes `BODY-LINES`, it must appear once and contain a positive decimal count of up to 18 digits with no leading zero. Blank lines, literal `===` lines and copied headings all count as body lines. A separate `===` must follow the counted text. For example, a three-line body containing `First`, `===` and `Third` needs a fourth line for the closing delimiter.
+
+**Check uncounted messages against an independent record.** Without `BODY-LINES`, the importer takes the next `===` line as the end of the body. It rejects a complete embedded header with a recognized message ID. If the first message lost its closing line and the next ID is malformed, the importer can silently include the second message in the first body. Reconciliation uses the same parser and can pass in that case. Compare expected IDs, message boundaries and open tasks with a trusted backup or sender records. Stop if anything is missing or combined and recover the original files before retrying.
 
 Keep each saved inbox position with the history it came from. A unique accepted message ID can identify the last message read even when the byte offset is stale. If the ID occurs more than once, the importer needs the start of a known hour or the start or end of a matching record in that hour. Otherwise it stops before publishing the store.
 
