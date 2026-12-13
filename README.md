@@ -65,6 +65,8 @@ The tests use disposable stores. Keep real messages out of test fixtures.
 ## Documentation
 
 - [Native setup and body files](docs/wiki/Native-setup.md)
+- [Debian adapter and legacy import](examples/debian-adapter/README.md)
+- [Proposed Windows, Debian and private VPS deployment](docs/deployment-plan.md)
 - [CLI reference](docs/wiki/CLI-reference.md)
 - [Sharing across Windows and Linux](docs/wiki/Sharing-and-receipts.md)
 - [Storage and compatibility](docs/wiki/Storage-and-compatibility.md)
