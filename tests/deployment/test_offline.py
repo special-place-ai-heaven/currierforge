@@ -1,6 +1,7 @@
 """Independent checks for the offline A0/A1 deployment fixtures."""
 
 import base64
+from copy import deepcopy
 import hashlib
 import json
 import os
@@ -353,6 +354,13 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(first, prefix)
         following = self.contract.page_prefix(events[len(first):], after=first[-1]["position"])
         self.assertEqual(first + following, events)
+        self.assertEqual(
+            self.contract.decode_page(expected_wire, scope=RIGHT_SCOPE, after=after),
+            frame(exact, after=after),
+        )
+        with self.assertRaises(ValueError):
+            self.contract.decode_page(wire(frame(events[:4], after=after)),
+                                      scope=RIGHT_SCOPE, after=after)
 
     def test_full_empty_and_left_receipt_pages_match_independent_frame(self):
         for name, vector in self.fixture["pages"].items():
@@ -462,9 +470,10 @@ class ContractTests(unittest.TestCase):
     def new_run(self):
         from tests.deployment.scenario import FixtureRun
 
-        messages = {name: self.fixture[name] for name in
+        fixture = deepcopy(self.fixture)
+        messages = {name: fixture[name] for name in
                     ("task", "next_task", "multi_task", "answer")}
-        return FixtureRun(messages, self.fixture["receipts"], self.fixture["routing"])
+        return FixtureRun(messages, fixture["receipts"], fixture["routing"])
 
     def test_page_denies_inactive_assignment_or_different_principal_without_leaking(self):
         run = self.new_run()
@@ -623,6 +632,275 @@ class ContractTests(unittest.TestCase):
                                                    confirmed_at=confirmation, now=now),
                         expected,
                     )
+
+    def test_queue_retries_use_original_identity_and_immutable_received_bytes(self):
+        for label, alias, mutation, verdict in (
+            ("same key and bytes", "alias", {}, "replay"),
+            ("same key different bytes", "alias", {"body_b64": "eA=="}, "conflict"),
+            ("changed same symbol", "task", {"body_b64": "eA=="}, "conflict"),
+        ):
+            with self.subTest(case=label):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "task"), "queued")
+                _, _, original_page = run.page("BUILDER")
+                original_wire = wire(original_page)
+                self.assertEqual(run.restart(), "restored")
+                before = wire(run.state)
+                run.messages[alias] = dict(self.task, **mutation)
+                self.assertEqual(run.queue("LEAD", alias), verdict)
+                self.assertEqual(wire(run.state), before)
+                self.assertEqual(wire(run.page("BUILDER")[2]), original_wire)
+                self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+                self.assertEqual([entry["event_id"] for entry in run.page("BUILDER")[2]],
+                                 ["task", "next_task"])
+
+    def test_queue_retry_cutoff_and_uncertain_clock_keep_final_confirmation(self):
+        run = self.new_run()
+        run.messages["alias"] = dict(self.task)
+        run.messages["changed"] = dict(self.task, body_b64="eA==")
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        pending = wire(run.state)
+        self.assertEqual(run.queue("LEAD", "alias", now=2 * RETENTION_SECONDS), "replay")
+        self.assertEqual(run.queue("LEAD", "alias", now=None), "reconcile")
+        self.assertEqual(wire(run.state), pending)
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        self.assertEqual(run.restart(), "restored")
+        for now, alias, expected in (
+            (9, "alias", "reconcile"), (None, "alias", "reconcile"),
+            (10 + RETENTION_SECONDS - 1, "alias", "replay"),
+            (10 + RETENTION_SECONDS, "alias", "replay"),
+            (10 + RETENTION_SECONDS, "changed", "conflict"),
+            (11 + RETENTION_SECONDS, "alias", "stale"),
+            (11 + RETENTION_SECONDS, "changed", "stale"),
+        ):
+            with self.subTest(now=now, alias=alias):
+                before = wire(run.state)
+                self.assertEqual(run.queue("LEAD", alias, now=now), expected)
+                self.assertEqual(wire(run.state), before)
+                self.assertEqual(run.state["confirmed_at"]["task"], 10)
+
+    def test_uncertain_or_backwards_retry_clock_requires_reconciliation(self):
+        for confirmed_at, now in ((10, 9), (10, None), (None, None)):
+            with self.subTest(confirmed_at=confirmed_at, now=now):
+                changed = dict(self.task, body_b64="eA==")
+                self.assertEqual(self.contract.retry_result(
+                    self.task, self.task, confirmed_at=confirmed_at, now=now), "reconcile")
+                self.assertEqual(self.contract.retry_result(
+                    self.task, changed, confirmed_at=confirmed_at, now=now), "reconcile")
+        self.assertEqual(self.contract.retry_result(
+            self.task, self.task, confirmed_at=10, now=10), "replay")
+        self.assertEqual(self.contract.retry_result(
+            self.task, dict(self.task, request_id="other"), confirmed_at=10, now=None), "new")
+
+    def test_withdrawn_edge_denies_page_apply_confirm_and_new_reply(self):
+        for operation, preapplied in (("page", False), ("apply", False),
+                                      ("confirm", True), ("reply", True)):
+            with self.subTest(operation=operation):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "task"), "queued")
+                self.assertEqual([entry["event_id"] for entry in run.page("BUILDER")[2]],
+                                 ["task"])
+                if preapplied:
+                    self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                run.routes["edges"]["A"].remove(["LEAD", "BUILDER", "TASK"])
+                before = wire(run.state)
+                if operation == "page":
+                    with self.assertRaisesRegex(PermissionError, "^forbidden$"):
+                        run.page("BUILDER")
+                elif operation == "apply":
+                    self.assertEqual(run.deliver("BUILDER", "task"), "forbidden")
+                elif operation == "confirm":
+                    self.assertEqual(run.confirm("BUILDER", "task", 10), "forbidden")
+                else:
+                    self.assertEqual(run.queue("BUILDER", "answer"), "forbidden")
+                self.assertEqual(wire(run.state), before)
+
+    def test_original_sender_reassignment_denies_pending_and_new_returns(self):
+        for operation in ("pending receipt", "pending answer", "new receipt", "new answer"):
+            with self.subTest(operation=operation):
+                run = self.new_run()
+                is_answer = operation.endswith("answer")
+                pending = operation.startswith("pending")
+                target = "task" if is_answer else "multi_task"
+                returned = "answer" if is_answer else "done"
+                self.assertEqual(run.routes["registrations"]["LEAD"],
+                                 self.fixture["routing"]["registrations"]["LEAD"])
+                self.assertEqual(run.state["registrations"]["LEAD"],
+                                 self.fixture["routing"]["registrations"]["LEAD"])
+                self.assertEqual(run.queue("LEAD", target), "queued")
+                self.assertEqual(run.deliver("BUILDER", target), "inserted")
+                if pending:
+                    if is_answer:
+                        self.assertEqual(run.queue("BUILDER", returned), "queued")
+                    else:
+                        self.assertEqual(run.receipt("BUILDER", returned), "recorded")
+                    self.assertEqual([entry["event_id"] for entry in run.page("LEAD")[2]],
+                                     [returned])
+                replacement = ["A", "replacement", "LEAD"]
+                run.routes["devices"]["A"]["LEAD"] = ["replacement"]
+                run.routes["registrations"]["LEAD"] = replacement
+                run.state["registrations"]["LEAD"] = replacement
+                self.assertEqual(run.principal("LEAD"), ("A", "LEAD"))
+                before = wire(run.state)
+                if pending:
+                    with self.assertRaisesRegex(PermissionError, "^forbidden$"):
+                        run.page("LEAD")
+                    self.assertEqual(run.deliver("LEAD", returned), "forbidden")
+                    self.assertEqual(run.confirm("LEAD", returned, 10), "forbidden")
+                elif is_answer:
+                    self.assertEqual(run.queue("BUILDER", "answer"), "forbidden")
+                else:
+                    self.assertEqual(run.receipt("BUILDER", "done"), "forbidden")
+                self.assertEqual(wire(run.state), before)
+
+    def queued_returns(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        self.assertEqual(run.queue("BUILDER", "answer"), "queued")
+        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+        self.assertEqual(run.receipt("BUILDER", "done"), "recorded")
+        return run
+
+    def test_return_requires_exact_restored_parent_and_holds_successor(self):
+        for parent, event, success in (("task", "answer", "linked"),
+                                       ("multi_task", "done", "receipt_applied")):
+            for field in ("id", "origin", "digest", "missing", None):
+                with self.subTest(event=event, field=field):
+                    run = self.queued_returns()
+                    if event == "done":
+                        self.assertEqual(run.deliver("LEAD", "answer"), "linked")
+                        self.assertEqual(run.confirm("LEAD", "answer", 12), "confirmed")
+                        self.assertEqual(run.receipt("BUILDER", "peer_done"), "forbidden")
+                        self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+                        self.assertEqual(run.receipt("PEER", "peer_done"), "recorded")
+                    successor = "done" if event == "answer" else "peer_done"
+                    local = run.state["local"]["LEAD"]
+                    original_id = local[parent]["id"]
+                    if field == "missing":
+                        del local[parent]
+                    elif field is not None:
+                        local[parent][field] = "0" * 64 if field == "digest" else "different"
+                    else:
+                        self.assertEqual(local[parent]["digest"],
+                                         hashlib.sha256(wire(run.messages[parent])).hexdigest())
+                        self.assertTrue(local[parent]["origin"])
+                    self.assertEqual(run.restart(), "restored")
+                    before = wire(run.state)
+                    outcome = run.deliver("LEAD", event)
+                    if field is None:
+                        self.assertEqual(outcome, success)
+                        self.assertEqual(run.state["local"]["LEAD"][event]["parent"], original_id)
+                        self.assertEqual(run.confirm("LEAD", event, 20), "confirmed")
+                        self.assertIn(run.deliver("LEAD", successor), ("linked", "receipt_applied"))
+                    else:
+                        expected = "missing_parent" if field == "missing" else "mismatched_parent"
+                        self.assertEqual(outcome, expected)
+                        self.assertEqual(run.confirm("LEAD", event, 20), "gap")
+                        self.assertEqual(run.deliver("LEAD", successor), "gap")
+                        self.assertEqual(wire(run.state), before)
+
+    def test_receive_page_validates_the_whole_canonical_mixed_frame(self):
+        run = self.queued_returns()
+        scope, after, entries = run.page("LEAD")
+        self.assertEqual([entry["kind"] for entry in entries], ["message", "receipt"])
+        expected = frame(entries, after=after, scope=scope)
+        raw = wire(expected)
+        decode = getattr(self.contract, "decode_page", None)
+        self.assertTrue(callable(decode), "whole-response byte decoder is missing")
+        self.assertEqual(decode(raw, scope=scope, after=after), expected)
+        self.assertEqual(decode(wire(frame([], after=1, scope=scope)), scope=scope, after=1),
+                         frame([], after=1, scope=scope))
+        invalid = {
+            "duplicate outer key": b'{"v":1,' + raw[1:],
+            "duplicate inner key": raw.replace(b'"kind":"receipt"',
+                                                b'"kind":"receipt","kind":"receipt"'),
+            "invalid UTF-8": raw.replace(b'"receipt"', b'"\xff"'),
+            "BOM": b"\xef\xbb\xbf" + raw,
+            "trailing line ending": raw + b"\n",
+            "wrong start": wire(frame([dict(entry, position=entry["position"] + 1)
+                                       for entry in entries], after=after + 1, scope=scope)),
+            "wrong scope": wire(frame(entries, after=after, scope=dict(scope, device="right"))),
+            "wrong cursor": wire(dict(expected, cursor=frame([], scope=scope)["cursor"])),
+            "unsafe position": wire(dict(expected, entries=[*entries[:1],
+                                                            dict(entries[1], position=MAX_POSITION + 1)])),
+            "bad receipt tail": wire(frame([entries[0], dict(entries[1], payload=dict(
+                entries[1]["payload"], action="OPEN"))], after=after, scope=scope)),
+            "duplicate delivery": wire(frame([entries[0], dict(entries[1],
+                delivery_id=entries[0]["delivery_id"])], after=after, scope=scope)),
+        }
+        for label, payload in invalid.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    decode(payload, scope=scope, after=after)
+        with self.assertRaises(ValueError):
+            decode(raw, scope=scope, after=after, limit=1)
+
+    def test_corrupted_or_substituted_mixed_page_applies_nothing(self):
+        run = self.queued_returns()
+        scope, after, entries = run.page("LEAD")
+        raw = wire(frame(entries, after=after, scope=scope))
+        head, tail = entries
+        for label, changed in (
+            ("bad tail action", dict(tail, payload=dict(tail["payload"], action="OPEN"))),
+            ("valid substituted tail action", dict(tail, payload=dict(tail["payload"], action="ACK"))),
+            ("valid substituted tail identity", dict(tail, event_id="other-receipt")),
+            ("valid substituted delivery ID", dict(tail, delivery_id="other-delivery")),
+        ):
+            with self.subTest(case=label):
+                before = wire(run.state)
+                response = wire(frame([head, changed], after=after, scope=scope))
+                self.assertEqual(run.deliver("LEAD", "answer", raw=response), "invalid")
+                self.assertEqual(wire(run.state), before)
+        before = wire(run.state)
+        substituted_head = dict(head, payload=dict(head["payload"], body_b64="eA=="))
+        for response in (
+            wire(frame([substituted_head, tail], after=after, scope=scope)),
+            wire(frame(entries, after=after, scope=dict(scope, device="right"))),
+        ):
+            self.assertEqual(run.deliver("LEAD", "answer", raw=response), "invalid")
+            self.assertEqual(wire(run.state), before)
+        self.assertEqual(run.deliver("LEAD", "answer", raw=raw), "linked")
+        self.assertNotIn("done", run.state["local"]["LEAD"])
+        self.assertEqual(run.confirm("LEAD", "answer", 20), "confirmed")
+        scope, after, tail_entries = run.page("LEAD")
+        self.assertEqual(run.deliver("LEAD", "done",
+                                     raw=wire(frame(tail_entries, after=after, scope=scope))),
+                         "receipt_applied")
+
+    def test_confirmation_bytes_validate_before_changing_contiguous_watermark(self):
+        run = self.queued_returns()
+        self.assertEqual(run.deliver("LEAD", "answer"), "linked")
+        scope, _, _ = run.page("LEAD")
+        record = {"v": 1, "scope": scope, "through": 1}
+        raw = wire(record)
+        decode = getattr(self.contract, "decode_confirmation", None)
+        self.assertTrue(callable(decode), "confirmation byte decoder is missing")
+        self.assertEqual(decode(raw), record)
+        before = wire(run.state)
+        for payload in (
+            b'{"v":1,' + raw[1:], b"\xef\xbb\xbf" + raw, raw + b"\n",
+            wire(dict(record, through=True)), wire(dict(record, through=MAX_POSITION + 1)),
+            wire(dict(record, cursor="unexpected")),
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ValueError):
+                    decode(payload)
+                self.assertEqual(run.confirm("LEAD", "answer", 20, raw=payload), "invalid")
+                self.assertEqual(wire(run.state), before)
+        stale = wire(dict(record, scope=dict(scope, generation=scope["generation"] + 1)))
+        self.assertEqual(decode(stale)["through"], 1)
+        self.assertEqual(run.confirm("LEAD", "answer", 20, raw=stale), "stale")
+        self.assertEqual(run.confirm("LEAD", "done", 20, raw=wire(dict(record, through=2))),
+                         "gap")
+        self.assertEqual(wire(run.state), before)
+        self.assertEqual(run.confirm("LEAD", "answer", 20, raw=raw), "confirmed")
+        after = wire(run.state)
+        self.assertEqual(run.confirm("LEAD", "answer", 30, raw=raw), "replay")
+        self.assertEqual(wire(run.state), after)
 
 
 if __name__ == "__main__":

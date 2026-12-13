@@ -14,7 +14,8 @@ import tempfile
 from .contract import (
     DEFAULT_SCOPE, ENVELOPE_BYTES, MAX_POSITION, PAGE_BYTES, RETRY_SECONDS,
     canonical, check_argv, confirm_result, cursor_position,
-    decode_envelope, decode_error, decode_receipt, page_bytes, page_limit, page_prefix,
+    decode_confirmation, decode_envelope, decode_error, decode_page, decode_receipt,
+    page_bytes, page_limit, page_prefix,
     registered_principal, request_key, retry_result, route_result,
 )
 
@@ -287,6 +288,7 @@ def _page_vectors(vectors, observed):
         scope, after, entries = response["scope"], response["after"], response["entries"]
         wire = page_bytes(entries, after=after, scope=scope)
         require(wire == canonical(response), "page_vector_wire")
+        require(decode_page(wire, after=after, scope=scope) == response, "page_vector_decode")
         require(page_prefix(entries, after=after, scope=scope) == entries, "page_vector_entries")
         end = cursor_position(response["cursor"], scope=scope)
         require(end == after + len(entries), "page_vector_cursor")
@@ -367,8 +369,15 @@ def _limits(task, vectors, observed):
         payload_size = size - current_size + len(canonical(task))
         last = {**last_template, "payload": _sized_task(task, payload_size, "last")}
         events = [*first, last]
-        encoded_size = len(page_bytes(events, after=after))
+        wire = page_bytes(events, after=after)
+        encoded_size = len(wire)
         require(encoded_size == size, "page_vector_size")
+        if size <= PAGE_BYTES:
+            require(decode_page(wire, scope=DEFAULT_SCOPE, after=after)["entries"] == events,
+                    "read_exact_page_limit")
+        else:
+            require(rejects(lambda: decode_page(wire, scope=DEFAULT_SCOPE, after=after)),
+                    "read_oversize_page")
         tail = [*events, _delivery(task, after + 5)]
         prefix = page_prefix(tail, after=after)
         next_after = after + len(prefix)
@@ -402,7 +411,7 @@ def _confirm_vectors(fixture, observed):
         if "wire" in vector:
             require(wire == vector["wire"].encode(), "confirmation_wire")
         try:
-            result = confirm_result(record, scope=DEFAULT_SCOPE, confirmed=vector["confirmed"],
+            result = confirm_result(decode_confirmation(wire), scope=DEFAULT_SCOPE, confirmed=vector["confirmed"],
                                     applied=vector["applied"], active=vector["active"])
         except ValueError:
             result = "invalid"
@@ -460,7 +469,7 @@ def _retention(task, vectors, observed):
             "retained_key_after_restore")
     observed["restore_boundaries"] = []
     for age, evidence, expected in vectors["restore"]:
-        if (age > RETRY_SECONDS or evidence["history"] != "intact"
+        if (type(age) is not int or not 0 <= age <= RETRY_SECONDS or evidence["history"] != "intact"
                 or not evidence["original_key"] or not evidence["mapping"]):
             result = "reconcile"
         else:
@@ -489,8 +498,9 @@ class FixtureRun:
         self.state = {
             "events": [], "queues": {}, "confirmed": {}, "local": {}, "applied": {},
             "receipt_ids": [], "confirmed_at": {}, "generation": 1, "saved_cursors": {},
-            "registrations": dict(routes["registrations"]), "assignments": {},
-            "inbound_receipts": [],
+            "registrations": {actor: list(registration) for actor, registration in routes["registrations"].items()},
+            "assignments": {},
+            "inbound_receipts": [], "accepted": {}, "sources": {}, "requests": {},
         }
 
     def restart(self):
@@ -508,48 +518,119 @@ class FixtureRun:
         principal = self.principal(actor)
         if principal is None:
             return False
-        event = self.messages.get(name) or self.receipts.get(name)
+        event = self.state["accepted"].get(name)
         if event is not None and event["project"] != principal[0]:
             return False
         assigned = self.state["assignments"].get(actor, {}).get(name)
-        device = self.state["registrations"][actor][1]
-        if name in self.state["queues"].get(actor, []):
-            return assigned == device
-        return assigned is None or assigned == device
+        if assigned is not None or name in self.state["queues"].get(actor, []):
+            return (self._binding_active(assigned) and assigned["event"] == name
+                    and assigned["destination"][2] == actor)
+        return True
 
-    def enqueue(self, actor, name):
-        project = (self.messages.get(name) or self.receipts[name])["project"]
-        device, = self.routes["devices"][project][actor]
+    def _binding_active(self, binding):
+        if not isinstance(binding, dict):
+            return False
+        project, *edge = binding["edge"]
+        return (binding["revision"] == self.routes.get("revision", 1)
+                and edge in self.routes["edges"].get(project, [])
+                and all(self.principal(endpoint[2]) == (project, endpoint[2])
+                        and self.state["registrations"][endpoint[2]] == endpoint
+                        for endpoint in (binding["source"], binding["destination"])))
+
+    def _return_binding(self, actor, parent):
+        binding = self.state["assignments"].get(actor, {}).get(parent)
+        if binding is None or not self.active_assignment(actor, parent):
+            return None
+        return {**binding, "source": binding["destination"], "destination": binding["source"]}
+
+    def enqueue(self, name, binding):
+        actor = binding["destination"][2]
         self.state["queues"].setdefault(actor, []).append(name)
-        self.state["assignments"].setdefault(actor, {})[name] = device
+        self.state["assignments"].setdefault(actor, {})[name] = json.loads(
+            canonical({**binding, "event": name})
+        )
 
-    def queue(self, actor, name):
+    def queue(self, actor, name, now=0):
         event = self.messages[name]
-        parents = {(self.messages[key]["project"], key): self.messages[key]
-                   for key in self.state["events"]}
         principal = self.principal(actor)
-        route = route_result(event, principal, self.routes, parents=parents) if principal else "forbidden"
+        if principal != (event["project"], event["sender"]):
+            return "forbidden"
+        accepted = self.state["accepted"]
+        key = canonical(request_key(event)).decode()
+        original_id = self.state["requests"].get(key)
+        if original_id is not None:
+            original = accepted[original_id]
+            if not all(self.active_assignment(recipient, original_id) for recipient in original["to"]):
+                return "forbidden"
+            return retry_result(original, event, confirmed_at=self.state["confirmed_at"].get(original_id),
+                                now=now)
+        parents = {(accepted[key]["project"], key): accepted[key] for key in self.state["events"]}
+        route = route_result(event, principal, self.routes, parents=parents)
         if route != "accepted":
             return route
-        local = self.state["local"].get(actor, {})
+        try:
+            snapshot = decode_envelope(canonical(event))
+        except ValueError:
+            return "invalid"
+
         parent = event["parent"]
         if parent is not None:
-            if not self.active_assignment(actor, parent):
+            binding = self._return_binding(actor, parent)
+            if binding is None:
                 return "forbidden"
-            if parent not in local:
-                return "missing_parent"
-        if name in self.state["events"]:
-            return "replay"
-        self.state["events"].append(name)
-        self.state["local"].setdefault(actor, {})[name] = self._local_message(actor, name)
-        for recipient in event["to"]:
-            self.enqueue(recipient, name)
+            problem = self._parent_status(actor, event)
+            if problem is not None:
+                return problem
+            bindings = [binding]
+        else:
+            registrations = self.state["registrations"]
+            bindings = [{
+                "source": list(registrations[actor]), "destination": list(registrations[recipient]),
+                "edge": [event["project"], actor, recipient, event["type"]],
+                "revision": self.routes.get("revision", 1),
+            } for recipient in event["to"] if recipient in registrations]
+            if len(bindings) != len(event["to"]) or not all(map(self._binding_active, bindings)):
+                return "forbidden"
+
+        event_id = name
+        suffix = len(accepted)
+        while event_id in accepted:
+            suffix += 1
+            event_id = f"{name}-{suffix}"
+        accepted[event_id] = snapshot
+        self.state["sources"][event_id] = list(self.state["registrations"][actor])
+        self.state["requests"][key] = event_id
+        self.state["events"].append(event_id)
+        self._write_local(actor, event_id, parent)
+        for binding in bindings:
+            self.enqueue(event_id, binding)
         return "queued"
 
-    def _local_message(self, actor, name):
-        parent = self.messages[name]["parent"]
-        local = self.state["local"].get(actor, {})
-        return {"id": f"{actor}:{name}", "parent": local[parent]["id"] if parent else None}
+    def _local_identity(self, actor, name):
+        binding = self.state["assignments"].get(actor, {}).get(name)
+        origin = binding["destination"] if binding else self.state["sources"][name]
+        return {"id": f"{actor}:{name}", "origin": list(origin),
+                "digest": hashlib.sha256(canonical(self.state["accepted"][name])).hexdigest()}
+
+    def _write_local(self, actor, name, parent):
+        local = self.state["local"].setdefault(actor, {})
+        local[name] = {**self._local_identity(actor, name),
+                       "parent": local[parent]["id"] if parent is not None else None}
+
+    def _parent_status(self, actor, event):
+        parent = event.get("parent") if "type" in event else event["event"]
+        if parent is None:
+            return None
+        if not self.active_assignment(actor, parent):
+            return "forbidden"
+        local = self.state["local"].get(actor, {}).get(parent)
+        if local is None or parent not in self.state["accepted"]:
+            return "missing_parent"
+        if type(local) is not dict or any(
+            local.get(field) != value for field, value in self._local_identity(actor, parent).items()
+        ):
+            return "mismatched_parent"
+        return None
 
     def _delivery_scope(self, actor):
         if self.principal(actor) is None:
@@ -567,11 +648,11 @@ class FixtureRun:
         pending = queue[after:after + page_limit()]
         if not all(self.active_assignment(actor, name) for name in pending):
             raise PermissionError("forbidden")
-        entries = [
-            _delivery(self.messages[name], position, event_id=name) if name in self.messages
-            else _delivery(self.receipts[name], position, event_id=name, kind="receipt")
-            for position, name in enumerate(pending, start=after + 1)
-        ]
+        entries = []
+        for position, name in enumerate(pending, start=after + 1):
+            payload = json.loads(canonical(self.state["accepted"][name]))
+            kind = "message" if "type" in payload else "receipt"
+            entries.append(_delivery(payload, position, event_id=name, kind=kind))
         return scope, after, page_prefix(entries, after=after, scope=scope)
 
     def save_cursor(self, actor):
@@ -596,13 +677,21 @@ class FixtureRun:
             return "stale_cursor"
         return "current_cursor"
 
-    def deliver(self, actor, name):
+    def deliver(self, actor, name, raw=None):
         if not self.active_assignment(actor, name):
             return "forbidden"
         try:
             scope, after, entries = self.page(actor)
         except PermissionError:
             return "forbidden"
+        if raw is None:
+            raw = page_bytes(entries, after=after, scope=scope)
+        try:
+            received = decode_page(raw, scope=scope, after=after)
+        except ValueError:
+            return "invalid"
+        if received["entries"] != entries:
+            return "invalid"
         next_name = entries[0]["event_id"] if entries else None
         if name != next_name:
             return "gap"
@@ -610,29 +699,33 @@ class FixtureRun:
             empty = json.loads(page_bytes([], after=after, scope=scope))
             require(cursor_position(empty["cursor"], scope=scope) == after, "empty_cursor")
             return "empty"
+        event = self.state["accepted"][name]
+        problem = self._parent_status(actor, event)
+        if problem is not None:
+            return problem
         local = self.state["local"].get(actor, {})
         if name in local:
             return "replay"
-        if name in self.receipts:
-            target = self.receipts[name]["event"]
-            if target not in local:
-                return "missing_parent"
+        if "type" not in event:
+            target = event["event"]
             if name not in self.state["inbound_receipts"]:
                 self.state["inbound_receipts"].append(name)
-            self.state["local"][actor][name] = {"id": f"{actor}:{name}", "parent": local[target]["id"]}
+            self._write_local(actor, name, target)
             self.state["applied"].setdefault(target, []).append(name)
             return "receipt_applied"
-        parent = self.messages[name]["parent"]
-        if parent is not None and not self.active_assignment(actor, parent):
-            return "forbidden"
-        if parent is not None and parent not in local:
-            return "missing_parent"
-        self.state["local"].setdefault(actor, {})[name] = self._local_message(actor, name)
+        parent = event["parent"]
+        self._write_local(actor, name, parent)
         return "linked" if parent else "inserted"
 
-    def confirm(self, actor, name, now):
+    def confirm(self, actor, name, now, raw=None):
         if not self.active_assignment(actor, name):
             return "forbidden"
+        scope = self._delivery_scope(actor)
+        if raw is not None:
+            try:
+                record = decode_confirmation(raw)
+            except ValueError:
+                return "invalid"
         queue = self.state["queues"].get(actor, [])
         position = self.state["confirmed"].get(actor, 0)
         if name not in queue:
@@ -643,17 +736,25 @@ class FixtureRun:
         applied = position
         local = self.state["local"].get(actor, {})
         for pending in queue[position:]:
-            if pending not in local or not self.active_assignment(actor, pending):
+            if (pending not in local or not self.active_assignment(actor, pending)
+                    or self._parent_status(actor, self.state["accepted"][pending]) is not None):
                 break
             applied += 1
-        scope = self._delivery_scope(actor)
-        result = confirm_result({"v": 1, "scope": scope, "through": through},
-                                scope=scope, confirmed=position, applied=applied)
+        if raw is None:
+            record = decode_confirmation(canonical({"v": 1, "scope": scope, "through": through}))
+        try:
+            result = confirm_result(record, scope=scope, confirmed=position, applied=applied)
+        except ValueError:
+            return "invalid"
+        if result in ("confirmed", "replay") and record["through"] != through:
+            return "invalid"
+        if result in ("confirmed", "replay") and type(now) is not int:
+            return "reconcile"
         if result == "confirmed":
             self.state["confirmed"][actor] = through
             for confirmed_name in queue[position:through]:
-                event = self.messages.get(confirmed_name)
-                if event and all(
+                event = self.state["accepted"][confirmed_name]
+                if "type" in event and all(
                     confirmed_name in self.state["queues"][recipient][:self.state["confirmed"].get(recipient, 0)]
                     for recipient in event["to"]
                 ):
@@ -661,31 +762,40 @@ class FixtureRun:
         return result
 
     def receipt(self, actor, name):
-        receipt = self.receipts[name]
+        try:
+            receipt = decode_receipt(canonical(self.receipts[name]))
+        except ValueError:
+            return "invalid"
         target = receipt["event"]
-        event = self.messages[target]
+        event = self.state["accepted"].get(target)
         principal = self.principal(actor)
-        if (not _receipt_allowed(receipt, event, principal)
-                or not self.active_assignment(actor, target)
-                or target not in self.state["local"].get(actor, {})):
+        binding = self._return_binding(actor, target)
+        if event is None or not _receipt_allowed(receipt, event, principal) or binding is None:
             return "forbidden"
+        problem = self._parent_status(actor, receipt)
+        if problem is not None:
+            return problem
         identity = [receipt[key] for key in ("project", "event", "recipient", "action")]
         if identity in self.state["receipt_ids"]:
             return "replay"
+        if name in self.state["accepted"]:
+            return "conflict"
         self.state["receipt_ids"].append(identity)
-        self.enqueue(event["sender"], name)
+        self.state["accepted"][name] = receipt
+        self.enqueue(name, binding)
         return "recorded"
 
     def receipt_export(self, name):
         return "suppressed" if name in self.state["inbound_receipts"] else "local"
 
     def pending(self, name):
-        done = {self.receipts[key]["recipient"] for key in self.state["applied"].get(name, [])
-                if self.receipts[key]["action"] == "DONE"}
-        return [recipient for recipient in self.messages[name]["to"] if recipient not in done]
+        accepted = self.state["accepted"]
+        done = {accepted[key]["recipient"] for key in self.state["applied"].get(name, [])
+                if accepted[key]["action"] == "DONE"}
+        return [recipient for recipient in accepted[name]["to"] if recipient not in done]
 
     def retention(self, name, now):
-        event = self.messages[name]
+        event = self.state["accepted"][name]
         return retry_result(event, event, confirmed_at=self.state["confirmed_at"].get(name), now=now)
 
 
@@ -752,7 +862,7 @@ def _authority_checks(fixture, messages, observed):
         if issue == "missing_parent":
             del run.state["local"]["LEAD"]["task"]
         else:
-            run.state["assignments"]["LEAD"] = {"task": "former-left", "answer": "left"}
+            run.state["assignments"]["LEAD"]["task"] = "former-left"
         outcome[issue] = [run.deliver("LEAD", "answer"), run.confirm("LEAD", "answer", 1),
                           run.state["confirmed"].get("LEAD", 0)]
 
@@ -769,6 +879,189 @@ def _authority_checks(fixture, messages, observed):
     outcome["receipt_intent"] = classification
     observed["authority_and_provenance"] = outcome
     require(outcome == fixture["authority"], "authority_vectors")
+
+
+def _review_checks(fixture, messages, observed):
+    def fresh():
+        return FixtureRun(json.loads(canonical(messages)), fixture["receipts"],
+                          json.loads(canonical(fixture["routing"])))
+
+    def pull(run, actor):
+        try:
+            run.page(actor)
+        except PermissionError as exc:
+            require(exc.args == ("forbidden",), "review_pull_denial")
+            return "forbidden"
+        return "returned"
+
+    def ready(*names):
+        run = fresh()
+        for index, name in enumerate(names, 1):
+            require(run.queue("LEAD", name) == "queued" and run.deliver("BUILDER", name) == "inserted"
+                    and run.confirm("BUILDER", name, index) == "confirmed", "review_ready")
+        return run
+
+    run = fresh()
+    require(run.queue("LEAD", "task") == "queued", "review_request_setup")
+    task = json.loads(canonical(run.messages["task"]))
+    run.messages["alias"] = json.loads(canonical(task))
+    run.restart()
+    before = canonical(run.state)
+    retries = [run.queue("LEAD", "alias", RETRY_SECONDS + 1)]
+    run.messages["task"]["body_b64"] = "eA=="
+    retries.append(run.queue("LEAD", "task", 1))
+    require(canonical(run.state) == before and run.page("BUILDER")[2][0]["payload"] == task,
+            "review_original_snapshot")
+    require(run.deliver("BUILDER", "task") == "inserted"
+            and run.confirm("BUILDER", "task", 10) == "confirmed", "review_request_confirm")
+    before = canonical(run.state)
+    retries.extend([run.confirm("BUILDER", "task", 11)]
+                   + [run.queue("LEAD", "alias", now)
+                      for now in (10 + RETRY_SECONDS, 11 + RETRY_SECONDS, 9, None)])
+    require(canonical(run.state) == before and run.state["confirmed_at"]["task"] == 10,
+            "review_frozen_confirmation")
+    retries.append(run.queue("LEAD", "next_task", now=None))
+
+    authority = {}
+    for mode in ("edge", "revision"):
+        run = fresh()
+        require(run.queue("LEAD", "task") == "queued" and run.deliver("BUILDER", "task") == "inserted",
+                "review_edge_setup")
+        if mode == "edge":
+            run.routes["edges"]["A"].remove(["LEAD", "BUILDER", "TASK"])
+        else:
+            run.routes["revision"] += 1
+        before = canonical(run.state)
+        authority[mode] = [pull(run, "BUILDER"), run.deliver("BUILDER", "task"),
+                           run.confirm("BUILDER", "task", 10), run.queue("BUILDER", "answer"),
+                           run.queue("LEAD", "task", now=10)]
+        require(canonical(run.state) == before, "review_revoked_edge_state")
+
+    run = ready("task", "multi_task")
+    require(run.queue("BUILDER", "answer") == "queued"
+            and run.receipt("BUILDER", "done") == "recorded", "review_pending_returns")
+    reassigned = ["A", "left-next", "LEAD"]
+    run.routes["devices"]["A"]["LEAD"] = ["left-next"]
+    run.routes["registrations"]["LEAD"] = reassigned
+    run.state["registrations"]["LEAD"] = reassigned
+    run.messages["new_answer"] = {**run.messages["answer"], "request_id": "answer-new"}
+    before = canonical(run.state)
+    authority["reassignment"] = [
+        pull(run, "LEAD"), run.deliver("LEAD", "answer"), run.confirm("LEAD", "answer", 10),
+        run.deliver("LEAD", "done"), run.confirm("LEAD", "done", 10),
+        run.receipt("BUILDER", "seen"), run.queue("BUILDER", "new_answer", now=10),
+    ]
+    require(canonical(run.state) == before, "review_reassignment_state")
+
+    parent_results = {}
+    for child, original in (("answer", "task"), ("done", "multi_task")):
+        parent_results[child] = {}
+        for field in ("id", "origin", "digest", "exact"):
+            run = ready("task", "multi_task")
+            if child == "answer":
+                require(run.queue("BUILDER", child) == "queued"
+                        and run.receipt("BUILDER", "seen") == "recorded", "review_answer_setup")
+                successor = "seen"
+            else:
+                require(run.receipt("BUILDER", child) == "recorded"
+                        and run.queue("BUILDER", "answer") == "queued", "review_receipt_setup")
+                successor = "answer"
+            mapping = run.state["local"]["LEAD"][original]
+            require(mapping["digest"] == hashlib.sha256(canonical(run.messages[original])).hexdigest(),
+                    "review_parent_digest")
+            if field != "exact":
+                mapping[field] = "changed"
+            run.restart()
+            before = canonical(run.state)
+            parent_results[child][field] = [run.deliver("LEAD", child),
+                                          run.confirm("LEAD", child, 10),
+                                          run.deliver("LEAD", successor)]
+            if field != "exact":
+                require(canonical(run.state) == before, "review_mismatched_parent_state")
+
+    run = ready("multi_task")
+    run.receipts = {**run.receipts, "multi_task": run.receipts["seen"], "alias": run.receipts["seen"]}
+    before = canonical(run.state)
+    receipts = [run.receipt("BUILDER", "multi_task")]
+    require(canonical(run.state) == before, "review_message_symbol_collision")
+    receipts.append(run.receipt("BUILDER", "seen"))
+    run.receipts["seen"] = run.receipts["done"]
+    before = canonical(run.state)
+    receipts.extend([run.receipt("BUILDER", "seen"), run.receipt("BUILDER", "alias")])
+    require(canonical(run.state) == before, "review_receipt_symbol_collision")
+
+    run = fresh()
+    require(run.queue("LEAD", "task") == "queued" and run.deliver("BUILDER", "task") == "inserted",
+            "review_clock_setup")
+    before = canonical(run.state)
+    clocks = [run.confirm("BUILDER", "task", now) for now in (None, True, 1.5)]
+    require(canonical(run.state) == before, "review_uncertain_final_clock")
+    clocks.append(run.confirm("BUILDER", "task", 10))
+    require(run.state["confirmed_at"]["task"] == 10, "review_valid_final_clock")
+
+    observed["request_recovery"] = retries
+    observed["route_recovery"] = authority
+    observed["parent_recovery"] = parent_results
+    observed["receipt_collision"] = receipts
+    observed["confirmation_clocks"] = clocks
+    wanted = fixture["review"]
+    require(retries == wanted["requests"] and authority == wanted["routes"]
+            and parent_results == wanted["parents"] and receipts == wanted["receipt_collision"]
+            and clocks == wanted["confirmation_clocks"], "review_model_vectors")
+    _received_wire_checks(ready, wanted["wire"], observed)
+
+
+def _received_wire_checks(ready, wanted, observed):
+    run = ready("task", "multi_task")
+    require(run.queue("BUILDER", "answer") == "queued"
+            and run.receipt("BUILDER", "seen") == "recorded", "review_mixed_setup")
+    scope, after, entries = run.page("LEAD")
+    wire = page_bytes(entries, scope=scope, after=after)
+    child, tail = entries
+    alternate_scope = {**scope, "device": "another"}
+    invalid = {
+        "duplicate_outer": b'{"v":1,' + wire[1:],
+        "invalid_encoding": b"\xff" + wire,
+        "alternate_encoding": wire + b"\n",
+        "oversize": b" " * (PAGE_BYTES + 1),
+        "wrong_start": page_bytes(entries, scope=scope, after=1),
+        "wrong_scope": page_bytes(entries, scope=alternate_scope, after=after),
+        "wrong_cursor": canonical({**json.loads(wire), "cursor": json.loads(page_bytes([], scope=scope))["cursor"]}),
+        "wrong_position": page_bytes([child, {**tail, "position": 3}], scope=scope, after=after),
+        "unsafe_number": page_bytes([{**child, "position": MAX_POSITION + 1}], scope=scope),
+        "duplicate_delivery": page_bytes([child, {**tail, "delivery_id": child["delivery_id"]}],
+                                         scope=scope, after=after),
+        "malformed_tail": page_bytes([child, {**tail, "payload": {**tail["payload"], "v": True}}],
+                                     scope=scope, after=after),
+        "changed_payload": page_bytes([{**child, "payload": {**child["payload"], "body_b64": "eA=="}},
+                                       tail], scope=scope, after=after),
+        "changed_tail": page_bytes([child, {**tail, "event_id": "other"}], scope=scope, after=after),
+        "wrong_destination": page_bytes([{**child, "payload": {**child["payload"], "to": ["PEER"]}},
+                                         tail], scope=scope, after=after),
+    }
+    before = canonical(run.state)
+    page_results = {name: run.deliver("LEAD", "answer", raw) for name, raw in invalid.items()}
+    require(canonical(run.state) == before and rejects(
+        lambda: decode_page(wire, scope=scope, after=after, limit=1)
+    ), "review_raw_page_atomicity")
+    require(run.deliver("LEAD", "answer", wire) == "linked", "review_raw_page_roundtrip")
+
+    good = canonical({"v": 1, "scope": scope, "through": 1})
+    confirmations = {
+        "duplicate_outer": b'{"v":1,' + good[1:],
+        "invalid_encoding": b"\xff" + good,
+        "unsafe_number": canonical({"v": 1, "scope": scope, "through": MAX_POSITION + 1}),
+        "stale_scope": canonical({"v": 1, "scope": alternate_scope, "through": 1}),
+        "gap": canonical({"v": 1, "scope": scope, "through": 2}),
+    }
+    before = canonical(run.state)
+    confirm_results = {name: run.confirm("LEAD", "answer", 10, raw)
+                       for name, raw in confirmations.items()}
+    require(canonical(run.state) == before, "review_raw_confirmation_atomicity")
+    confirm_results["valid"] = run.confirm("LEAD", "answer", 10, good)
+    confirm_results["replay"] = run.confirm("LEAD", "answer", 11, good)
+    observed["incoming_wire"] = {"pages": page_results, "confirmations": confirm_results}
+    require(observed["incoming_wire"] == wanted, "review_wire_vectors")
 
 
 def _simulated_flow(fixture, messages, observed):
@@ -800,11 +1093,13 @@ def _simulated_flow(fixture, messages, observed):
     run = FixtureRun(messages, receipts, routes)
     actor_actions = {"save_cursor": run.save_cursor, "reset_generation": run.reset_generation,
                      "check_cursor": run.check_saved_cursor}
-    event_actions = {"queue": run.queue, "deliver": run.deliver, "receipt": run.receipt}
+    event_actions = {"deliver": run.deliver, "receipt": run.receipt}
     observed["step_results"] = []
     for now, (operation, actor, name, expected) in enumerate(fixture["steps"], start=1):
         if operation == "restart":
             actual = run.restart()
+        elif operation == "queue":
+            actual = run.queue(actor, name, now)
         elif operation == "confirm":
             actual = run.confirm(actor, name, now)
         elif operation == "inspect":
@@ -865,6 +1160,7 @@ def main(argv=None):
             _retention(task, fixture["boundaries"], simulated)
             _simulated_flow(fixture, messages, simulated)
             _authority_checks(fixture, messages, simulated)
+            _review_checks(fixture, messages, simulated)
     except Difference as exc:
         result.update(status="fail", error=str(exc))
         code = 1

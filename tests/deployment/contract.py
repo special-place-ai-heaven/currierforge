@@ -24,6 +24,8 @@ MESSAGE_FIELDS = {
 }
 RECEIPT_FIELDS = {"v", "project", "event", "recipient", "action"}
 ENTRY_FIELDS = {"position", "delivery_id", "event_id", "kind", "payload"}
+PAGE_FIELDS = {"v", "scope", "after", "entries", "cursor"}
+CONFIRM_FIELDS = {"v", "scope", "through"}
 ERROR_CODES = {"forbidden", "stale", "gap", "conflict", "invalid", "reconcile"}
 DEFAULT_SCOPE = {"relay_id": "r1", "project": "A", "device": "right", "generation": 1}
 RESERVED_LABELS = {"CON", "PRN", "AUX", "NUL"} | {
@@ -46,9 +48,9 @@ def _unique_fields(pairs):
     return fields
 
 
-def _decode(raw, fields):
-    if type(raw) is not bytes or len(raw) > ENVELOPE_BYTES:
-        raise ValueError("invalid envelope size or input type")
+def _decode(raw, fields, *, maximum=ENVELOPE_BYTES):
+    if type(raw) is not bytes or len(raw) > maximum:
+        raise ValueError("invalid wire size or input type")
     try:
         obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
         if type(obj) is not dict or set(obj) != fields or canonical(obj) != raw:
@@ -226,14 +228,38 @@ def page_prefix(entries, limit=50, *, after=0, scope=None) -> list[dict]:
     return prefix
 
 
-def confirm_result(record, *, scope, confirmed, applied, active=True) -> str:
-    if (type(record) is not dict or set(record) != {"v", "scope", "through"}
+def decode_page(raw: bytes, *, scope, after, limit=50) -> dict:
+    record = _decode(raw, PAGE_FIELDS, maximum=PAGE_BYTES)
+    if (type(record["scope"]) is not dict or _scope(record["scope"]) != _scope(scope)
+            or not _position(after) or not _position(record["after"]) or record["after"] != after):
+        raise ValueError("wrong delivery scope or start")
+    entries = record["entries"]
+    if (type(entries) is not list or len(entries) > page_limit(limit)
+            or page_prefix(entries, limit, after=after, scope=scope) != entries
+            or cursor_position(record["cursor"], scope=scope) != after + len(entries)):
+        raise ValueError("invalid delivery page")
+    return record
+
+
+def _confirmation(record):
+    if (type(record) is not dict or set(record) != CONFIRM_FIELDS
             or type(record["v"]) is not int or record["v"] != 1
-            or type(record["scope"]) is not dict or not _position(record["through"], minimum=1)
-            or not _position(confirmed) or not _position(applied) or confirmed > applied
-            or type(active) is not bool):
+            or type(record["scope"]) is not dict or not _position(record["through"], minimum=1)):
         raise ValueError("invalid confirmation")
-    requested_scope = _scope(record["scope"])
+    return _scope(record["scope"])
+
+
+def decode_confirmation(raw: bytes) -> dict:
+    record = _decode(raw, CONFIRM_FIELDS)
+    _confirmation(record)
+    return record
+
+
+def confirm_result(record, *, scope, confirmed, applied, active=True) -> str:
+    requested_scope = _confirmation(record)
+    if (not _position(confirmed) or not _position(applied) or confirmed > applied
+            or type(active) is not bool):
+        raise ValueError("invalid confirmation state")
     expected_scope = _scope(scope)
     if not active:
         return "forbidden"
@@ -253,6 +279,8 @@ def request_key(event):
 def retry_result(original, candidate, *, confirmed_at, now) -> str:
     if request_key(original) != request_key(candidate):
         return "new"
+    if type(now) is not int or (confirmed_at is not None and now < confirmed_at):
+        return "reconcile"
     if confirmed_at is not None and now - confirmed_at > RETRY_SECONDS:
         return "stale"
     return "replay" if canonical(original) == canonical(candidate) else "conflict"

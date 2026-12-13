@@ -12,6 +12,7 @@
     "peer_done": {"v":1,"project":"A","event":"multi_task","recipient":"PEER","action":"DONE"}
   },
   "routing": {
+    "revision": 1,
     "devices": {"A":{"LEAD":["left"],"BUILDER":["right"],"PEER":["third"],"AMBIGUOUS":["fourth","fifth"]},"B":{"LEAD":["other-left"],"BUILDER":["other-right"]}},
     "edges": {"A":[["LEAD","BUILDER","TASK"],["LEAD","PEER","TASK"],["BUILDER","LEAD","QUESTION"]],"B":[["LEAD","BUILDER","TASK"]]},
     "cases": [
@@ -169,7 +170,10 @@
       [0,2592001,"different_body","stale"],
       [0,2592001,"different_project","new"],
       [0,2592001,"different_sender","new"],
-      [0,2592001,"different_request","new"]
+      [0,2592001,"different_request","new"],
+      [10,9,"same","reconcile"],
+      [10,null,"same","reconcile"],
+      [null,null,"same","reconcile"]
     ],
     "restore": [
       [2592000,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"resume"],
@@ -178,8 +182,61 @@
       [2591999,{"history":"intact","original_key":false,"mapping":true,"rolled_back":false},"reconcile"],
       [2591999,{"history":"intact","original_key":true,"mapping":false,"rolled_back":false},"reconcile"],
       [2592001,{"history":"intact","original_key":true,"mapping":true,"rolled_back":true},"reconcile"],
-      [2591999,{"history":"intact","original_key":true,"mapping":true,"rolled_back":true},"replay_pending"]
+      [2591999,{"history":"intact","original_key":true,"mapping":true,"rolled_back":true},"replay_pending"],
+      [null,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"reconcile"],
+      [-1,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"reconcile"]
     ]
+  },
+  "review": {
+    "requests": ["replay","conflict","replay","replay","stale","reconcile","reconcile","queued"],
+    "routes": {
+      "edge": ["forbidden","forbidden","forbidden","forbidden","forbidden"],
+      "revision": ["forbidden","forbidden","forbidden","forbidden","forbidden"],
+      "reassignment": ["forbidden","forbidden","forbidden","forbidden","forbidden","forbidden","forbidden"]
+    },
+    "parents": {
+      "answer": {
+        "id": ["mismatched_parent","gap","gap"],
+        "origin": ["mismatched_parent","gap","gap"],
+        "digest": ["mismatched_parent","gap","gap"],
+        "exact": ["linked","confirmed","receipt_applied"]
+      },
+      "done": {
+        "id": ["mismatched_parent","gap","gap"],
+        "origin": ["mismatched_parent","gap","gap"],
+        "digest": ["mismatched_parent","gap","gap"],
+        "exact": ["receipt_applied","confirmed","linked"]
+      }
+    },
+    "receipt_collision": ["conflict","recorded","conflict","replay"],
+    "confirmation_clocks": ["reconcile","reconcile","reconcile","confirmed"],
+    "wire": {
+      "pages": {
+        "duplicate_outer":"invalid",
+        "invalid_encoding":"invalid",
+        "alternate_encoding":"invalid",
+        "oversize":"invalid",
+        "wrong_start":"invalid",
+        "wrong_scope":"invalid",
+        "wrong_cursor":"invalid",
+        "wrong_position":"invalid",
+        "unsafe_number":"invalid",
+        "duplicate_delivery":"invalid",
+        "malformed_tail":"invalid",
+        "changed_payload":"invalid",
+        "changed_tail":"invalid",
+        "wrong_destination":"invalid"
+      },
+      "confirmations": {
+        "duplicate_outer":"invalid",
+        "invalid_encoding":"invalid",
+        "unsafe_number":"invalid",
+        "stale_scope":"stale",
+        "gap":"gap",
+        "valid":"confirmed",
+        "replay":"replay"
+      }
+    }
   },
   "steps": [
     ["queue","LEAD","task","queued"],
