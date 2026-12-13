@@ -293,11 +293,22 @@ def fresh_hours(start):
         return tuple(stamp.strftime("%Y-%m-%d-%H") for stamp in (current - timedelta(hours=1), current))
 
 
+def windowed_pages(me, start):
+    hours = fresh_hours(start)
+    for events, token in pages(me, start):
+        if hours is not None:
+            # Keep the initial lower bound. After fetching, include any UTC
+            # rollover while the page was in flight before saving its token.
+            current = datetime.now(timezone.utc).strftime("%Y-%m-%d-%H")
+            hours = (hours[0], max(hours[1], current))
+        yield events, token, hours
+
+
 def in_window(ev, hours):
     if hours is None:
         return True
     stamp = datetime.fromisoformat(ev["id"][4:29]).astimezone(timezone.utc)
-    return stamp.strftime("%Y-%m-%d-%H") in hours
+    return hours[0] <= stamp.strftime("%Y-%m-%d-%H") <= hours[1]
 
 
 def require_store():
@@ -327,8 +338,8 @@ def cmd_wakecheck(argv):
     require_store()
     pos, _l = pos_paths(to)
     start = read_pos(pos)
-    hours = fresh_hours(start)
-    n = sum(1 for evs, _t in pages(to, start) for ev in evs if actionable(ev, to) and in_window(ev, hours))
+    n = sum(1 for evs, _t, hours in windowed_pages(to, start) for ev in evs
+            if actionable(ev, to) and in_window(ev, hours))
     if n > 0:
         print(n)
         return 0
@@ -376,8 +387,7 @@ def cmd_read(argv):
             die("another read for this recipient is running; retry")
         shown = 0
         start = read_pos(pos)
-        hours = fresh_hours(start)
-        for evs, token in pages(to, start):
+        for evs, token, hours in windowed_pages(to, start):
             out = []
             hits = [ev for ev in evs if actionable(ev, to) and in_window(ev, hours)
                     and rest.get("--thread") in (None, ev["thread"]) and rest.get("--type") in (None, ev["type"])]

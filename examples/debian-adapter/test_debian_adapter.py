@@ -1,17 +1,21 @@
 """Offline tests for the Debian adapter and importer."""
 
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ADAPTER = Path(__file__).resolve().parent
@@ -165,6 +169,30 @@ class DebianAdapterTests(unittest.TestCase):
                 torn = task_frame(ORIGINAL, BODY_MARKER).removesuffix(b"===\n")
                 hour.write_bytes(torn + alternate.encode())
                 self.check_rejected_source(self.legacy, HOUR, target)
+                hour.write_bytes(torn.removesuffix(b"\n") + alternate.encode())
+                self.check_rejected_source(self.legacy, HOUR, target)
+
+    def test_literal_message_marker_in_legacy_body_is_preserved(self):
+        body = "Syntax: ### MSG-\nFROM: EXAMPLE_SOURCE\nTO: EXAMPLE_READER\nTYPE: TASK\n---\nSample: café"
+        for counted in (False, True):
+            with self.subTest(counted=counted), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                root = Path(scratch)
+                store, private = root / "store", root / "private"
+                private.mkdir(mode=0o700)
+                headers = f"BODY-LINES: {len(body.splitlines())}\n" if counted else ""
+                (self.legacy / HOUR).write_bytes(task_frame(body=body, extra_headers=headers))
+                legacy_before = self.legacy_digest()
+                imported = json.loads(self.result(self.import_store(store=store, private=private)))
+                self.assertEqual((imported["events_imported"], imported["disputed"]), (1, 0))
+                recovery = self.result(self.bus("read", "--to", READER, "--recover-open", "--raw", store=store))
+                self.assertEqual(recovery.partition(b"\n---\n")[2], body.encode() + b"\n===\n")
+                before = snapshot(store), snapshot(private)
+                report = json.loads(self.result(self.import_store("reconcile", store=store, private=private)))
+                self.assertTrue(report["provenance_matches"])
+                self.assertEqual((report["open_assignments_before"], report["open_assignments_after"]), (1, 1))
+                self.assertEqual(report["unexplained_differences"], 0)
+                self.assertEqual((snapshot(store), snapshot(private)), before)
+                self.assertEqual(self.legacy_digest(), legacy_before)
 
     def test_retained_copy_controls_status_before_and_after_reconciliation(self):
         original = task_frame(body="Authoritative open café")
@@ -314,12 +342,11 @@ class DebianAdapterTests(unittest.TestCase):
                 result = self.import_store("reconcile", store=target)
                 self.assertEqual(snapshot(target), before[0])
                 self.assertEqual(snapshot(self.private), before[1])
-                self.assertNotEqual(result.returncode, 0, result)
-                if result.stdout:
-                    report = json.loads(result.stdout)
-                    self.assertGreater(report["unexplained_differences"], 0)
-                else:
-                    self.assertTrue(result.stderr)
+                output = self.result(result, 1)
+                self.assertTrue(output, result.stderr)
+                report = json.loads(output)
+                self.assertEqual(report["difference_categories"], {"missing_after:UNEXPLAINED": 1})
+                self.assertEqual(report["unexplained_differences"], 1)
 
     def test_rejected_receipt_frame_does_not_claim_valid_task_id(self):
         archive = self.legacy / "archive"
@@ -582,8 +609,6 @@ class DebianAdapterTests(unittest.TestCase):
             "past combined EOF, unresolved ID": (original, unread, hour, f"{len(combined) + 1} {MISSING}",
                                                   False, both),
             "nonexistent later hour, no ID": (b"", combined, "2026-01-03-12", "1", False, both),
-            "stale offset, repeated ID": (original, unread + original, hour, f"{len(combined + original) + 1} {ORIGINAL}",
-                                          False, both),
             "start of hour, unresolved ID": (b"", combined, hour, f"0 {MISSING}", True, both),
             "after first frame, no ID": (b"", combined, hour, str(len(original)), True, (NEXT,)),
             "at EOF, unresolved ID": (b"", combined, hour, f"{len(combined)} {MISSING}", True, ()),
@@ -602,6 +627,19 @@ class DebianAdapterTests(unittest.TestCase):
         cursor_dir = self.legacy / ".cursor"
         cursor_dir.mkdir(exist_ok=True)
         (cursor_dir / READER).write_text(f"{hour} {cursor}\n", encoding="ascii")
+
+    def test_repeated_id_past_eof_is_refused_without_publishing(self):
+        archive = task_frame()
+        current = task_frame(NEXT, "Other open task") + archive
+        self.write_byte_cursor_legacy(archive, current, "2026-01-03-11",
+                                      f"{len(archive + current) + 1} {ORIGINAL}")
+        legacy_before = self.legacy_digest()
+        result = self.import_store()
+        self.assertEqual(self.result(result, 1), b"")
+        self.assertIn(b"ambiguous repeated legacy cursor ID", result.stderr)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(list(self.root.glob("store.partial-*")), [])
+        self.assertEqual(self.legacy_digest(), legacy_before)
 
     def assert_cursor_diagnostic(self, output):
         self.assertIn(b"cursor", output.lower(), output)
@@ -695,6 +733,98 @@ class DebianAdapterTests(unittest.TestCase):
             page = self.result(self.bus_with_clock("read", "--to", READER))
             self.assertIn(b"### " + recent.encode(), page)
             self.assertNotIn(b"### " + old.encode(), page)
+
+    def test_normal_read_preserves_a_task_posted_at_utc_rollover(self):
+        previous = "MSG-2026-01-03T10:15:00+00:00-QA_SOURCE-111"
+        (self.legacy / HOUR).unlink()
+        (self.legacy / "BUS-2026-01-03-10.md").write_bytes(task_frame(previous, "Still inside the initial window"))
+        old_hour = self.legacy / "BUS-2026-01-03-09.md"
+        for case, crossing, saved, page in (
+            ("before first page", True, False, 1),
+            ("before later page", True, False, 2),
+            ("within one hour", False, False, 1),
+            ("saved position", True, True, 1),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                root = Path(scratch)
+                store, private = root / "store", root / "private"
+                private.mkdir(mode=0o700)
+                # The core's first page fits 50 events. Old events fill it without displaying.
+                old_hour.write_bytes(b"".join(
+                    task_frame(f"MSG-2026-01-03T09:30:00+00:00-QA_SOURCE-{i:03}", "Before the initial window")
+                    for i in range(49 if page == 2 else 1)
+                ))
+                self.result(self.import_store(store=store, private=private))
+                self.check_rollover_read(store, previous.encode(), crossing=crossing, saved=saved, page=page)
+
+    def check_rollover_read(self, store, previous, *, crossing, saved, page):
+        instant = datetime(2026, 1, 3, 11, 59, 59, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant.astimezone(tz) if tz else instant.astimezone().replace(tzinfo=None)
+
+        def capture(command, args, expected=0):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(command(args), expected, output.getvalue())
+            return output.getvalue().encode()
+
+        def ids(output):
+            return re.findall(rb"(?m)^### (MSG-[^\r\n]+)$", output)
+
+        with patch.dict(os.environ, {"BUS_DIR": str(store), "CF_CORE": str(CORE), "CF_WAKE_CHECK": str(WAKE)}):
+            module = runpy.run_path(str(RUNTIME / "cf_bus.py"))
+        read, wake = module["cmd_read"], module["cmd_wakecheck"]
+        namespace = read.__globals__
+        pinned_core, wake_check = namespace["core"], namespace["wake_check"]
+        loader = namespace["CORE_LOADER"]
+        self.assertIn("ns['main']()", loader)
+        namespace.update(
+            datetime=Clock,
+            CORE_LOADER=loader.replace("ns['main']()", "ns['main'](now=ns['datetime'].fromisoformat(sys.argv.pop(1)))"),
+            core=lambda args: pinned_core([instant.isoformat(), *args]),
+        )
+        args = ["--to", READER]
+        if saved:
+            self.assertEqual(ids(capture(read, args)), [previous])
+        else:
+            self.assertEqual(list((store / ".positions").glob("*.pos")), [])
+
+        new = None
+        retrievals = 0
+
+        def interleave(to, mode, value=None, *, raw=False):
+            nonlocal instant, new, retrievals
+            if mode == "position":
+                retrievals += 1
+                if retrievals == page:
+                    if crossing:
+                        instant = datetime(2026, 1, 3, 12, 0, tzinfo=timezone.utc)
+                    posted = capture(module["cmd_post"], [
+                        "--from", SOURCE, "--to", READER, "--wake", READER, "--type", "TASK",
+                        "--body", "Posted during read", "--request-id", "rollover-once",
+                    ])
+                    new = self.message_id(posted).encode()
+            return wake_check(to, mode, value, raw=raw)
+
+        with patch.dict(namespace, {"wake_check": interleave}):
+            first = ids(capture(read, args))
+        self.assertIsNotNone(new, "the reader never reached the injected page boundary")
+        with closing(sqlite3.connect(store / DB_NAME)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM post_requests").fetchone(), (1,))
+        expected = [] if saved else [previous]
+        if not crossing or saved:
+            self.assertEqual(first, [*expected, new])
+        elif new in first:
+            self.assertEqual(first, [*expected, new])
+        else:
+            self.assertEqual(first, expected)
+            self.assertEqual(capture(wake, args), b"1\n", "unshown rollover task must remain pending")
+            self.assertEqual(ids(capture(read, args)), [new])
+        capture(wake, args, expected=1)
+        self.assertEqual(ids(capture(read, args)), [])
 
     def bus_with_clock(self, *args):
         return self.launch([

@@ -145,7 +145,8 @@ def has_embedded_header(body):
             hdr = {}
         elif hdr is not None:
             # A writer can append the next marker to a final torn physical line.
-            if "### MSG-" in line and REQUIRED_HEADERS <= hdr.keys():
+            _, marker, mid = line.rpartition("### ")
+            if marker and ID_SHAPE.fullmatch(mid) and REQUIRED_HEADERS <= hdr.keys():
                 return True
             if line.startswith("### MSG-"):
                 hdr = None
