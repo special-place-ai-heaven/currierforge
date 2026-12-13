@@ -568,6 +568,73 @@ class FixtureRun:
             return None
         return {**binding, "source": binding["destination"], "destination": binding["source"]}
 
+    def _retained_for(self, actor, event):
+        if type(event) is not dict:
+            return False
+        audience = event.get("to")
+        if type(audience) is list:
+            return actor in audience
+        parent_id = event.get("event")
+        if type(parent_id) is not str:
+            return False
+        parent = self.state["accepted"].get(parent_id)
+        origin = self.state["sources"].get(parent_id)
+        return ((type(parent) is dict and parent.get("sender") == actor)
+                or (type(origin) is list and len(origin) == 3 and origin[2] == actor))
+
+    def _retained_binding(self, name, binding, destination, slot):
+        if (type(binding) is not dict or binding.get("event") != name
+                or type(binding.get("position")) is not int or binding["position"] != slot
+                or binding.get("destination") != destination
+                or type(binding.get("revision")) is not int or binding["revision"] < 1):
+            return False
+        accepted = self.state["accepted"]
+        event = accepted[name]
+        actor = destination[2]
+        source = binding.get("source")
+        try:
+            if "type" in event:
+                message = decode_envelope(canonical(event))
+                sender, parent_id = message["sender"], message["parent"]
+                if actor not in message["to"] or source != self.state["sources"].get(name):
+                    return False
+            else:
+                receipt = decode_receipt(canonical(event))
+                sender, parent_id = receipt["recipient"], receipt["event"]
+            if (type(source) is not list or len(source) != 3 or not all(type(part) is str and part for part in source)
+                    or source[0] != event["project"] or source[2] != sender or destination[0] != event["project"]):
+                return False
+            if parent_id is None:
+                edge = [event["project"], sender, actor, event["type"]]
+            else:
+                parent = decode_envelope(canonical(accepted[parent_id]))
+                if (parent["project"] != event["project"] or parent["sender"] != actor
+                        or sender not in parent["to"] or self.state["sources"].get(parent_id) != destination):
+                    return False
+                edge = [parent["project"], actor, sender, parent["type"]]
+        except (KeyError, ValueError):
+            return False
+        return binding.get("edge") == edge
+
+    def _appendable(self, bindings):
+        accepted = self.state["accepted"]
+        for binding in bindings:
+            destination = binding["destination"]
+            actor = destination[2]
+            try:
+                queue, _ = self._recipient_stream(actor)
+            except ValueError:
+                return False
+            assigned = self.state["assignments"].get(actor, {})
+            # Retained events still identify an inbox when both its queue and assignments disappear.
+            retained = {name for name, event in accepted.items() if self._retained_for(actor, event)}
+            if (type(assigned) is not dict or assigned.keys() != retained or len(queue) != len(assigned)
+                    or not all(type(name) is str and name in assigned
+                               and self._retained_binding(name, assigned[name], destination, slot)
+                               for slot, name in enumerate(queue, start=1))):
+                return False
+        return True
+
     def enqueue(self, name, binding):
         actor = binding["destination"][2]
         queue = self.state["queues"].setdefault(actor, [])
@@ -590,7 +657,12 @@ class FixtureRun:
             if not all(self.active_assignment(recipient, original_id) for recipient in original["to"]):
                 return "forbidden"
             return self._retry(original_id, event, now)
-        parents = {(accepted[key]["project"], key): accepted[key] for key in self.state["events"]}
+        parent_id = event["parent"]
+        parents = {}
+        if type(parent_id) is str and parent_id in self.state["events"]:
+            parent_event = accepted.get(parent_id)
+            if type(parent_event) is dict and parent_event.get("project") == event["project"]:
+                parents[event["project"], parent_id] = parent_event
         route = route_result(event, principal, self.routes, parents=parents)
         if route != "accepted":
             return route
@@ -617,6 +689,9 @@ class FixtureRun:
             } for recipient in event["to"] if recipient in registrations]
             if len(bindings) != len(event["to"]) or not all(map(self._binding_active, bindings)):
                 return "forbidden"
+
+        if not self._appendable(bindings):
+            return "reconcile"
 
         event_id = name
         suffix = len(accepted)
@@ -922,6 +997,8 @@ class FixtureRun:
             return "replay"
         if name in self.state["accepted"]:
             return "conflict"
+        if not self._appendable([binding]):
+            return "reconcile"
         self.state["receipt_ids"].append(identity)
         self.state["accepted"][name] = receipt
         self.enqueue(name, binding)
@@ -1687,8 +1764,49 @@ def _stream_recovery_checks(fresh, restore, frame, vectors, observed):
                 require(run.receipt_export(second) == vectors["held_export"]
                         and canonical(run.state) == before, "stream_shortened_receipt_no_echo")
             shortened[f"{kind}/{int(preapplied)}"] = actual
+
+    admission = {}
+    for kind, expected in vectors["admission"].items():
+        actual = []
+        for missing in (True, False):
+            run = fresh()
+            if kind in ("reply", "receipt"):
+                require(run.queue("LEAD", "task") == "queued"
+                        and run.deliver(actor, "task") == "inserted"
+                        and run.confirm(actor, "task", 1) == "confirmed"
+                        and run.queue("LEAD", "multi_task") == "queued"
+                        and run.deliver(actor, "multi_task") == "inserted"
+                        and run.deliver("PEER", "multi_task") == "inserted"
+                        and run.receipt(actor, "done") == "recorded", "admission_return_setup")
+                dest, first, effect = "LEAD", "done", "receipt_applied"
+                admit = (lambda: run.queue(actor, "answer")) if kind == "reply" else (
+                    lambda: run.receipt("PEER", "peer_done"))
+            else:
+                first, dest = ("multi_task", "PEER") if kind == "fanout" else ("task", actor)
+                require(run.queue("LEAD", first) == "queued", "admission_task_setup")
+                if kind == "fanout":
+                    run.messages = {**run.messages, "next_task": {
+                        **run.messages["next_task"], "to": [actor, "PEER"],
+                    }}
+                effect = "inserted"
+                admit = lambda: run.queue("LEAD", "next_task")
+            require(run.deliver(dest, first) == effect and run.confirm(dest, first, 10) == "confirmed",
+                    "admission_confirmed_predecessor")
+            restore(run, dest, rollback=True)
+            if missing:
+                del run.state["queues"][dest]
+            before = canonical(run.state)
+            actual.append(admit())
+            if missing:
+                require(canonical(run.state) == before, "admission_atomic")
+            else:
+                require([binding["position"] for binding in run.state["assignments"][dest].values()] == [1, 2],
+                        "admission_intact_slots")
+        require(actual == expected, "admission_recovery")
+        admission[kind] = actual
     observed["stream_recovery"] = {"fanout_cases": counts, "receipt_cases": len(vectors["changes"]),
-                                    "held_export": vectors["held_export"], "shortened": shortened}
+                                    "held_export": vectors["held_export"], "shortened": shortened,
+                                    "admission": admission}
 
 
 def _simulated_flow(fixture, messages, observed):

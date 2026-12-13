@@ -168,6 +168,12 @@ An intact store has a stable profile, store identity and history. Check all thre
 
 Automatic recovery requires a snapshot at most 30 days old, intact originals and continuous independent coverage from that snapshot through the latest assignments, revocations and confirmations. A snapshot alone cannot prove a key was never used. Missing records, uncertain time or incomplete authority history require reconciliation even within 30 days. Preserve the original final-confirmation time through restore and credential rotation. Keep reply and receipt references while dependencies exist. Never evict pending or retired identities to admit new work under storage pressure. Pause admission if capacity is exhausted.
 
+### Check the whole destination queue before appending
+
+Before accepting a new message, reply or receipt, check all its destinations before the first write. Each existing queue entry must match one retained assignment for that event, recipient and original position. Every retained assignment for the destination must appear exactly once in that slot. Check the saved position against the full queue length, even after rollback. A new inbox can start empty. A missing or empty queue with a retained predecessor requires reconciliation.
+
+For example, after confirming item 1 and restoring the saved position to zero, append the next item at position 2 only if item 1 is still in place. If any destination fails, return `reconcile` without recording the request, event, sender copy, receipt identity or any assignment or queue change. This includes a failure at the last destination. Leave unrelated streams alone. A replay does not append another item.
+
 ### Check restored deliveries before confirming
 
 For each delivery under review, check every assigned recipient’s queue, including recipients who have already confirmed. The queue must be a list containing that event exactly once. A saved position must be an integer from zero through the queue length. Reject booleans. A recipient with no assignments can have an empty inbox. A missing queue for an assigned event requires reconciliation, even when another recipient has already confirmed it.

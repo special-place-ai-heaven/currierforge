@@ -1576,5 +1576,165 @@ class ContractTests(unittest.TestCase):
                 self.assertEqual(run.deliver(actor, successor), applied)
 
 
+    def admission_after_restore(self, kind, history):
+        run = self.new_run()
+        if kind == "task":
+            first, successor, sender, destinations = "task", "next_task", "LEAD", ("BUILDER",)
+        elif kind == "fanout":
+            first, successor, sender, destinations = (
+                "multi_task", "next_task", "LEAD", ("BUILDER", "PEER"),
+            )
+            run.messages[successor]["to"] = list(destinations)
+        else:
+            first, sender, destinations = "done", "PEER", ("LEAD",)
+            successor = "peer_done"
+            self.assertEqual(run.queue("LEAD", "task"), "queued")
+            self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+            self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+            self.assertEqual(run.confirm("BUILDER", "task", 5), "confirmed")
+            self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+            self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+            if kind == "reply":
+                sender, successor = "BUILDER", "answer"
+        if kind in ("task", "fanout"):
+            self.assertEqual(run.queue(sender, first), "queued")
+            applied = "inserted"
+        else:
+            self.assertEqual(run.receipt("BUILDER", first), "recorded")
+            applied = "receipt_applied"
+        for recipient in destinations:
+            if history != "pending":
+                self.assertEqual(run.deliver(recipient, first), applied)
+                self.assertEqual(run.confirm(recipient, first, 10), "confirmed")
+            if history == "rolled_back":
+                run.state["confirmed"][recipient] = 0
+            self.assertEqual(run.reset_generation(recipient), "reset")
+        self.assertEqual(run.restart(), "restored")
+        return run, first, successor, sender, destinations
+
+    def admit_successor(self, run, kind, sender, successor):
+        if kind == "receipt":
+            return run.receipt(sender, successor)
+        return run.queue(sender, successor, now=20)
+
+    def test_new_admission_cannot_take_a_missing_confirmed_predecessors_slot(self):
+        for kind in ("task", "reply", "receipt", "fanout"):
+            for damage, value in (("missing", None), ("empty", [])):
+                with self.subTest(kind=kind, damage=damage):
+                    run, first, successor, sender, destinations = self.admission_after_restore(
+                        kind, "rolled_back",
+                    )
+                    recipient = destinations[-1]
+                    self.corrupt_recipient_queue(run, recipient, first, damage, value)
+                    self.assertEqual(run.state["assignments"][recipient][first]["position"], 1)
+                    self.assertEqual(run.state["delivery_confirmations"][first][recipient], 10)
+                    self.assertIn(first, run.state["applied_deliveries"][recipient])
+                    self.assertNotIn(successor, run.state["accepted"])
+                    before = wire(run.state)
+                    result = self.admit_successor(run, kind, sender, successor)
+                    self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_admission_checks_entire_destination_stream_before_any_write(self):
+        for kind in ("task", "reply", "receipt", "fanout"):
+            for damage, value in (
+                ("wrong_queue", None), ("wrong_queue", "task"), ("duplicate", None),
+                ("extra_queue", "ghost"), ("extra_assignment", "ghost"), ("unknown_event", "ghost"),
+                ("missing_assignments", None), ("wrong_assignments", None), ("wrong_assignments", []),
+                ("missing_binding", None), ("wrong_binding", []), ("wrong_event", "ghost"),
+                ("wrong_destination", ["A", "other", "OTHER"]),
+                ("slot", None), ("slot", True), ("slot", 0), ("slot", 2),
+                ("position", None), ("position", False), ("position", "0"),
+                ("position", 0.5), ("position", -1), ("position", 2),
+            ):
+                with self.subTest(kind=kind, damage=damage, value=value):
+                    run, first, successor, sender, destinations = self.admission_after_restore(
+                        kind, "rolled_back",
+                    )
+                    recipient = destinations[-1]
+                    assignments = run.state["assignments"]
+                    binding = assignments[recipient][first]
+                    if damage == "missing_assignments":
+                        del assignments[recipient]
+                    elif damage == "wrong_assignments":
+                        assignments[recipient] = value
+                    elif damage == "missing_binding":
+                        del assignments[recipient][first]
+                    elif damage == "wrong_binding":
+                        assignments[recipient][first] = value
+                    elif damage in ("wrong_event", "wrong_destination", "slot"):
+                        field = {"wrong_event": "event", "wrong_destination": "destination",
+                                 "slot": "position"}[damage]
+                        binding[field] = value
+                    elif damage in ("extra_assignment", "unknown_event"):
+                        assignments[recipient][value] = dict(binding, event=value, position=2)
+                        if damage == "unknown_event":
+                            run.state["queues"][recipient].append(value)
+                    elif damage == "extra_queue":
+                        run.state["queues"][recipient].append(value)
+                    else:
+                        self.corrupt_recipient_queue(run, recipient, first, damage, value)
+                    self.assertEqual(run.restart(), "restored")
+                    before = wire(run.state)
+                    result = self.admit_successor(run, kind, sender, successor)
+                    self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_admission_rejects_reordered_members_at_existing_slots(self):
+        for kind in ("task", "reply", "receipt", "fanout"):
+            with self.subTest(kind=kind):
+                run, first, second, sender, destinations = self.admission_after_restore(
+                    kind, "rolled_back",
+                )
+                expected = "recorded" if kind == "receipt" else "queued"
+                self.assertEqual(self.admit_successor(run, kind, sender, second), expected)
+                if kind == "receipt":
+                    third = "seen"
+                    sender = "BUILDER"
+                else:
+                    third = "third"
+                    run.messages[third] = dict(run.messages[second], request_id="third-admission")
+                recipient = destinations[-1]
+                self.assertEqual(run.state["queues"][recipient], [first, second])
+                run.state["queues"][recipient].reverse()
+                self.assertEqual(run.restart(), "restored")
+                before = wire(run.state)
+                result = self.admit_successor(run, kind, sender, third)
+                self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_admission_keeps_exact_slots_for_intact_pending_completed_and_rolled_back_streams(self):
+        for kind in ("task", "reply", "receipt", "fanout"):
+            for history in ("pending", "completed", "rolled_back"):
+                with self.subTest(kind=kind, history=history):
+                    run, first, successor, sender, destinations = self.admission_after_restore(
+                        kind, history,
+                    )
+                    prior_confirmed = wire(run.state["confirmed"])
+                    prior_history = wire(run.state["delivery_confirmations"])
+                    expected = "recorded" if kind == "receipt" else "queued"
+                    self.assertEqual(self.admit_successor(run, kind, sender, successor), expected)
+                    self.assertEqual(wire(run.state["confirmed"]), prior_confirmed)
+                    self.assertEqual(wire(run.state["delivery_confirmations"]), prior_history)
+                    for recipient in destinations:
+                        self.assertEqual(run.state["queues"][recipient], [first, successor])
+                        bindings = run.state["assignments"][recipient]
+                        self.assertEqual([bindings[name]["position"] for name in (first, successor)],
+                                         [1, 2])
+
+    def test_new_admission_checks_only_its_destination_and_preserves_receipt_replay(self):
+        run, first, _, _, _ = self.admission_after_restore("fanout", "rolled_back")
+        run.messages["next_task"]["to"] = ["BUILDER"]
+        self.corrupt_recipient_queue(run, "PEER", first, "missing", None)
+        before = wire(run.state["assignments"]["PEER"])
+        self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+        self.assertEqual(wire(run.state["assignments"]["PEER"]), before)
+        self.assertNotIn("PEER", run.state["queues"])
+
+        run, first, _, _, _ = self.admission_after_restore("receipt", "rolled_back")
+        self.corrupt_recipient_queue(run, "LEAD", first, "missing", None)
+        before = wire(run.state)
+        self.assertEqual((run.receipt("BUILDER", first), wire(run.state) == before), ("replay", True))
+        run.receipts[first] = dict(run.receipts[first], action="ACK")
+        self.assertEqual((run.receipt("BUILDER", first), wire(run.state) == before), ("conflict", True))
+
+
 if __name__ == "__main__":
     unittest.main()

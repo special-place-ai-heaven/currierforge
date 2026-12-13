@@ -195,6 +195,12 @@
     ],
     "hold": "reconcile",
     "shortened": ["reconcile","reconcile","reconcile","reconcile"],
+    "admission": {
+      "task": ["reconcile","queued"],
+      "reply": ["reconcile","queued"],
+      "receipt": ["reconcile","recorded"],
+      "fanout": ["reconcile","queued"]
+    },
     "intact_export": "local",
     "held_export": "suppressed"
   },
