@@ -187,6 +187,22 @@
       [-1,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"reconcile"]
     ]
   },
+  "restoration": {
+    "deliveries": [
+      ["task","inserted","next_task","inserted"],
+      ["answer","linked","done","receipt_applied"],
+      ["done","receipt_applied","peer_done","receipt_applied"]
+    ],
+    "record_changes": ["id","origin","digest","parent","missing_id","missing_origin","missing_digest","missing_parent","missing_mapping","missing_apply_proof"],
+    "receipt_changes": ["missing_effect","duplicate_effect","wrong_original","missing_intent","duplicate_intent","lost_after_confirmation"],
+    "confirmed_changes": ["digest","missing_mapping","missing_effect"],
+    "held_successor": ["gap","reconcile","reconcile","reconcile","reconcile"],
+    "inconsistent": ["reconcile","reconcile","reconcile"],
+    "intent_only": ["gap","receipt_applied","replay","confirmed"],
+    "clock": ["reconcile","reconcile","reconcile","reconcile","confirmed",10,"replay","replay","stale"],
+    "time_changes": [null,true,"10",-1,11,30],
+    "cumulative_times": {"task":10,"next_task":20}
+  },
   "review": {
     "requests": ["replay","conflict","replay","replay","stale","reconcile","reconcile","queued"],
     "routes": {

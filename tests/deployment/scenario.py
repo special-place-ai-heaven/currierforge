@@ -498,6 +498,7 @@ class FixtureRun:
         self.state = {
             "events": [], "queues": {}, "confirmed": {}, "local": {}, "applied": {},
             "receipt_ids": [], "confirmed_at": {}, "generation": 1, "saved_cursors": {},
+            "applied_deliveries": {}, "delivery_confirmations": {},
             "registrations": {actor: list(registration) for actor, registration in routes["registrations"].items()},
             "assignments": {},
             "inbound_receipts": [], "accepted": {}, "sources": {}, "requests": {},
@@ -562,8 +563,7 @@ class FixtureRun:
             original = accepted[original_id]
             if not all(self.active_assignment(recipient, original_id) for recipient in original["to"]):
                 return "forbidden"
-            return retry_result(original, event, confirmed_at=self.state["confirmed_at"].get(original_id),
-                                now=now)
+            return self._retry(original_id, event, now)
         parents = {(accepted[key]["project"], key): accepted[key] for key in self.state["events"]}
         route = route_result(event, principal, self.routes, parents=parents)
         if route != "accepted":
@@ -601,7 +601,7 @@ class FixtureRun:
         self.state["sources"][event_id] = list(self.state["registrations"][actor])
         self.state["requests"][key] = event_id
         self.state["events"].append(event_id)
-        self._write_local(actor, event_id, parent)
+        self._write_local(actor, event_id)
         for binding in bindings:
             self.enqueue(event_id, binding)
         return "queued"
@@ -612,25 +612,87 @@ class FixtureRun:
         return {"id": f"{actor}:{name}", "origin": list(origin),
                 "digest": hashlib.sha256(canonical(self.state["accepted"][name])).hexdigest()}
 
-    def _write_local(self, actor, name, parent):
-        local = self.state["local"].setdefault(actor, {})
-        local[name] = {**self._local_identity(actor, name),
-                       "parent": local[parent]["id"] if parent is not None else None}
+    def _local_record(self, actor, name):
+        event = self.state["accepted"][name]
+        parent = event["parent"] if "type" in event else event["event"]
+        return {**self._local_identity(actor, name),
+                "parent": f"{actor}:{parent}" if parent is not None else None}
 
-    def _parent_status(self, actor, event):
+    def _write_local(self, actor, name):
+        self.state["local"].setdefault(actor, {})[name] = self._local_record(actor, name)
+
+    def _parent_status(self, actor, event, *, check_authority=True):
         parent = event.get("parent") if "type" in event else event["event"]
         if parent is None:
             return None
-        if not self.active_assignment(actor, parent):
+        if check_authority and not self.active_assignment(actor, parent):
             return "forbidden"
         local = self.state["local"].get(actor, {}).get(parent)
         if local is None or parent not in self.state["accepted"]:
             return "missing_parent"
-        if type(local) is not dict or any(
-            local.get(field) != value for field, value in self._local_identity(actor, parent).items()
-        ):
+        if local != self._local_record(actor, parent):
             return "mismatched_parent"
         return None
+
+    def _receipt_evidence(self, name):
+        target = self.state["accepted"][name]["event"]
+        applied = self.state["applied"]
+        return (self.state["inbound_receipts"].count(name),
+                applied.get(target, []).count(name),
+                sum(effects.count(name) for effects in applied.values()))
+
+    def _applied_status(self, actor, name, *, confirmed=False):
+        local = self.state["local"].get(actor, {})
+        proofs = self.state["applied_deliveries"].get(actor, []).count(name)
+        history = self.state["delivery_confirmations"].get(name, {})
+        event = self.state["accepted"][name]
+        receipt = "type" not in event
+        intents, matching, effects = self._receipt_evidence(name) if receipt else (0, 0, 0)
+        if type(history) is not dict:
+            return "reconcile"
+        if (confirmed or actor in history or name in self.state["confirmed_at"]
+                or name in local or proofs or effects):
+            if (proofs != 1 or local.get(name) != self._local_record(actor, name)
+                    or (receipt and (intents, matching, effects) != (1, 1, 1))):
+                return "reconcile"
+            return "applied"
+        # One inbound intent can survive the first attempt before any effect.
+        return "reconcile" if intents > 1 else "unapplied"
+
+    def _confirmed_prefix_intact(self, actor, names):
+        return all(
+            self._applied_status(actor, name, confirmed=True) == "applied"
+            and self._parent_status(actor, self.state["accepted"][name], check_authority=False) is None
+            for name in names
+        )
+
+    def _confirmation_history(self, name, now):
+        event = self.state["accepted"][name]
+        message = "type" in event
+        recipients = event["to"] if message else [self.state["sources"][event["event"]][2]]
+        ledger = self.state["delivery_confirmations"]
+        history = ledger.get(name, {})
+        if (type(now) is not int or now < 0 or type(history) is not dict
+                or any(actor not in recipients or type(at) is not int or not 0 <= at <= now
+                       for actor, at in history.items())
+                or any(actor not in history and name in self.state["queues"][actor][
+                    :self.state["confirmed"].get(actor, 0)] for actor in recipients)):
+            raise ValueError("inconsistent delivery confirmation")
+        final = self.state["confirmed_at"]
+        if message and len(history) == len(recipients):
+            if type(final.get(name)) is not int or final[name] != max(history.values()):
+                raise ValueError("inconsistent final confirmation")
+        elif name in final:
+            raise ValueError("inconsistent final confirmation")
+        return history
+
+    def _retry(self, name, candidate, now):
+        try:
+            self._confirmation_history(name, now)
+        except ValueError:
+            return "reconcile"
+        event = self.state["accepted"][name]
+        return retry_result(event, candidate, confirmed_at=self.state["confirmed_at"].get(name), now=now)
 
     def _delivery_scope(self, actor):
         if self.principal(actor) is None:
@@ -693,29 +755,35 @@ class FixtureRun:
         if received["entries"] != entries:
             return "invalid"
         next_name = entries[0]["event_id"] if entries else None
+        confirmed = self.state["queues"].get(actor, [])[:after]
         if name != next_name:
+            if name in confirmed and not self._confirmed_prefix_intact(actor, [name]):
+                return "reconcile"
             return "gap"
         if next_name is None:
             empty = json.loads(page_bytes([], after=after, scope=scope))
             require(cursor_position(empty["cursor"], scope=scope) == after, "empty_cursor")
             return "empty"
+        if not self._confirmed_prefix_intact(actor, confirmed):
+            return "reconcile"
+        status = self._applied_status(actor, name)
+        if status == "reconcile":
+            return status
         event = self.state["accepted"][name]
         problem = self._parent_status(actor, event)
         if problem is not None:
             return problem
-        local = self.state["local"].get(actor, {})
-        if name in local:
+        if status == "applied":
             return "replay"
-        if "type" not in event:
-            target = event["event"]
-            if name not in self.state["inbound_receipts"]:
-                self.state["inbound_receipts"].append(name)
-            self._write_local(actor, name, target)
-            self.state["applied"].setdefault(target, []).append(name)
+        receipt = "type" not in event
+        if receipt and name not in self.state["inbound_receipts"]:
+            self.state["inbound_receipts"].append(name)
+        self._write_local(actor, name)
+        self.state["applied_deliveries"].setdefault(actor, []).append(name)
+        if receipt:
+            self.state["applied"].setdefault(event["event"], []).append(name)
             return "receipt_applied"
-        parent = event["parent"]
-        self._write_local(actor, name, parent)
-        return "linked" if parent else "inserted"
+        return "linked" if event["parent"] is not None else "inserted"
 
     def confirm(self, actor, name, now, raw=None):
         if not self.active_assignment(actor, name):
@@ -733,32 +801,43 @@ class FixtureRun:
         through = queue.index(name) + 1
         if not all(self.active_assignment(actor, pending) for pending in queue[position:through]):
             return "forbidden"
-        applied = position
-        local = self.state["local"].get(actor, {})
-        for pending in queue[position:]:
-            if (pending not in local or not self.active_assignment(actor, pending)
-                    or self._parent_status(actor, self.state["accepted"][pending]) is not None):
-                break
-            applied += 1
         if raw is None:
             record = decode_confirmation(canonical({"v": 1, "scope": scope, "through": through}))
         try:
-            result = confirm_result(record, scope=scope, confirmed=position, applied=applied)
+            result = confirm_result(record, scope=scope, confirmed=position, applied=len(queue))
         except ValueError:
             return "invalid"
-        if result in ("confirmed", "replay") and record["through"] != through:
-            return "invalid"
-        if result in ("confirmed", "replay") and type(now) is not int:
+        if result not in ("confirmed", "replay"):
+            return result
+        if result == "confirmed" and not self._confirmed_prefix_intact(actor, queue[:position]):
             return "reconcile"
+        # A retry checks the requested position. An advance validates the whole
+        # new prefix before it changes the watermark or writes any times.
+        requested = record["through"]
+        histories = {}
+        for pending in queue[min(position, requested - 1):requested]:
+            if not self.active_assignment(actor, pending):
+                return "gap"
+            status = self._applied_status(actor, pending, confirmed=result == "replay")
+            if status == "reconcile":
+                return status
+            event = self.state["accepted"][pending]
+            if status == "unapplied" or self._parent_status(actor, event) is not None:
+                return "gap"
+            try:
+                histories[pending] = self._confirmation_history(pending, now)
+            except ValueError:
+                return "reconcile"
+        if requested != through:
+            return "invalid"
         if result == "confirmed":
             self.state["confirmed"][actor] = through
-            for confirmed_name in queue[position:through]:
-                event = self.state["accepted"][confirmed_name]
-                if "type" in event and all(
-                    confirmed_name in self.state["queues"][recipient][:self.state["confirmed"].get(recipient, 0)]
-                    for recipient in event["to"]
-                ):
-                    self.state["confirmed_at"][confirmed_name] = now
+            for pending, history in histories.items():
+                history.setdefault(actor, now)
+                self.state["delivery_confirmations"][pending] = history
+                event = self.state["accepted"][pending]
+                if "type" in event and len(history) == len(event["to"]):
+                    self.state["confirmed_at"].setdefault(pending, max(history.values()))
         return result
 
     def receipt(self, actor, name):
@@ -786,7 +865,16 @@ class FixtureRun:
         return "recorded"
 
     def receipt_export(self, name):
-        return "suppressed" if name in self.state["inbound_receipts"] else "local"
+        if name in self.state["inbound_receipts"]:
+            return "suppressed"
+        event = self.state["accepted"].get(name)
+        if event is not None and "type" not in event:
+            actor = self.state["sources"][event["event"]][2]
+            position = self.state["confirmed"].get(actor, 0)
+            confirmed = name in self.state["queues"][actor][:position]
+            if self._applied_status(actor, name, confirmed=confirmed) != "unapplied":
+                return "suppressed"
+        return "local"
 
     def pending(self, name):
         accepted = self.state["accepted"]
@@ -795,8 +883,7 @@ class FixtureRun:
         return [recipient for recipient in accepted[name]["to"] if recipient not in done]
 
     def retention(self, name, now):
-        event = self.state["accepted"][name]
-        return retry_result(event, event, confirmed_at=self.state["confirmed_at"].get(name), now=now)
+        return self._retry(name, self.state["accepted"][name], now)
 
 
 def _receipt_allowed(receipt, event, principal):
@@ -1064,6 +1151,267 @@ def _received_wire_checks(ready, wanted, observed):
     require(observed["incoming_wire"] == wanted, "review_wire_vectors")
 
 
+def _restoration_checks(fixture, messages, observed):
+    vectors = fixture["restoration"]
+
+    def fresh():
+        return FixtureRun(messages, fixture["receipts"], json.loads(canonical(fixture["routing"])))
+
+    def restore(run, actor, *, rollback=False):
+        if rollback:
+            run.state["confirmed"][actor] = 0
+        run.restart()
+        run.reset_generation(actor)
+
+    def frame(run, actor, through):
+        scope, _, _ = run.page(actor)
+        return canonical({"v": 1, "scope": scope, "through": through})
+
+    def ready(name):
+        run = fresh()
+        if name != "done":
+            require(run.queue("LEAD", "task") == "queued", "restore_task_setup")
+        if name in ("answer", "done"):
+            require(run.queue("LEAD", "multi_task") == "queued", "restore_return_setup")
+            if name == "answer":
+                require(run.deliver("BUILDER", "task") == "inserted"
+                        and run.confirm("BUILDER", "task", 1) == "confirmed"
+                        and run.queue("BUILDER", "answer") == "queued", "restore_answer_setup")
+            require(run.deliver("BUILDER", "multi_task") == "inserted"
+                    and run.receipt("BUILDER", "done") == "recorded", "restore_done_setup")
+            if name == "done":
+                require(run.deliver("PEER", "multi_task") == "inserted"
+                        and run.receipt("PEER", "peer_done") == "recorded", "restore_peer_setup")
+            return run, "LEAD"
+        require(run.queue("LEAD", "next_task") == "queued", "restore_successor_setup")
+        return run, "BUILDER"
+
+    def denial(run, actor, name, successor=None):
+        before = canonical(run.state)
+        outcomes = [run.confirm(actor, name, 20, frame(run, actor, 1)),
+                    run.confirm(actor, name, 20), run.deliver(actor, name)]
+        if successor is not None:
+            outcomes.append(run.deliver(actor, successor))
+        require(canonical(run.state) == before, "restore_denial_atomic")
+        return outcomes
+
+    records = {}
+    for name, inserted, successor, next_effect in vectors["deliveries"]:
+        run, actor = ready(name)
+        before = canonical(run.state)
+        require(run.confirm(actor, name, 10, frame(run, actor, 1)) == "gap"
+                and run.confirm(actor, name, 10) == "gap"
+                and canonical(run.state) == before, "restore_never_applied")
+        require(run.deliver(actor, name) == inserted, "restore_first_delivery")
+        local = run.state["local"][actor][name]
+        payload = run.state["accepted"][name]
+        parent = payload["event"] if name == "done" else payload["parent"]
+        require(local == {
+            "id": f"{actor}:{name}", "origin": run.routes["registrations"][actor],
+            "digest": hashlib.sha256(canonical(payload)).hexdigest(),
+            "parent": f"{actor}:{parent}" if parent else None,
+        }, "restore_independent_local_record")
+        restore(run, actor)
+        before = canonical(run.state)
+        scope, after, entries = run.page(actor)
+        exact = [run.deliver(actor, name, page_bytes(entries, after=after, scope=scope)),
+                 run.deliver(actor, name)]
+        require(canonical(run.state) == before, "restore_exact_replay")
+        exact.extend([run.confirm(actor, name, 10, frame(run, actor, 1)),
+                      run.confirm(actor, name, 11)])
+        restore(run, actor, rollback=True)
+        exact.extend([run.confirm(actor, name, 20), run.deliver(actor, successor),
+                      run.deliver(actor, successor)])
+        require(exact == ["replay", "replay", "confirmed", "replay", "confirmed", next_effect, "replay"],
+                "restore_lost_responses")
+        records[name] = {"intact": exact}
+        for phase in ("before_confirmation", "rolled_back", "confirmed"):
+            for change in vectors["record_changes"]:
+                run, actor = ready(name)
+                require(run.deliver(actor, name) == inserted, "restore_damaged_setup")
+                if phase != "before_confirmation":
+                    require(run.confirm(actor, name, 10) == "confirmed", "restore_confirmed_setup")
+                restore(run, actor, rollback=phase == "rolled_back")
+                local = run.state["local"][actor]
+                if change == "missing_mapping":
+                    del local[name]
+                elif change == "missing_apply_proof":
+                    run.state["applied_deliveries"][actor].remove(name)
+                elif change.startswith("missing_"):
+                    del local[name][change.removeprefix("missing_")]
+                else:
+                    local[name][change] = None if change == "parent" and parent else "different"
+                actual = denial(run, actor, name, successor if phase != "confirmed" else None)
+                expected = vectors["inconsistent"] + ([] if phase == "confirmed" else ["gap"])
+                require(actual == expected, "restore_damaged_record")
+            records[name][phase] = len(vectors["record_changes"])
+
+    receipts = {}
+    for change in vectors["receipt_changes"]:
+        run, actor = ready("done")
+        require(run.deliver(actor, "done") == "receipt_applied", "restore_receipt_setup")
+        if change == "lost_after_confirmation":
+            require(run.confirm(actor, "done", 10) == "confirmed", "restore_receipt_confirmed_setup")
+        restore(run, actor, rollback=change == "lost_after_confirmation")
+        effects = run.state["applied"]["multi_task"]
+        intents = run.state["inbound_receipts"]
+        if change == "missing_effect":
+            effects.remove("done")
+        elif change == "duplicate_effect":
+            effects.append("done")
+        elif change == "wrong_original":
+            effects.remove("done")
+            run.state["applied"]["task"] = ["done"]
+        elif change == "missing_intent":
+            intents.remove("done")
+        elif change == "duplicate_intent":
+            intents.append("done")
+        else:
+            effects.remove("done")
+            intents.remove("done")
+            del run.state["local"][actor]["done"]
+            run.state["applied_deliveries"][actor].remove("done")
+        actual = denial(run, actor, "done", "peer_done") + [run.receipt_export("done")]
+        require(actual == vectors["inconsistent"] + ["gap", "suppressed"], "restore_receipt_evidence")
+        receipts[change] = actual
+
+    run, actor = ready("done")
+    run.state["inbound_receipts"].append("done")
+    restore(run, actor)
+    receipts["intent_only"] = [run.confirm(actor, "done", 10), run.deliver(actor, "done"),
+                               run.deliver(actor, "done"), run.confirm(actor, "done", 10)]
+    require(receipts["intent_only"] == vectors["intent_only"]
+            and run.state["applied"]["multi_task"] == ["done"]
+            and run.state["inbound_receipts"] == ["done"]
+            and run.state["applied_deliveries"][actor] == ["done"]
+            and run.receipt_export("done") == "suppressed"
+            and run.pending("multi_task") == ["PEER"], "restore_receipt_intent_once")
+
+    run, actor = ready("task")
+    require(run.deliver(actor, "task") == "inserted" and run.confirm(actor, "task", 10) == "confirmed"
+            and run.deliver(actor, "next_task") == "inserted", "restore_cumulative_setup")
+    restore(run, actor, rollback=True)
+    run.state["local"][actor]["next_task"]["digest"] = "0" * 64
+    before = canonical(run.state)
+    cumulative = [run.confirm(actor, "next_task", 20, frame(run, actor, 2)),
+                  run.confirm(actor, "next_task", 20)]
+    require(cumulative == ["reconcile", "reconcile"] and canonical(run.state) == before,
+            "restore_cumulative_atomic")
+    cumulative.append(run.confirm(actor, "task", 20, frame(run, actor, 1)))
+    require(cumulative[-1] == "confirmed" and run.state["confirmed"] == {actor: 1}
+            and run.state["confirmed_at"] == {"task": 10}, "restore_safe_prefix")
+
+    successors = {}
+    for change in vectors["confirmed_changes"]:
+        for preapplied in (False, True):
+            name, next_name = ("done", "peer_done") if change == "missing_effect" else ("task", "next_task")
+            run, actor = ready(name)
+            if name == "done":
+                effect = "receipt_applied"
+                third = "ack"
+                require(run.receipt("BUILDER", third) == "recorded", "restore_third_receipt")
+            else:
+                effect = "inserted"
+                third = "third_task"
+                run.messages = {**run.messages, third: {**run.messages["task"], "request_id": "third"}}
+                require(run.queue("LEAD", third) == "queued", "restore_third_task")
+            require(run.deliver(actor, name) == effect and run.confirm(actor, name, 10) == "confirmed",
+                    "restore_confirmed_predecessor")
+            if preapplied:
+                require(run.deliver(actor, next_name) == effect, "restore_preapplied_successor")
+            restore(run, actor)
+            if change == "missing_effect":
+                run.state["applied"]["multi_task"].remove(name)
+            elif change == "missing_mapping":
+                del run.state["local"][actor][name]
+            else:
+                run.state["local"][actor][name]["digest"] = "0" * 64
+            before = canonical(run.state)
+            outcomes = [run.deliver(actor, third), run.confirm(actor, name, 20),
+                        run.confirm(actor, next_name, 20, frame(run, actor, 2)),
+                        run.confirm(actor, next_name, 20), run.deliver(actor, next_name)]
+            require(outcomes == vectors["held_successor"] and canonical(run.state) == before,
+                    "restore_hold_confirmed_prefix")
+            successors[f"{change}/{int(preapplied)}"] = outcomes
+    observed["delivery_recovery"] = {"records": records, "receipts": receipts,
+                                     "cumulative": cumulative, "successors": successors}
+    _restored_confirmation_checks(fresh, restore, frame, vectors, observed)
+
+
+def _restored_confirmation_checks(fresh, restore, frame, vectors, observed):
+    retained = {}
+    for name, actors in (("task", ["BUILDER"]), ("multi_task", ["BUILDER", "PEER"])):
+        run = fresh()
+        require(run.queue("LEAD", name) == "queued", "restore_time_setup")
+        for index, actor in enumerate(actors, start=1):
+            now = 10 - (len(actors) - index) * 2
+            require(run.deliver(actor, name) == "inserted" and run.confirm(actor, name, now) == "confirmed"
+                    and run.confirm(actor, name, now + 1, frame(run, actor, 1)) == "replay",
+                    "restore_first_confirmations")
+        restore(run, actor, rollback=True)
+        before = canonical(run.state)
+        clocks = [run.confirm(actor, name, now, frame(run, actor, 1)) for now in (9, None)]
+        clocks.extend(run.queue("LEAD", name, now) for now in (9, None))
+        require(canonical(run.state) == before, "restore_time_denial_atomic")
+        clocks.extend([run.confirm(actor, name, 20, frame(run, actor, 1)), run.state["confirmed_at"][name]])
+        clocks.extend(run.queue("LEAD", name, 10 + RETRY_SECONDS + delta) for delta in (-1, 0, 1))
+        require(clocks == vectors["clock"] and run.state["events"] == [name], "restore_original_cutoff")
+        retained[name] = clocks
+
+        for damage in vectors["time_changes"]:
+            value = run.state["confirmed_at"][name]
+            if damage is None:
+                del run.state["confirmed_at"][name]
+            else:
+                run.state["confirmed_at"][name] = damage
+            before = canonical(run.state)
+            require(run.confirm(actor, name, 20) == "reconcile"
+                    and run.confirm(actor, name, 20, frame(run, actor, 1)) == "reconcile"
+                    and run.queue("LEAD", name, 20) == "reconcile"
+                    and canonical(run.state) == before, "restore_invalid_final_time")
+            run.state["confirmed_at"][name] = value
+
+        history = run.state["delivery_confirmations"][name]
+        original_time = history[actor]
+        for change in (None, "10", 11):
+            if change is None:
+                del history[actor]
+            else:
+                history[actor] = change
+            before = canonical(run.state)
+            require(run.confirm(actor, name, 20) == "reconcile"
+                    and run.queue("LEAD", name, 20) == "reconcile"
+                    and canonical(run.state) == before, "restore_invalid_delivered_time")
+            history[actor] = original_time
+
+    run = fresh()
+    require(run.queue("LEAD", "multi_task") == "queued"
+            and run.deliver("BUILDER", "multi_task") == "inserted"
+            and run.confirm("BUILDER", "multi_task", 8) == "confirmed"
+            and "multi_task" not in run.state["confirmed_at"], "restore_partial_initial")
+    restore(run, "BUILDER", rollback=True)
+    require(run.deliver("PEER", "multi_task") == "inserted"
+            and run.confirm("PEER", "multi_task", 10) == "confirmed"
+            and run.confirm("BUILDER", "multi_task", 20) == "confirmed"
+            and run.state["confirmed_at"] == {"multi_task": 10}, "restore_partial_finality")
+
+    run = fresh()
+    require(run.queue("LEAD", "task") == "queued" and run.queue("LEAD", "next_task") == "queued",
+            "restore_two_times_setup")
+    for through, name in enumerate(("task", "next_task"), 1):
+        require(run.deliver("BUILDER", name) == "inserted"
+                and run.confirm("BUILDER", name, through * 10) == "confirmed", "restore_two_times_initial")
+    restore(run, "BUILDER", rollback=True)
+    before = canonical(run.state)
+    require(run.confirm("BUILDER", "next_task", 19, frame(run, "BUILDER", 2)) == "reconcile"
+            and canonical(run.state) == before, "restore_time_cumulative_atomic")
+    require(run.confirm("BUILDER", "next_task", 30, frame(run, "BUILDER", 2)) == "confirmed",
+            "restore_time_cumulative_resume")
+    retained["cumulative"] = run.state["confirmed_at"]
+    require(retained["cumulative"] == vectors["cumulative_times"], "restore_time_cumulative_exact")
+    observed["confirmation_recovery"] = retained
+
+
 def _simulated_flow(fixture, messages, observed):
     routes = fixture["routing"]
     parents = {("A", key): event for key, event in messages.items()}
@@ -1161,6 +1509,7 @@ def main(argv=None):
             _simulated_flow(fixture, messages, simulated)
             _authority_checks(fixture, messages, simulated)
             _review_checks(fixture, messages, simulated)
+            _restoration_checks(fixture, messages, simulated)
     except Difference as exc:
         result.update(status="fail", error=str(exc))
         code = 1

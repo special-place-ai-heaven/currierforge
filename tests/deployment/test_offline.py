@@ -903,5 +903,324 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(wire(run.state), after)
 
 
+    def recovery_head(self, event):
+        if event == "task":
+            run = self.new_run()
+            self.assertEqual(run.queue("LEAD", "task"), "queued")
+            self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+            return run, "BUILDER", "next_task", "inserted", None
+        run = self.queued_returns()
+        if event == "answer":
+            return run, "LEAD", "done", "linked", "LEAD:task"
+        self.assertEqual(run.deliver("LEAD", "answer"), "linked")
+        self.assertEqual(run.confirm("LEAD", "answer", 6), "confirmed")
+        self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+        self.assertEqual(run.receipt("PEER", "peer_done"), "recorded")
+        return run, "LEAD", "peer_done", "receipt_applied", "LEAD:multi_task"
+
+    def recovery_confirm(self, run, actor, event, now, *, raw):
+        if not raw:
+            return run.confirm(actor, event, now)
+        scope, _, _ = run.page(actor)
+        through = run.state["queues"][actor].index(event) + 1
+        return run.confirm(actor, event, now,
+                           raw=wire({"v": 1, "scope": scope, "through": through}))
+
+    def test_restored_delivery_validates_all_own_fields_before_replay_or_confirm(self):
+        for event in ("task", "answer", "done"):
+            for field in ("id", "origin", "digest", "parent",
+                          "missing_id", "missing_origin", "missing_digest",
+                          "missing_parent", "missing_mapping"):
+                for operation in ("deliver", "implicit", "raw"):
+                    with self.subTest(event=event, field=field, operation=operation):
+                        run, actor, successor, applied, parent = self.recovery_head(event)
+                        _, position, _ = run.page(actor)
+                        self.assertEqual(run.deliver(actor, event), applied)
+                        if field == "missing_mapping":
+                            self.assertEqual(run.confirm(actor, event, 10), "confirmed")
+                            run.state["confirmed"][actor] = position
+                        self.assertEqual(run.restart(), "restored")
+                        self.assertEqual(run.reset_generation(actor), "reset")
+                        local = run.state["local"][actor]
+                        payload = (self.fixture["receipts"][event] if event == "done"
+                                   else self.fixture[event])
+                        expected = {
+                            "id": f"{actor}:{event}",
+                            "origin": self.fixture["routing"]["registrations"][actor],
+                            "digest": hashlib.sha256(wire(payload)).hexdigest(),
+                            "parent": parent,
+                        }
+                        self.assertEqual({key: local[event][key] for key in expected}, expected)
+                        if field == "missing_mapping":
+                            del local[event]
+                        elif field.startswith("missing_"):
+                            del local[event][field.removeprefix("missing_")]
+                        else:
+                            local[event][field] = {
+                                "id": "different", "origin": ["A", "other", actor],
+                                "digest": "0" * 64, "parent": "wrong" if parent is None else None,
+                            }[field]
+                        self.assertEqual(run.restart(), "restored")
+                        before = wire(run.state)
+                        outcome = (run.deliver(actor, event) if operation == "deliver" else
+                                   self.recovery_confirm(run, actor, event, 20, raw=operation == "raw"))
+                        self.assertEqual(
+                            (outcome, wire(run.state) == before,
+                             run.state["confirmed"].get(actor, 0), run.deliver(actor, successor)),
+                            ("reconcile", True, position, "gap"),
+                        )
+
+    def test_intact_lost_response_and_never_applied_recovery_controls(self):
+        for event in ("task", "answer", "done"):
+            for raw in (False, True):
+                with self.subTest(event=event, raw=raw):
+                    run, actor, successor, applied, _ = self.recovery_head(event)
+                    scope, position, entries = run.page(actor)
+                    before = wire(run.state)
+                    self.assertEqual(self.recovery_confirm(run, actor, event, 10, raw=raw), "gap")
+                    self.assertEqual(wire(run.state), before)
+                    response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                    self.assertEqual(run.deliver(actor, event, raw=response), applied)
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    scope, position, entries = run.page(actor)
+                    response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                    before = wire(run.state)
+                    self.assertEqual(run.deliver(actor, event, raw=response), "replay")
+                    self.assertEqual(wire(run.state), before)
+                    self.assertEqual(self.recovery_confirm(run, actor, event, 10, raw=raw), "confirmed")
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    before = wire(run.state)
+                    self.assertEqual(self.recovery_confirm(run, actor, event, 11, raw=raw), "replay")
+                    self.assertEqual(wire(run.state), before)
+                    self.assertEqual(run.page(actor)[2][0]["event_id"], successor)
+
+    def test_confirmation_replay_checks_already_confirmed_local_record(self):
+        for event in ("task", "answer", "done"):
+            for damage in ("changed", "absent"):
+                for raw in (False, True):
+                    with self.subTest(event=event, damage=damage, raw=raw):
+                        run, actor, _, applied, _ = self.recovery_head(event)
+                        self.assertEqual(run.deliver(actor, event), applied)
+                        self.assertEqual(run.confirm(actor, event, 10), "confirmed")
+                        self.assertEqual(run.restart(), "restored")
+                        self.assertEqual(run.reset_generation(actor), "reset")
+                        if damage == "changed":
+                            run.state["local"][actor][event]["digest"] = "0" * 64
+                        else:
+                            del run.state["local"][actor][event]
+                        before = wire(run.state)
+                        self.assertEqual((self.recovery_confirm(run, actor, event, 11, raw=raw),
+                                          wire(run.state) == before), ("reconcile", True))
+
+    def test_immediate_successor_reconciles_over_damaged_confirmed_history(self):
+        for event, field in (("task", "digest"), ("task", "mapping"), ("done", "marker")):
+            for operation in ("deliver", "confirm"):
+                for raw in (False, True):
+                    with self.subTest(event=event, field=field, operation=operation, raw=raw):
+                        run, actor, successor, applied, _ = self.recovery_head(event)
+                        self.assertEqual(run.deliver(actor, event), applied)
+                        self.assertEqual(run.confirm(actor, event, 10), "confirmed")
+                        saved_position = 1 if event == "task" else 2
+                        successor_position = saved_position + 1
+                        if operation == "confirm":
+                            self.assertEqual(run.deliver(actor, successor), applied)
+                        else:
+                            self.assertNotIn(successor, run.state["local"][actor])
+                        self.assertEqual(run.restart(), "restored")
+                        self.assertEqual(run.reset_generation(actor), "reset")
+                        if field == "marker":
+                            run.state["applied"]["multi_task"].remove("done")
+                            self.assertIn("done", run.state["local"][actor])
+                            self.assertIn("done", run.state["inbound_receipts"])
+                        elif field == "mapping":
+                            del run.state["local"][actor][event]
+                        else:
+                            run.state["local"][actor][event]["digest"] = "0" * 64
+                        self.assertEqual(run.restart(), "restored")
+                        scope, position, entries = run.page(actor)
+                        self.assertEqual((position, entries[0]["event_id"], entries[0]["position"]),
+                                         (saved_position, successor, successor_position))
+                        before = wire(run.state)
+                        if operation == "confirm":
+                            result = self.recovery_confirm(run, actor, successor, 20, raw=raw)
+                        else:
+                            response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                            result = run.deliver(actor, successor, raw=response)
+                        self.assertEqual((result, wire(run.state) == before,
+                                          run.state["confirmed"][actor]),
+                                         ("reconcile", True, saved_position))
+
+    def test_out_of_order_delivery_still_reports_gap_with_damaged_history(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                run, actor, successor, applied, _ = self.recovery_head("task")
+                run.messages["third_task"] = dict(run.messages[successor], request_id="task-3")
+                self.assertEqual(run.queue("LEAD", "third_task"), "queued")
+                self.assertEqual(run.deliver(actor, "task"), applied)
+                self.assertEqual(run.confirm(actor, "task", 10), "confirmed")
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.reset_generation(actor), "reset")
+                run.state["local"][actor]["task"]["digest"] = "0" * 64
+                scope, position, entries = run.page(actor)
+                self.assertEqual((position, [entry["event_id"] for entry in entries]),
+                                 (1, [successor, "third_task"]))
+                response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                before = wire(run.state)
+                self.assertEqual((run.deliver(actor, "third_task", raw=response),
+                                  wire(run.state) == before), ("gap", True))
+
+    def test_compromised_second_apply_blocks_cumulative_confirm_atomically(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                run, actor, successor, applied, _ = self.recovery_head("task")
+                self.assertEqual(run.deliver(actor, "task"), applied)
+                self.assertEqual(run.confirm(actor, "task", 10), "confirmed")
+                self.assertEqual(run.deliver(actor, successor), applied)
+                run.state["confirmed"][actor] = 0
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.reset_generation(actor), "reset")
+                run.state["local"][actor][successor]["digest"] = "0" * 64
+                before = wire(run.state)
+                with self.subTest(check="whole range"):
+                    self.assertEqual((self.recovery_confirm(run, actor, successor, 20, raw=raw),
+                                      wire(run.state) == before), ("reconcile", True))
+                if wire(run.state) != before:
+                    run.state = json.loads(before)
+                self.assertEqual(self.recovery_confirm(run, actor, "task", 20, raw=raw), "confirmed")
+                self.assertEqual((run.page(actor)[1], run.state["confirmed_at"]["task"]), (1, 10))
+
+    def test_receipt_recovery_checks_exact_marker_and_provenance(self):
+        for damage in ("no_marker", "duplicate_marker", "wrong_original", "no_intent",
+                       "duplicate_intent", "no_mapping", "confirmed_no_evidence"):
+            for operation in ("deliver", "implicit", "raw"):
+                with self.subTest(damage=damage, operation=operation):
+                    run, actor, successor, applied, _ = self.recovery_head("done")
+                    self.assertEqual(run.deliver(actor, "done"), applied)
+                    self.assertEqual(run.state["applied"]["multi_task"], ["done"])
+                    self.assertEqual(run.state["inbound_receipts"], ["done"])
+                    markers = run.state["applied"]["multi_task"]
+                    intents = run.state["inbound_receipts"]
+                    if damage == "confirmed_no_evidence":
+                        self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                        run.state["confirmed"][actor] -= 1
+                    if damage in ("no_mapping", "confirmed_no_evidence"):
+                        del run.state["local"][actor]["done"]
+                    if damage in ("no_marker", "wrong_original", "confirmed_no_evidence"):
+                        markers.remove("done")
+                    if damage == "wrong_original":
+                        run.state["applied"]["task"] = ["done"]
+                    if damage == "duplicate_marker":
+                        markers.append("done")
+                    if damage in ("no_intent", "confirmed_no_evidence"):
+                        intents.remove("done")
+                    if damage == "duplicate_intent":
+                        intents.append("done")
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    before = wire(run.state)
+                    outcome = (run.deliver(actor, "done") if operation == "deliver" else
+                               self.recovery_confirm(run, actor, "done", 20, raw=operation == "raw"))
+                    self.assertEqual((outcome, wire(run.state) == before,
+                                      run.deliver(actor, successor)), ("reconcile", True, "gap"))
+
+    def test_receipt_intent_only_resumes_once_and_preserves_pending_recipients(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                run, actor, successor, applied, _ = self.recovery_head("done")
+                run.state["inbound_receipts"].append("done")
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.reset_generation(actor), "reset")
+                scope, position, entries = run.page(actor)
+                response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                self.assertEqual(run.pending("multi_task"), ["BUILDER", "PEER"])
+                self.assertEqual(run.receipt_export("done"), "suppressed")
+                self.assertEqual(run.deliver(actor, "done", raw=response), applied)
+                self.assertEqual(run.pending("multi_task"), ["PEER"])
+                self.assertEqual(run.state["applied"]["multi_task"], ["done"])
+                self.assertEqual(run.state["inbound_receipts"], ["done"])
+                self.assertEqual(run.state["local"][actor]["done"]["id"], "LEAD:done")
+                before = wire(run.state)
+                self.assertEqual(run.deliver(actor, "done", raw=response), "replay")
+                self.assertEqual(wire(run.state), before)
+                self.assertEqual(self.recovery_confirm(run, actor, "done", 10, raw=raw), "confirmed")
+                self.assertEqual(run.deliver(actor, successor), applied)
+                self.assertEqual(run.pending("multi_task"), [])
+                self.assertEqual(run.state["applied"]["multi_task"], ["done", "peer_done"])
+                self.assertEqual(run.state["inbound_receipts"], ["done", "peer_done"])
+
+    def test_restore_keeps_final_confirmation_time_for_single_and_fanout(self):
+        for event in ("task", "multi_task"):
+            for raw in (False, True):
+                with self.subTest(event=event, raw=raw):
+                    run = self.new_run()
+                    self.assertEqual(run.queue("LEAD", event), "queued")
+                    self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+                    self.assertEqual(run.deliver("BUILDER", event), "inserted")
+                    if event == "multi_task":
+                        self.assertEqual(run.deliver("PEER", event), "inserted")
+                        self.assertEqual(run.confirm("PEER", event, 8), "confirmed")
+                        self.assertNotIn(event, run.state["confirmed_at"])
+                    self.assertEqual(run.confirm("BUILDER", event, 10), "confirmed")
+                    final_actor = "PEER" if event == "multi_task" else "BUILDER"
+                    self.assertEqual(self.recovery_confirm(run, final_actor, event, 11, raw=raw), "replay")
+                    self.assertEqual(run.state["confirmed_at"][event], 10)
+                    run.state["confirmed"][final_actor] = 0
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation(final_actor), "reset")
+                    for now in (None, 9):
+                        with self.subTest(now=now):
+                            before = wire(run.state)
+                            verdict = self.recovery_confirm(run, final_actor, event, now, raw=raw)
+                            self.assertEqual((verdict, wire(run.state) == before), ("reconcile", True))
+                        if wire(run.state) != before:
+                            run.state = json.loads(before)
+                    self.assertEqual(self.recovery_confirm(run, final_actor, event, 20, raw=raw), "confirmed")
+                    before = wire(run.state)
+                    observed = [run.queue("LEAD", event, now=10 + offset)
+                                for offset in (RETENTION_SECONDS - 1, RETENTION_SECONDS, RETENTION_SECONDS + 1)]
+                    with self.subTest(check="original expiry"):
+                        self.assertEqual((run.state["confirmed_at"][event], observed,
+                                          wire(run.state) == before),
+                                         (10, ["replay", "replay", "stale"], True))
+                    self.assertEqual(run.deliver("BUILDER", "next_task"), "inserted")
+                    before = wire(run.state)
+                    self.assertEqual(run.deliver("BUILDER", "next_task"), "replay")
+                    self.assertEqual(wire(run.state), before)
+                    self.assertEqual(run.confirm("BUILDER", "next_task", 21), "confirmed")
+
+    def test_bad_retained_time_reconciles_without_restoring_a_range(self):
+        for retained in (None, False, "10", -1, 30):
+            for raw in (False, True):
+                with self.subTest(retained=retained, raw=raw):
+                    run, actor, _, applied, _ = self.recovery_head("task")
+                    self.assertEqual(run.deliver(actor, "task"), applied)
+                    self.assertEqual(run.confirm(actor, "task", 10), "confirmed")
+                    self.assertEqual(run.deliver(actor, "next_task"), applied)
+                    run.state["confirmed"][actor] = 0
+                    run.state["confirmed_at"]["task"] = retained
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    before = wire(run.state)
+                    self.assertEqual((self.recovery_confirm(run, actor, "next_task", 20, raw=raw),
+                                      wire(run.state) == before), ("reconcile", True))
+
+    def test_intact_cumulative_recovery_preserves_first_final_time(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                run, actor, successor, applied, _ = self.recovery_head("task")
+                self.assertEqual(run.deliver(actor, "task"), applied)
+                self.assertEqual(run.confirm(actor, "task", 10), "confirmed")
+                self.assertEqual(run.deliver(actor, successor), applied)
+                run.state["confirmed"][actor] = 0
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.reset_generation(actor), "reset")
+                local = wire(run.state["local"])
+                self.assertEqual(self.recovery_confirm(run, actor, successor, 20, raw=raw), "confirmed")
+                self.assertEqual((run.page(actor)[1], wire(run.state["local"]),
+                                  run.state["confirmed_at"]), (2, local, {"task": 10, "next_task": 20}))
+
+
 if __name__ == "__main__":
     unittest.main()

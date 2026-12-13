@@ -168,6 +168,16 @@ An intact store has a stable profile, store identity and history. Check all thre
 
 Automatic recovery requires a snapshot at most 30 days old, intact originals and continuous independent coverage from that snapshot through the latest assignments, revocations and confirmations. A snapshot alone cannot prove a key was never used. Missing records, uncertain time or incomplete authority history require reconciliation even within 30 days. Preserve the original final-confirmation time through restore and credential rotation. Keep reply and receipt references while dependencies exist. Never evict pending or retired identities to admit new work under storage pressure. Pause admission if capacity is exhausted.
 
+### Check restored deliveries before confirming
+
+Before treating a delivery as a replay, check its own local ID, destination store, SHA-256 digest of the canonical payload and parent link against the original assignment and retained evidence. A task without a parent needs an explicit null link. For an answer or receipt, also verify the referenced original independently. A missing or damaged mapping contradicts any surviving proof that the item was applied. Pause for reconciliation without inserting a replacement.
+
+An incoming receipt can have one recorded intent and no effect if the first application stopped before commit. Resume that operation once. A completed receipt must have exactly one inbound intent, one matching local record and one effect on the correct original. Missing, duplicate or contradictory evidence after completion requires reconciliation. Never export an incoming receipt back to its sender.
+
+Run the same checks when a confirmation arrives without redelivery. Validate each newly covered item before advancing the saved position or recording a time. If item 2 is damaged, refuse the entire confirmation through 2. A separate confirmation through an intact item 1 can succeed. Keep item 2 and its successors on hold. If a restored store contradicts a delivery already covered by the saved position, pause before applying or confirming the next item. The saved position alone cannot prove that the local record survived.
+
+For multiple recipients, the retry window starts when the last recipient first confirms delivery. Restoring a saved position or starting a new generation cannot reset that time. For example, after final confirmation at UTC second 10, reconfirming at 20 keeps the cutoff at 2,592,010. At 2,592,011 the request is stale. An unknown time or a reading earlier than the retained confirmation requires reconciliation before changing any record.
+
 ## Review the simulated transitions
 
 | Event | Required observation |
