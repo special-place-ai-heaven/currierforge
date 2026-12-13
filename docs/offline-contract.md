@@ -170,6 +170,10 @@ Automatic recovery requires a snapshot at most 30 days old, intact originals and
 
 ### Check restored deliveries before confirming
 
+For each delivery under review, check every assigned recipient’s queue, including recipients who have already confirmed. The queue must be a list containing that event exactly once. A saved position must be an integer from zero through the queue length. Reject booleans. A recipient with no assignments can have an empty inbox. A missing queue for an assigned event requires reconciliation, even when another recipient has already confirmed it.
+
+For example, if one recipient has confirmed a task and the other still has it queued, the task can remain pending. A restored position of zero can coexist with retained confirmation times. Check each event against its originally assigned place in the queue. If the first entry disappears, the second cannot become the first after rollback. Hold affected deliveries and their successors without changing state. Keep incoming receipts from being exported while their delivery evidence is incomplete.
+
 Before treating a delivery as a replay, check its own local ID, destination store, SHA-256 digest of the canonical payload and parent link against the original assignment and retained evidence. A task without a parent needs an explicit null link. For an answer or receipt, also verify the referenced original independently. A missing or damaged mapping contradicts any surviving proof that the item was applied. Pause for reconciliation without inserting a replacement.
 
 An incoming receipt can have one recorded intent and no effect if the first application stopped before commit. Resume that operation once. A completed receipt must have exactly one inbound intent, one matching local record and one effect on the correct original. Missing, duplicate or contradictory evidence after completion requires reconciliation. Never export an incoming receipt back to its sender.

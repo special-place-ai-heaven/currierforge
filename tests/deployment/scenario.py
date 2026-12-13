@@ -523,10 +523,34 @@ class FixtureRun:
         if event is not None and event["project"] != principal[0]:
             return False
         assigned = self.state["assignments"].get(actor, {}).get(name)
-        if assigned is not None or name in self.state["queues"].get(actor, []):
+        queue = self.state["queues"].get(actor)
+        if assigned is not None or (type(queue) is list and name in queue):
             return (self._binding_active(assigned) and assigned["event"] == name
                     and assigned["destination"][2] == actor)
         return True
+
+    def _destinations(self, event):
+        return event["to"] if "type" in event else [self.state["sources"][event["event"]][2]]
+
+    def _recipient_stream(self, actor, name=None):
+        assigned = self.state["assignments"].get(actor, {})
+        queues = self.state["queues"]
+        event = self.state["accepted"].get(name)
+        expected = event is not None and actor in self._destinations(event)
+        queue = queues.get(actor)
+        if actor not in queues and not assigned and not expected:
+            queue = []
+        position = self.state["confirmed"].get(actor, 0)
+        if (type(queue) is not list or type(position) is not int or not 0 <= position <= len(queue)
+                or (not queue and assigned)):
+            raise ValueError("reconcile")
+        if expected:
+            binding = assigned.get(name)
+            original = binding.get("position") if type(binding) is dict else None
+            if (type(original) is not int or not 1 <= original <= len(queue)
+                    or queue[original - 1] != name or queue.count(name) != 1):
+                raise ValueError("reconcile")
+        return queue, position
 
     def _binding_active(self, binding):
         if not isinstance(binding, dict):
@@ -546,9 +570,11 @@ class FixtureRun:
 
     def enqueue(self, name, binding):
         actor = binding["destination"][2]
-        self.state["queues"].setdefault(actor, []).append(name)
+        queue = self.state["queues"].setdefault(actor, [])
+        queue.append(name)
+        # A restore can lose an earlier queue member without losing its assignment.
         self.state["assignments"].setdefault(actor, {})[name] = json.loads(
-            canonical({**binding, "event": name})
+            canonical({**binding, "event": name, "position": len(queue)})
         )
 
     def queue(self, actor, name, now=0):
@@ -662,8 +688,8 @@ class FixtureRun:
     def _confirmed_prefix_time(self, actor, names):
         latest = 0
         for name in names:
-            event = self.state["accepted"][name]
-            if (self._applied_status(actor, name, confirmed=True) != "applied"
+            event = self.state["accepted"].get(name) if type(name) is str else None
+            if (event is None or self._applied_status(actor, name, confirmed=True) != "applied"
                     or self._parent_status(actor, event, check_authority=False) is not None):
                 raise ValueError("inconsistent confirmed delivery")
             _, confirmed_at = self._confirmation_history(name)
@@ -673,15 +699,17 @@ class FixtureRun:
     def _confirmation_history(self, name):
         event = self.state["accepted"][name]
         message = "type" in event
-        recipients = event["to"] if message else [self.state["sources"][event["event"]][2]]
+        recipients = self._destinations(event)
         ledger = self.state["delivery_confirmations"]
         history = ledger.get(name, {})
         if (type(history) is not dict or (name in ledger and not history)
                 or any(actor not in recipients or type(at) is not int or at < 0
-                       for actor, at in history.items())
-                or any(actor not in history and name in self.state["queues"][actor][
-                    :self.state["confirmed"].get(actor, 0)] for actor in recipients)):
+                       for actor, at in history.items())):
             raise ValueError("inconsistent delivery confirmation")
+        for actor in recipients:
+            queue, position = self._recipient_stream(actor, name)
+            if actor not in history and queue.index(name) < position:
+                raise ValueError("inconsistent delivery confirmation")
         latest = max(history.values(), default=0)
         final = self.state["confirmed_at"]
         if message and len(history) == len(recipients):
@@ -710,15 +738,17 @@ class FixtureRun:
 
     def page(self, actor):
         scope = self._delivery_scope(actor)
-        after = self.state["confirmed"].get(actor, 0)
-        queue = self.state["queues"].get(actor, [])
+        queue, after = self._recipient_stream(actor)
         # Check the ordered pending entries before constructing a response. Stop
         # at the first page's count limit without passing a denied predecessor.
         pending = queue[after:after + page_limit()]
+        if any(type(name) is not str or name not in self.state["accepted"] for name in pending):
+            raise ValueError("reconcile")
         if not all(self.active_assignment(actor, name) for name in pending):
             raise PermissionError("forbidden")
         entries = []
         for position, name in enumerate(pending, start=after + 1):
+            self._recipient_stream(actor, name)
             payload = json.loads(canonical(self.state["accepted"][name]))
             kind = "message" if "type" in payload else "receipt"
             entries.append(_delivery(payload, position, event_id=name, kind=kind))
@@ -731,7 +761,10 @@ class FixtureRun:
         return "saved"
 
     def reset_generation(self, actor):
-        _, after, before = self.page(actor)
+        try:
+            _, after, before = self.page(actor)
+        except ValueError:
+            return "reconcile"
         self.state["generation"] += 1
         _, resumed, entries = self.page(actor)
         require(entries == before and after == resumed, "stable_delivery_identity")
@@ -750,9 +783,12 @@ class FixtureRun:
         if not self.active_assignment(actor, name):
             return "forbidden"
         try:
+            queue, _ = self._recipient_stream(actor, name)
             scope, after, entries = self.page(actor)
         except PermissionError:
             return "forbidden"
+        except ValueError:
+            return "reconcile"
         if raw is None:
             raw = page_bytes(entries, after=after, scope=scope)
         try:
@@ -762,7 +798,7 @@ class FixtureRun:
         if received["entries"] != entries:
             return "invalid"
         next_name = entries[0]["event_id"] if entries else None
-        confirmed = self.state["queues"].get(actor, [])[:after]
+        confirmed = queue[:after]
         if name != next_name and name not in confirmed:
             return "gap"
         try:
@@ -808,12 +844,17 @@ class FixtureRun:
                 record = decode_confirmation(raw)
             except ValueError:
                 return "invalid"
-        queue = self.state["queues"].get(actor, [])
-        position = self.state["confirmed"].get(actor, 0)
+        try:
+            queue, position = self._recipient_stream(actor, name)
+        except ValueError:
+            return "reconcile"
         if name not in queue:
             return "gap"
         through = queue.index(name) + 1
-        if not all(self.active_assignment(actor, pending) for pending in queue[position:through]):
+        suffix = queue[position:through]
+        if any(type(pending) is not str or pending not in self.state["accepted"] for pending in suffix):
+            return "reconcile"
+        if not all(self.active_assignment(actor, pending) for pending in suffix):
             return "forbidden"
         if raw is None:
             record = decode_confirmation(canonical({"v": 1, "scope": scope, "through": through}))
@@ -832,6 +873,8 @@ class FixtureRun:
             return "reconcile"
         histories = {}
         for pending in queue[position:requested]:
+            if type(pending) is not str or pending not in self.state["accepted"]:
+                return "reconcile"
             if not self.active_assignment(actor, pending):
                 return "gap"
             status = self._applied_status(actor, pending)
@@ -889,9 +932,12 @@ class FixtureRun:
             return "suppressed"
         event = self.state["accepted"].get(name)
         if event is not None and "type" not in event:
-            actor = self.state["sources"][event["event"]][2]
-            position = self.state["confirmed"].get(actor, 0)
-            confirmed = name in self.state["queues"][actor][:position]
+            actor, = self._destinations(event)
+            try:
+                queue, position = self._recipient_stream(actor, name)
+            except ValueError:
+                return "suppressed"
+            confirmed = queue.index(name) < position
             if self._applied_status(actor, name, confirmed=confirmed) != "unapplied":
                 return "suppressed"
         return "local"
@@ -1357,6 +1403,7 @@ def _restoration_checks(fixture, messages, observed):
                                      "cumulative": cumulative, "successors": successors}
     _restored_confirmation_checks(fresh, restore, frame, vectors, observed)
     _covered_history_checks(fresh, ready, restore, frame, fixture["covered_history"], observed)
+    _stream_recovery_checks(fresh, restore, frame, fixture["stream_recovery"], observed)
 
 
 def _restored_confirmation_checks(fresh, restore, frame, vectors, observed):
@@ -1524,6 +1571,124 @@ def _covered_history_checks(fresh, ready, restore, frame, vectors, observed):
             and run.state["confirmed_at"] == {"multi_task": 10, "next_task": 10}, "history_equal_clock")
     observed["covered_history"] = {"damage_checks": checks, "clocks": vectors["invalid_clocks"],
                                    "equal_time": run.state["confirmed_at"]}
+
+
+def _stream_recovery_checks(fresh, restore, frame, vectors, observed):
+    def damage(run, actor, name, change):
+        kind, *value = change
+        queues = run.state["queues"]
+        if kind == "missing":
+            del queues[actor]
+        elif kind == "queue":
+            queues[actor] = value[0]
+        elif kind == "substitute":
+            queues[actor] = ["replacement" if entry == name else entry for entry in queues[actor]]
+        elif kind == "duplicate":
+            queues[actor].append(name)
+        else:
+            run.state["confirmed"][actor] = value[0]
+
+    def fanout(complete):
+        run = fresh()
+        require(run.queue("LEAD", "multi_task") == "queued" and run.queue("LEAD", "next_task") == "queued"
+                and run.deliver("BUILDER", "multi_task") == "inserted"
+                and run.confirm("BUILDER", "multi_task", 10) == "confirmed", "stream_first_recipient")
+        if complete:
+            require(run.deliver("PEER", "multi_task") == "inserted"
+                    and run.confirm("PEER", "multi_task", 11) == "confirmed", "stream_sibling_recipient")
+        return run
+
+    actor = "BUILDER"
+    counts = {}
+    for complete in (False, True):
+        for damaged in (actor, "PEER"):
+            count = 0
+            for change in vectors["changes"]:
+                for phase in ("apply", "advance", "replay"):
+                    run = fanout(complete)
+                    if phase != "apply":
+                        require(run.deliver(actor, "next_task") == "inserted", "stream_applied_successor")
+                    if phase == "replay":
+                        require(run.confirm(actor, "next_task", 12) == "confirmed", "stream_confirmed_successor")
+                    restore(run, actor)
+                    raw_first, raw_second = frame(run, actor, 1), frame(run, actor, 2)
+                    scope, after, entries = run.page(actor)
+                    raw_page = page_bytes(entries, after=after, scope=scope)
+                    damage(run, damaged, "multi_task", change)
+                    before = canonical(run.state)
+                    actual = [run.queue("LEAD", "multi_task", 20),
+                              run.confirm(actor, "multi_task", 20, raw_first),
+                              run.confirm(actor, "next_task", 20),
+                              run.confirm(actor, "next_task", 20, raw_second)]
+                    if phase == "apply":
+                        actual.extend([run.deliver(actor, "next_task"), run.deliver(actor, "next_task", raw_page)])
+                    require(all(result == vectors["hold"] for result in actual)
+                            and canonical(run.state) == before, "stream_damage_atomic")
+                    count += 1
+            counts[f"{damaged}/{int(complete)}"] = count
+
+    for change in vectors["changes"]:
+        run = fanout(False)
+        require(run.receipt(actor, "done") == "recorded", "stream_receipt_setup")
+        restore(run, "LEAD")
+        require(run.receipt_export("done") == vectors["intact_export"], "stream_intact_unapplied_receipt")
+        raw = frame(run, "LEAD", 1)
+        damage(run, "LEAD", "done", change)
+        before = canonical(run.state)
+        require(run.receipt_export("done") == vectors["held_export"]
+                and run.deliver("LEAD", "done") == vectors["hold"]
+                and run.confirm("LEAD", "done", 20, raw) == vectors["hold"]
+                and canonical(run.state) == before, "stream_receipt_no_echo")
+
+    run = fresh()
+    require(run.page("PEER")[1:] == (0, []) and run.deliver("PEER", None) == "empty",
+            "stream_genuine_empty_inbox")
+    require(run.queue("LEAD", "task") == "queued" and run.queue("LEAD", "multi_task") == "queued"
+            and run.deliver(actor, "task") == "inserted", "stream_safe_prefix_setup")
+    restore(run, actor)
+    del run.state["queues"]["PEER"]
+    require(run.confirm(actor, "task", 10, frame(run, actor, 1)) == "confirmed"
+            and run.state["confirmed"] == {actor: 1}
+            and run.deliver(actor, "multi_task") == vectors["hold"], "stream_safe_prefix")
+
+    for complete in (False, True):
+        run = fanout(complete)
+        restore(run, actor, rollback=True)
+        require(run.deliver(actor, "multi_task") == "replay"
+                and run.confirm(actor, "multi_task", 20) == "confirmed"
+                and run.deliver(actor, "next_task") == "inserted"
+                and run.queue("LEAD", "multi_task", 20) == "replay", "stream_intact_rollback")
+
+    shortened = {}
+    for kind in ("task", "receipt"):
+        for preapplied in (False, True):
+            run = fanout(False)
+            if kind == "receipt":
+                dest, first, second, effect = "LEAD", "done", "peer_done", "receipt_applied"
+                require(run.deliver("PEER", "multi_task") == "inserted"
+                        and run.receipt(actor, first) == "recorded"
+                        and run.receipt("PEER", second) == "recorded"
+                        and run.deliver(dest, first) == effect
+                        and run.confirm(dest, first, 10) == "confirmed", "stream_receipt_predecessor")
+            else:
+                dest, first, second, effect = actor, "multi_task", "next_task", "inserted"
+            if preapplied:
+                require(run.deliver(dest, second) == effect, "stream_shortened_preapplied")
+            restore(run, dest, rollback=True)
+            raw_shifted, raw_original = frame(run, dest, 1), frame(run, dest, 2)
+            run.state["queues"][dest].remove(first)
+            before = canonical(run.state)
+            actual = [run.deliver(dest, second), run.confirm(dest, second, 20),
+                      run.confirm(dest, second, 20, raw_shifted),
+                      run.confirm(dest, second, 20, raw_original)]
+            require(actual == vectors["shortened"] and canonical(run.state) == before,
+                    "stream_predecessor_without_queue_member")
+            if kind == "receipt":
+                require(run.receipt_export(second) == vectors["held_export"]
+                        and canonical(run.state) == before, "stream_shortened_receipt_no_echo")
+            shortened[f"{kind}/{int(preapplied)}"] = actual
+    observed["stream_recovery"] = {"fanout_cases": counts, "receipt_cases": len(vectors["changes"]),
+                                    "held_export": vectors["held_export"], "shortened": shortened}
 
 
 def _simulated_flow(fixture, messages, observed):

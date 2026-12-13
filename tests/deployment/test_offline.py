@@ -1389,5 +1389,192 @@ class ContractTests(unittest.TestCase):
                                       wire(run.state["confirmed_at"])), (history, final_times))
 
 
+    def fanout_queue_recovery(self, *, final=False, successor_applied=False, replay=False):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+        self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "multi_task", 10), "confirmed")
+        if final:
+            self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+            self.assertEqual(run.confirm("PEER", "multi_task", 11), "confirmed")
+        if successor_applied:
+            self.assertEqual(run.deliver("BUILDER", "next_task"), "inserted")
+        if replay:
+            self.assertEqual(run.confirm("BUILDER", "next_task", 12), "confirmed")
+        self.assertEqual(run.reset_generation("BUILDER"), "reset")
+        return run
+
+    def corrupt_recipient_queue(self, run, actor, event, damage, value):
+        queues = run.state["queues"]
+        if damage == "missing":
+            del queues[actor]
+        elif damage == "duplicate":
+            queues[actor].append(event)
+        elif damage == "position":
+            run.state["confirmed"][actor] = value
+        else:
+            queues[actor] = value
+        self.assertEqual(run.restart(), "restored")
+
+    def test_sibling_queue_damage_holds_successor_and_rechecks_prior_delivery(self):
+        for final in (False, True):
+            for operation in ("apply", "advance", "replay", "confirm_first", "retry"):
+                for damage, value in (
+                    ("missing", None), ("wrong_type", None), ("wrong_type", "multi_task"),
+                    ("empty", []), ("substituted", ["next_task"]), ("duplicate", None),
+                    ("position", None), ("position", False), ("position", True),
+                    ("position", "0"), ("position", 0.5), ("position", -1), ("position", 2),
+                ):
+                    with self.subTest(final=final, operation=operation, damage=damage, value=value):
+                        run = self.fanout_queue_recovery(
+                            final=final, successor_applied=operation in ("advance", "replay"),
+                            replay=operation == "replay",
+                        )
+                        self.corrupt_recipient_queue(run, "PEER", "multi_task", damage, value)
+                        before = wire(run.state)
+                        if operation == "apply":
+                            result = run.deliver("BUILDER", "next_task")
+                        elif operation == "retry":
+                            result = run.queue("LEAD", "multi_task", now=20)
+                        else:
+                            target = "multi_task" if operation == "confirm_first" else "next_task"
+                            result = self.recovery_confirm(run, "BUILDER", target, 20, raw=True)
+                        self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_own_queue_damage_holds_apply_and_confirmation(self):
+        for operation in ("apply", "advance", "replay"):
+            for damage, value in (
+                ("missing", None), ("wrong_type", None), ("wrong_type", {"task": 1}),
+                ("empty", []), ("substituted", ["next_task"]), ("duplicate", None),
+                ("position", None), ("position", False), ("position", True),
+                ("position", "0"), ("position", 0.5), ("position", -1), ("position", 3),
+            ):
+                with self.subTest(operation=operation, damage=damage, value=value):
+                    run, actor, _, applied, _ = self.recovery_head("task")
+                    if operation != "apply":
+                        self.assertEqual(run.deliver(actor, "task"), applied)
+                    if operation == "replay":
+                        self.assertEqual(run.confirm(actor, "task", 10), "confirmed")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    scope, _, _ = run.page(actor)
+                    confirmation = wire({"v": 1, "scope": scope, "through": 1})
+                    self.corrupt_recipient_queue(run, actor, "task", damage, value)
+                    before = wire(run.state)
+                    result = (run.deliver(actor, "task") if operation == "apply" else
+                              run.confirm(actor, "task", 20, raw=confirmation))
+                    self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_damaged_recorded_receipt_queue_holds_export_without_echo(self):
+        for damage, value in (
+            ("missing", None), ("wrong_type", None), ("wrong_type", {"done": 1}),
+            ("empty", []), ("substituted", ["answer"]), ("duplicate", None),
+            ("position", None), ("position", False), ("position", "1"),
+            ("position", 1.5), ("position", -1), ("position", 3),
+        ):
+            with self.subTest(damage=damage, value=value):
+                run = self.queued_returns()
+                self.assertIn("done", run.state["accepted"])
+                self.assertNotIn("done", run.state["inbound_receipts"])
+                self.assertEqual(run.receipt_export("done"), "local")
+                self.corrupt_recipient_queue(run, "LEAD", "done", damage, value)
+                before = wire(run.state)
+                self.assertEqual((run.receipt_export("done"), wire(run.state) == before),
+                                 ("suppressed", True))
+
+    def test_intact_queue_controls_allow_pending_delivery_and_retained_rollback(self):
+        empty = self.new_run()
+        before = wire(empty.state)
+        self.assertEqual(empty.page("PEER")[1:], (0, []))
+        self.assertEqual(wire(empty.state), before)
+        for final in (False, True):
+            with self.subTest(final=final):
+                run = self.fanout_queue_recovery(final=final)
+                self.assertEqual(run.page("PEER")[1], int(final))
+                self.assertEqual(run.state["confirmed_at"].get("multi_task"), 11 if final else None)
+                before = wire(run.state)
+                self.assertEqual(run.queue("LEAD", "multi_task", now=20), "replay")
+                self.assertEqual(wire(run.state), before)
+                run.state["confirmed"]["BUILDER"] = 0
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.deliver("BUILDER", "multi_task"), "replay")
+                self.assertEqual(self.recovery_confirm(run, "BUILDER", "multi_task", 20, raw=True),
+                                 "confirmed")
+                self.assertEqual(run.state["delivery_confirmations"]["multi_task"]["BUILDER"], 10)
+                self.assertEqual(run.state["confirmed_at"].get("multi_task"), 11 if final else None)
+                self.assertEqual(run.deliver("BUILDER", "next_task"), "inserted")
+
+    def test_unrelated_later_queue_damage_preserves_earlier_safe_confirmation(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.reset_generation("BUILDER"), "reset")
+        self.corrupt_recipient_queue(run, "PEER", "multi_task", "missing", None)
+        self.assertEqual(self.recovery_confirm(run, "BUILDER", "task", 10, raw=True), "confirmed")
+        self.assertEqual(run.page("BUILDER")[1], 1)
+        self.assertEqual(run.state["confirmed_at"], {"task": 10})
+        before = wire(run.state)
+        self.assertEqual((run.deliver("BUILDER", "multi_task"), wire(run.state) == before),
+                         ("reconcile", True))
+
+
+    def retained_queue_predecessor(self, kind, *, successor_applied):
+        if kind == "task":
+            run = self.fanout_queue_recovery(successor_applied=successor_applied)
+            actor, first, successor, applied = "BUILDER", "multi_task", "next_task", "inserted"
+        else:
+            run = self.new_run()
+            actor, first, successor, applied = "LEAD", "done", "peer_done", "receipt_applied"
+            self.assertEqual(run.queue(actor, "multi_task"), "queued")
+            for recipient, receipt in (("BUILDER", first), ("PEER", successor)):
+                self.assertEqual(run.deliver(recipient, "multi_task"), "inserted")
+                self.assertEqual(run.receipt(recipient, receipt), "recorded")
+            self.assertEqual(run.deliver(actor, first), applied)
+            self.assertEqual(run.confirm(actor, first, 10), "confirmed")
+            if successor_applied:
+                self.assertEqual(run.deliver(actor, successor), applied)
+            self.assertEqual(run.reset_generation(actor), "reset")
+        run.state["confirmed"][actor] = 0
+        self.assertEqual(run.restart(), "restored")
+        self.assertIn(first, run.state["assignments"][actor])
+        self.assertIn(first, run.state["applied_deliveries"][actor])
+        self.assertEqual(run.state["delivery_confirmations"][first], {actor: 10})
+        return run, actor, first, successor, applied
+
+    def test_shortened_queue_cannot_hide_a_retained_predecessor_during_rollback(self):
+        for kind in ("task", "receipt"):
+            for operation in ("apply", "confirm", "raw_confirm"):
+                with self.subTest(kind=kind, operation=operation):
+                    run, actor, first, successor, _ = self.retained_queue_predecessor(
+                        kind, successor_applied=operation != "apply",
+                    )
+                    scope, _, _ = run.page(actor)
+                    raw = (wire({"v": 1, "scope": scope, "through": 1})
+                           if operation == "raw_confirm" else None)
+                    run.state["queues"][actor].remove(first)
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.state["queues"][actor], [successor])
+                    before = wire(run.state)
+                    result = (run.deliver(actor, successor) if operation == "apply" else
+                              run.confirm(actor, successor, 20, raw=raw))
+                    self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_rollback_with_retained_predecessor_and_full_queue_recovers(self):
+        for kind in ("task", "receipt"):
+            with self.subTest(kind=kind):
+                run, actor, first, successor, applied = self.retained_queue_predecessor(
+                    kind, successor_applied=False,
+                )
+                before = wire(run.state)
+                self.assertEqual((run.deliver(actor, successor), wire(run.state) == before),
+                                 ("gap", True))
+                self.assertEqual(run.deliver(actor, first), "replay")
+                self.assertEqual(wire(run.state), before)
+                self.assertEqual(self.recovery_confirm(run, actor, first, 20, raw=True), "confirmed")
+                self.assertEqual(run.state["delivery_confirmations"][first], {actor: 10})
+                self.assertEqual(run.deliver(actor, successor), applied)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -187,6 +187,17 @@
       [-1,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"reconcile"]
     ]
   },
+  "stream_recovery": {
+    "changes": [
+      ["missing"],["queue",null],["queue",{}],["queue","multi_task"],["queue",[]],
+      ["substitute"],["duplicate"],["position",null],["position",true],["position",false],
+      ["position","1"],["position",1.5],["position",-1],["position",3]
+    ],
+    "hold": "reconcile",
+    "shortened": ["reconcile","reconcile","reconcile","reconcile"],
+    "intact_export": "local",
+    "held_export": "suppressed"
+  },
   "covered_history": {
     "prefixes": [["task",0,"task"],["task",1,"task"],["answer",0,"answer"],["answer",1,"done"],["done",0,"done"]],
     "damage": {
