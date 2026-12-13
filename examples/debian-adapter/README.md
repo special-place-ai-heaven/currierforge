@@ -66,6 +66,10 @@ Check the source path and copy before importing. Supply at least one complete me
 
 If a header includes `BODY-LINES`, it must appear once and contain a positive decimal count of up to 18 digits with no leading zero. Blank lines, literal `===` lines and copied headings all count as body lines. A separate `===` must follow the counted text. For example, a three-line body containing `First`, `===` and `Third` needs a fourth line for the closing delimiter.
 
+Keep each saved inbox position with the history it came from. A unique accepted message ID can identify the last message read even when the byte offset is stale. If the ID occurs more than once, the importer needs the start of a known hour or the start or end of a matching record in that hour. Otherwise it stops before publishing the store.
+
+For a byte position, count the archived file first and then the current file for that hour. Zero means the start of the hour. The exact end of the combined files is valid. Without a usable ID, a position inside a message, beyond the file or in a missing hour resets the inbox to the beginning of history. This can repeat earlier work. Check `invalid_legacy_cursor_offsets` in the reconciliation report even when the command succeeds. Investigate any resets against the original offline copy.
+
 Review tasks with multiple recipients before comparing the results. The import preserves the legacy ledger's task-wide completion rule. If one addressed recipient marked a task `DONE` or `REJECTED` in the ledger, it closes for everyone. In a new CurrierForge task, each recipient can finish separately. A ledger `ACK` alone leaves work open.
 
 Run reconciliation immediately after import, before any regular or filtered read, post or receipt. A read can advance a saved inbox position. The check compares positions with their expected starting points and cannot tell later progress from a skipped message. If a reader has already advanced, repeat the rehearsal in a new disposable store. Leave the existing positions intact.

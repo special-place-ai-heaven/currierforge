@@ -106,7 +106,7 @@ def legacy_entries(root, folder=None):
         sys.exit(f"cannot list legacy history at {str(path)!r}: {error.strerror}")
 
 
-def parse_history_file(root, path, tag, base_offset, posts, reads):
+def parse_history_file(root, path, tag, base_offset, posts, reads, frame_ends, boundaries=None):
     location = path.relative_to(root).as_posix()
     try:
         if not stat.S_ISREG(path.stat().st_mode):
@@ -115,7 +115,8 @@ def parse_history_file(root, path, tag, base_offset, posts, reads):
     except OSError as error:
         sys.exit(f"cannot read legacy history at {location!r}: {error.strerror}")
 
-    return len(raw), parse_history_records(raw, location, tag, base_offset, posts, reads)
+    return len(raw), parse_history_records(raw, location, tag, base_offset, posts, reads,
+                                           frame_ends, boundaries)
 
 
 def add_header(hdr, line):
@@ -156,7 +157,7 @@ def has_embedded_header(body):
     return False
 
 
-def parse_history_records(raw, location, tag, base_offset, posts, reads):
+def parse_history_records(raw, location, tag, base_offset, posts, reads, frame_ends=None, boundaries=None):
     state = None
     other = 0
     offset = base_offset
@@ -184,6 +185,8 @@ def parse_history_records(raw, location, tag, base_offset, posts, reads):
                 posts.append(dict(id=mid, hdr=hdr, body="\n".join(body), tag=tag,
                                   src="hour" if tag else "queue", start=frame_offset,
                                   order=len(posts)))
+                if frame_ends is not None:
+                    frame_ends.append(offset)
                 state = None
             elif count is not None:
                 sys.exit(f"expected frame delimiter after BODY-LINES at {where!r}")
@@ -214,6 +217,8 @@ def parse_history_records(raw, location, tag, base_offset, posts, reads):
                 reads.append(dict(ref=match[1], by=match[2].strip(), ts=match[3], raw=ln))
             else:
                 other += 1
+        if boundaries is not None and state is None:
+            boundaries.add(offset)
     if state is not None:
         sys.exit(f"unfinished legacy {state} at {frame_location!r}")
     return other
@@ -229,15 +234,17 @@ def parse_legacy(legacy):
                 hours[match[1]].append(path)
     queued = [path for path in legacy_entries(legacy, "queue") if path.suffix == ".msg"]
 
-    posts, reads, other = [], [], 0
+    posts, reads, frame_ends, other = [], [], [], 0
+    boundaries = {tag: {0} for tag in hours}
     for tag, paths in sorted(hours.items()):
         offset = 0
         for path in paths:
-            size, unparsed = parse_history_file(legacy, path, tag, offset, posts, reads)
+            size, unparsed = parse_history_file(legacy, path, tag, offset, posts, reads,
+                                                frame_ends, boundaries[tag])
             offset += size
             other += unparsed
     for path in queued:
-        _, unparsed = parse_history_file(legacy, path, None, 0, posts, reads)
+        _, unparsed = parse_history_file(legacy, path, None, 0, posts, reads, frame_ends)
         other += unparsed
     if not (posts or reads):
         sys.exit(f"no nonempty legacy history with a complete record at {str(legacy)!r}")
@@ -256,7 +263,10 @@ def parse_legacy(legacy):
             if f.is_file() and not f.name.endswith(".tmp"):
                 parts = f.read_text(encoding="utf-8", errors="replace").split()
                 cursors[f.name] = parts
-    return dict(posts=posts, reads=reads, ledger=ledger, cursors=cursors, other=other, hours=len(hours), queued=len(queued))
+    parsed = dict(posts=posts, reads=reads, ledger=ledger, cursors=cursors, other=other,
+                  hours=len(hours), queued=len(queued))
+    # Keep positioning metadata outside the source digest so v6 provenance still matches.
+    return parsed, (boundaries, frame_ends)
 
 
 def recipients_of(posts, cursors):
@@ -463,11 +473,17 @@ def write_store(events, core, store_tmp):
     return total
 
 
-def initial_positions(P, events, core, names, db):
-    """Map a saved ID to its accepted frame, or fall back to the physical byte cutoff."""
+def initial_positions(P, history_bounds, events, core, names, db):
+    """Map unique IDs by identity and require a physical cutoff for repeated IDs."""
     stats = collections.Counter()
     tokens = {}
+    boundaries, frame_ends = history_bounds
     keyed = [(p["order"], (p["tag"], p["start"])) for p in P["posts"] if p["tag"]]
+    saved_ids = {cur[2] for cur in P["cursors"].values() if len(cur) >= 3}
+    occurrences = collections.defaultdict(list)
+    for post in P["posts"]:
+        if post["id"] in saved_ids:
+            occurrences[post["id"]].append(post)
     accepted = {e["message_id"]: e["order"] for e in events if "order" in e}
     sequences = {e["message_id"]: i for i, e in enumerate(events, 1)}
     rows = db.execute(core["INBOX_PAGE"], (0,)).fetchall() if P["cursors"] else ()
@@ -476,17 +492,34 @@ def initial_positions(P, events, core, names, db):
         if cur is None:
             stats["no_cursor_recent_hours_window"] += 1
             continue
-        if len(cur) >= 3 and cur[2] in accepted:
-            last = accepted[cur[2]]
-            stats["cursor_mapped_by_id"] += 1
-        elif (len(cur) >= 2 and HOUR_FILE.fullmatch(f"BUS-{cur[0]}.md")
-              and re.fullmatch(r"[0-9]{1,20}", cur[1])):
+        mid = cur[2] if len(cur) >= 3 else None
+        copies = occurrences.get(mid, ())
+        key = None
+        if (len(cur) >= 2 and HOUR_FILE.fullmatch(f"BUS-{cur[0]}.md")
+                and re.fullmatch(r"[0-9]{1,20}", cur[1])):
             key = (cur[0], int(cur[1]))
+        if len(copies) > 1:
+            # At a known hour's zero offset or a matching frame boundary, strict
+            # comparison with frame starts selects only completed earlier frames.
+            if key is None or not (
+                key[1] == 0 and key[0] in boundaries
+                or any(p["tag"] == key[0] and key[1] in (p["start"], frame_ends[p["order"]])
+                       for p in copies)
+            ):
+                sys.exit(f"ambiguous repeated legacy cursor ID for {name!r}; "
+                         "expected hour start or a matching frame boundary")
+        if len(copies) <= 1 and mid in accepted:
+            last = accepted[mid]
+            stats["cursor_mapped_by_id"] += 1
+        elif key is not None and key[1] in boundaries.get(key[0], ()):
             last = max((order for order, start in keyed if start < key), default=-1)
             stats["cursor_mapped_by_hour_offset"] += 1
         else:
             last = -1
-            stats["cursor_unparseable_start_of_history"] += 1
+            if key is None:
+                stats["cursor_unparseable_start_of_history"] += 1
+            else:
+                stats["cursor_invalid_offset_start_of_history"] += 1
         cut = max((sequences[mid] for mid, order in accepted.items() if order <= last), default=0)
         earlier = next((r for r in reversed(rows) if sequences.get(r["message_id"], len(events) + 1) <= cut
                         and core["visible_audience"](r, name) is not None), None)
@@ -498,14 +531,14 @@ def initial_positions(P, events, core, names, db):
     return tokens, stats
 
 
-def seed_positions(P, events, core, store_dir, names):
+def seed_positions(P, history_bounds, events, core, store_dir, names):
     import contextlib
     posdir = Path(store_dir) / ".positions"
     posdir.mkdir(mode=0o700, exist_ok=True)
     uri = (Path(store_dir) / "currierforge.sqlite3").resolve().as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
-        tokens, stats = initial_positions(P, events, core, names, db)
+        tokens, stats = initial_positions(P, history_bounds, events, core, names, db)
     for name, payload in tokens.items():
         (posdir / name).write_bytes(payload)
     return stats
@@ -604,7 +637,7 @@ def cmd_import(a):
             sys.exit("another import holds the store lock; retry later")
         if os.path.lexists(store):
             sys.exit("target store exists: refusing to overwrite")
-        P = legacy_snapshot(a.legacy)
+        P, history_bounds = legacy_snapshot(a.legacy)
         priv = private_dir(a.private_dir)
         events, disputes, _, st = build(P, core)
         tmp = Path(tempfile.mkdtemp(prefix=store.name + ".partial-", dir=store.parent))
@@ -612,7 +645,7 @@ def cmd_import(a):
         try:
             total = write_store(events, core, tmp)
             names = recipients_of(P["posts"], P["cursors"])
-            pst = seed_positions(P, events, core, tmp, names)
+            pst = seed_positions(P, history_bounds, events, core, tmp, names)
             wl = Path(a.legacy) / "wakes.log"
             if wl.is_file():
                 shutil.copyfile(wl, tmp / "wakes.log")
@@ -641,7 +674,7 @@ def cmd_import(a):
 def cmd_reconcile(a):
     core = load_core(a.source, a.source_sha256)
     wk = load_wake(a.wake_check)
-    P = legacy_snapshot(a.legacy)
+    P, history_bounds = legacy_snapshot(a.legacy)
     events, disputes, omitted, _ = build(P, core)
     source_names = recipients_of(P["posts"], P["cursors"])
     originals = {event["message_id"]: event for event in events
@@ -660,7 +693,7 @@ def cmd_reconcile(a):
             )}
             retained_mismatches = sum(stored.get(mid) != (event["status"], event["audience"])
                                       for mid, event in originals.items())
-            positions, _ = initial_positions(P, events, core, source_names, db)
+            positions, position_stats = initial_positions(P, history_bounds, events, core, source_names, db)
     except (OSError, sqlite3.Error, wk["CheckError"]) as error:
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
@@ -738,11 +771,14 @@ def cmd_reconcile(a):
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
     position_mismatches = initial_position_mismatches(store, positions)
+    invalid_offsets = (position_stats["cursor_invalid_offset_start_of_history"]
+                       + position_stats["cursor_unparseable_start_of_history"])
     print(json.dumps(dict(recipients_checked=len(names), exact_matches=exact, open_assignments_before=tot_before,
                           open_assignments_after=tot_after, differing_recipients=len(names) - exact,
                           rejected_recipient_labels=rejected_labels, provenance_matches=linked,
                           retained_state_mismatches=retained_mismatches,
                           initial_position_mismatches=position_mismatches,
+                          invalid_legacy_cursor_offsets=invalid_offsets,
                           difference_categories=cats, unexplained_differences=unexplained), indent=1, sort_keys=True))
     return 0 if linked and unexplained == 0 and retained_mismatches == 0 and position_mismatches == 0 else 1
 

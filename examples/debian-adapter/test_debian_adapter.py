@@ -435,6 +435,192 @@ class DebianAdapterTests(unittest.TestCase):
                                      tuple(mid.encode() for mid in still_open))
                 self.assertEqual(self.legacy_digest(), legacy_before)
 
+    def test_repeated_id_cursor_respects_the_actual_occurrence(self):
+        for label, (history, cursor, unread, categories) in self.occurrence_cases().items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                store = Path(scratch) / "store"
+                self.write_occurrence_legacy(history, cursor)
+                legacy_before = self.legacy_digest()
+                imported = json.loads(self.result(self.import_store(store=store)))
+                self.assertEqual(imported["events_imported"], 2)
+                self.assertEqual(imported["disputed"], int(bool(categories)))
+                disputes = [json.loads(row) for row in (self.private / "disputes.jsonl").read_text().splitlines()]
+                if categories:
+                    [disputed] = disputes
+                    self.assertEqual(disputed["id"], ORIGINAL)
+                    self.assertIn(disputed["category"], categories)
+                else:
+                    self.assertEqual(disputes, [])
+                self.check_fresh_reconciliation(store, 2, before=2)
+
+                with self.subTest(observation="recovered canonical work"):
+                    recovery = self.result(self.bus("read", "--to", READER, "--recover-open", store=store))
+                    self.assert_occurrence_page(recovery, (ORIGINAL, NEXT))
+                with self.subTest(observation="unread wake"):
+                    wake = self.bus("wakecheck", "--to", READER, store=store)
+                    self.result(wake, 0 if unread else 1)
+                    if unread:
+                        self.assertEqual(wake.stdout, f"{len(unread)}\n".encode())
+                with self.subTest(observation="ordinary read then idle"):
+                    self.assert_occurrence_page(self.result(self.bus("read", "--to", READER, store=store)), unread)
+                    self.result(self.bus("wakecheck", "--to", READER, store=store), 1)
+                    self.assert_occurrence_page(self.result(self.bus("read", "--to", READER, store=store)), ())
+                self.assertEqual(self.legacy_digest(), legacy_before)
+
+    def occurrence_cases(self):
+        original = task_frame(body="Canonical migration task")
+        unread = task_frame(NEXT, "Independent unread migration task")
+        receipt = self.legacy_ack_frame(MISSING)
+        wrong = task_frame(body="Rejected sender frame").replace(
+            f"FROM: {SOURCE}".encode(), f"FROM: {OTHER}".encode(),
+        )
+        invalid = {"bad-id-shape-or-sender"}
+        missing = {"stub-target-missing"}
+        duplicate = {"duplicate-id"}
+        after_receipt = receipt + unread + original
+        after_wrong = wrong + unread + original
+        after_original = original + unread
+        both = (ORIGINAL, NEXT)
+        return {
+            "receipt first, boundary after receipt": (after_receipt, f"{len(receipt)} {ORIGINAL}", both, missing),
+            "receipt first, boundary after unread": (after_receipt, f"{len(receipt + unread)} {ORIGINAL}",
+                                                     (ORIGINAL,), missing),
+            "receipt first, zero": (after_receipt, f"0 {ORIGINAL}", both, missing),
+            "receipt first, byte offset only": (after_receipt, str(len(receipt)), both, missing),
+            "wrong sender first": (after_wrong, f"{len(wrong)} {ORIGINAL}", both, invalid),
+            "wrong sender first, byte offset only": (after_wrong, str(len(wrong)), both, invalid),
+            "receipt last, EOF": (after_original + receipt, f"{len(after_original + receipt)} {ORIGINAL}",
+                                  (), missing | duplicate),
+            "wrong sender last, EOF": (after_original + wrong, f"{len(after_original + wrong)} {ORIGINAL}",
+                                       (), invalid),
+            "identical last, EOF": (after_original + original, f"{len(after_original + original)} {ORIGINAL}",
+                                    (), duplicate),
+            "identical last, zero": (after_original + original, f"0 {ORIGINAL}", both, duplicate),
+            "identical last, after first copy": (after_original + original, f"{len(original)} {ORIGINAL}",
+                                                 (NEXT,), duplicate),
+            "unique ID, exact boundary": (after_original, f"{len(original)} {ORIGINAL}", (NEXT,), set()),
+            "unique ID, stale numeric offset": (after_original, f"{len(after_original) + 10} {ORIGINAL}",
+                                                (NEXT,), set()),
+            "unique ID, unavailable offset": (after_original, f"unknown {ORIGINAL}", (NEXT,), set()),
+            "missing offset and ID": (after_original, "", both, set()),
+        }
+
+    def write_occurrence_legacy(self, history, cursor):
+        (self.legacy / HOUR).write_bytes(history)
+        cursor_dir = self.legacy / ".cursor"
+        cursor_dir.mkdir(exist_ok=True)
+        (cursor_dir / READER).write_text(f"2026-01-03-11 {cursor}\n", encoding="ascii")
+
+    def assert_occurrence_page(self, page, expected):
+        self.assertCountEqual(
+            re.findall(rb"(?m)^### (MSG-[^\r\n]+)$", page),
+            [mid.encode() for mid in expected],
+        )
+        for mid, body in ((ORIGINAL, b"Canonical migration task"), (NEXT, b"Independent unread migration task")):
+            if mid in expected:
+                self.assertIn(body, page)
+        self.assertNotIn(b"Rejected sender frame", page)
+
+    def test_invalid_byte_cursor_never_confirms_skipped_work(self):
+        for label, (archived, current, hour, cursor, valid, unread) in self.byte_cursor_cases().items():
+            if valid:
+                continue
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                store = Path(scratch) / "store"
+                self.write_byte_cursor_legacy(archived, current, hour, cursor)
+                legacy_before = self.legacy_digest()
+                imported = self.import_store(store=store)
+                if imported.returncode:
+                    self.assert_cursor_diagnostic(imported.stderr + imported.stdout)
+                    self.assertFalse(store.exists(), "failed import published a target")
+                else:
+                    summary = json.loads(imported.stdout)
+                    self.assertEqual(summary["events_imported"], 2)
+                    target_before = snapshot(store), snapshot(self.private)
+                    reconciled = self.import_store("reconcile", store=store)
+                    with self.subTest(observation="reconciliation and cursor diagnostic"):
+                        if reconciled.returncode:
+                            self.assert_cursor_diagnostic(reconciled.stderr + reconciled.stdout)
+                        else:
+                            comparison = json.loads(reconciled.stdout)
+                            self.assertTrue(comparison["provenance_matches"])
+                            self.assertEqual(comparison["initial_position_mismatches"], 0)
+                            self.assert_cursor_diagnostic(imported.stderr + imported.stdout)
+                        self.assertEqual((snapshot(store), snapshot(self.private)), target_before)
+                    self.check_byte_cursor_inbox(store, unread)
+                self.assertEqual(self.legacy_digest(), legacy_before)
+
+    def test_valid_byte_cursor_counts_whole_frames_across_archive_and_current(self):
+        for label, (archived, current, hour, cursor, valid, unread) in self.byte_cursor_cases().items():
+            if not valid:
+                continue
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                store = Path(scratch) / "store"
+                self.write_byte_cursor_legacy(archived, current, hour, cursor)
+                legacy_before = self.legacy_digest()
+                imported = json.loads(self.result(self.import_store(store=store)))
+                self.assertEqual(imported["events_imported"], 2)
+                self.check_fresh_reconciliation(store, 2, before=2)
+                self.check_byte_cursor_inbox(store, unread)
+                self.assertEqual(self.legacy_digest(), legacy_before)
+
+    def byte_cursor_cases(self):
+        original = task_frame(body="Canonical migration task")
+        unread = task_frame(NEXT, "Independent unread migration task (café)")
+        combined = original + unread
+        middle_of_character = combined.index("é".encode()) + 1
+        both = (ORIGINAL, NEXT)
+        hour = "2026-01-03-11"
+        return {
+            "past EOF, no ID": (b"", combined, hour, str(len(combined) + 1), False, both),
+            "past EOF, unresolved ID": (b"", combined, hour, f"{len(combined) + 1} {MISSING}", False, both),
+            "inside first frame, no ID": (b"", combined, hour, "1", False, both),
+            "inside second frame, unresolved ID": (b"", combined, hour, f"{len(original) + 1} {MISSING}",
+                                                   False, both),
+            "inside UTF-8 character, combined history": (original, unread, hour, str(middle_of_character),
+                                                          False, both),
+            "past combined EOF, unresolved ID": (original, unread, hour, f"{len(combined) + 1} {MISSING}",
+                                                  False, both),
+            "nonexistent later hour, no ID": (b"", combined, "2026-01-03-12", "1", False, both),
+            "stale offset, repeated ID": (original, unread + original, hour, f"{len(combined + original) + 1} {ORIGINAL}",
+                                          False, both),
+            "start of hour, unresolved ID": (b"", combined, hour, f"0 {MISSING}", True, both),
+            "after first frame, no ID": (b"", combined, hour, str(len(original)), True, (NEXT,)),
+            "at EOF, unresolved ID": (b"", combined, hour, f"{len(combined)} {MISSING}", True, ()),
+            "archive boundary, unresolved ID": (original, unread, hour, f"{len(original)} {MISSING}", True, (NEXT,)),
+            "combined EOF, no ID": (original, unread, hour, str(len(combined)), True, ()),
+        }
+
+    def write_byte_cursor_legacy(self, archived, current, hour, cursor):
+        archive = self.legacy / "archive"
+        archive.mkdir(exist_ok=True)
+        if archived:
+            (archive / HOUR).write_bytes(archived)
+        else:
+            (archive / HOUR).unlink(missing_ok=True)
+        (self.legacy / HOUR).write_bytes(current)
+        cursor_dir = self.legacy / ".cursor"
+        cursor_dir.mkdir(exist_ok=True)
+        (cursor_dir / READER).write_text(f"{hour} {cursor}\n", encoding="ascii")
+
+    def assert_cursor_diagnostic(self, output):
+        self.assertIn(b"cursor", output.lower(), output)
+        self.assertRegex(output.lower(), rb"invalid|ambiguous|unresolv|unusable|unparseable|conflict|boundar|out.of.range")
+
+    def check_byte_cursor_inbox(self, store, unread):
+        with self.subTest(observation="recovered canonical work"):
+            recovery = self.result(self.bus("read", "--to", READER, "--recover-open", store=store))
+            self.assert_occurrence_page(recovery, (ORIGINAL, NEXT))
+        with self.subTest(observation="unread wake"):
+            expected = 0 if unread else 1
+            wake = self.result(self.bus("wakecheck", "--to", READER, store=store), expected)
+            if unread:
+                self.assertEqual(wake, f"{len(unread)}\n".encode())
+        with self.subTest(observation="ordinary read then idle"):
+            self.assert_occurrence_page(self.result(self.bus("read", "--to", READER, store=store)), unread)
+            self.result(self.bus("wakecheck", "--to", READER, store=store), 1)
+            self.assert_occurrence_page(self.result(self.bus("read", "--to", READER, store=store)), ())
+
     def test_reconcile_rejects_a_changed_initial_position_without_writing(self):
         original = task_frame(body="Task already read")
         (self.legacy / HOUR).write_bytes(original + task_frame(NEXT, "Still unread before migration"))
