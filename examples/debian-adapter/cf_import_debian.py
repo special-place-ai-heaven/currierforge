@@ -6,6 +6,7 @@
 
 The legacy directory is only read. The store is built in a unique sibling directory and renamed into
 place after integrity and count checks pass. An import cleans up only its own unpublished stage.
+Reconcile the offline store before ordinary reads advance the initial inbox positions.
 Output is aggregate counts only; disputed rows go to PRIVATE_DIR/disputes.jsonl (mode 600).
 """
 import argparse, collections, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, sys, tempfile, time
@@ -279,7 +280,7 @@ def effective_status(posts, ledger):
         st = p["hdr"].get("STATUS", "OPEN").strip()
         if p["id"] in led and RANK.get(led[p["id"]], 0) >= RANK.get(st, 0):
             st = led[p["id"]]
-        out[p["id"]] = st
+        out[p["order"]] = st
     return out
 
 
@@ -346,12 +347,12 @@ def build(P, core):
         if p["id"] in seen_ids:
             dispute("duplicate-id", dict(id=p["id"]))
             continue
-        seen_ids.add(p["id"])
         status = imported_status(h.get("STATUS", "OPEN").strip(), core["audience_names"](aud),
                                  ledger_by_id.get(p["id"], ()), core)
         row = dict(message_id=p["id"], operation="post", ts=ts, sender=sender, audience=aud, thread=thread, kind=kind,
                    priority=prio, status=status, reference=ref, parent=None, body=p["body"], tag=p["tag"])
-        if kind == "STATUS" and aud == "@ALL" and status in ("ACK", "DONE"):
+        stub_status = kind == "STATUS" and aud == "@ALL" and status in ("ACK", "DONE")
+        if stub_status:
             m = STUB.fullmatch(p["body"])
             if m:
                 tgt = originals.get(ref if ref != "-" else m[3]) or originals.get(m[3])
@@ -365,13 +366,16 @@ def build(P, core):
                     st["normalized:stub_thread_set_to_dash"] += 1
                 row.update(thread="-", reference=tgt["message_id"], parent=tgt["message_id"], status=m[2], order=p["order"])
                 st["stub_posts_as_receipts"] += 1
+                seen_ids.add(p["id"])
                 posts_out.append(row)
                 continue
-            if thread == "-" and ref != "-":
-                omit(p, "cf-shape-collision-hidden-by-core", {})
-                continue
+        if ref != "-" and core["is_manual_receipt"](kind, thread, aud, status):
+            omit(p, "cf-shape-collision-hidden-by-core", {})
+            continue
+        if stub_status:
             st["status_stub_shape_kept_as_original"] += 1
         row["order"] = p["order"]
+        seen_ids.add(p["id"])
         originals[p["id"]] = row
         posts_out.append(row)
         st["originals"] += 1
@@ -433,7 +437,7 @@ def build(P, core):
     flush(None)
     if pending:
         st["receipts_unplaced"] = len(pending)
-    return events, disputes, {mid: reason for mid, reason in omitted.items() if mid not in originals}, st
+    return events, disputes, {mid: reason for mid, reason in omitted.items() if mid not in seen_ids}, st
 
 
 def write_store(events, core, store_tmp):
@@ -459,54 +463,51 @@ def write_store(events, core, store_tmp):
     return total
 
 
-def seed_positions(P, events, core, store_dir, names):
-    """Replace each legacy byte cursor by an inbox position: the last event visible to the recipient at or before it.
-    Legacy rule: unread = blocks starting at or after the saved byte offset of the saved hour (or after the saved ID)."""
-    posts = P["posts"]
-    order_of = {p["id"]: p["order"] for p in posts}
-    keyed = [(p["order"], (p["tag"], p["start"])) for p in posts if p["tag"]]
-    seq_by_order = {}
-    for i, e in enumerate(events, 1):
-        if e.get("order") is not None:
-            seq_by_order[e["order"]] = i
-
-    def cut_for(last_order):
-        if last_order is None:
-            return 0
-        done = [seq_by_order[o] for o in range(last_order + 1) if o in seq_by_order]
-        return max(done) if done else 0
-
-    os.environ["BUS_DIR"] = str(store_dir)
-    import contextlib
+def initial_positions(P, events, core, names, db):
+    """Map a saved ID to its accepted frame, or fall back to the physical byte cutoff."""
     stats = collections.Counter()
+    tokens = {}
+    keyed = [(p["order"], (p["tag"], p["start"])) for p in P["posts"] if p["tag"]]
+    accepted = {e["message_id"]: e["order"] for e in events if "order" in e}
+    sequences = {e["message_id"]: i for i, e in enumerate(events, 1)}
+    rows = db.execute(core["INBOX_PAGE"], (0,)).fetchall() if P["cursors"] else ()
+    for name in names:
+        cur = P["cursors"].get(name)
+        if cur is None:
+            stats["no_cursor_recent_hours_window"] += 1
+            continue
+        if len(cur) >= 3 and cur[2] in accepted:
+            last = accepted[cur[2]]
+            stats["cursor_mapped_by_id"] += 1
+        elif (len(cur) >= 2 and HOUR_FILE.fullmatch(f"BUS-{cur[0]}.md")
+              and re.fullmatch(r"[0-9]{1,20}", cur[1])):
+            key = (cur[0], int(cur[1]))
+            last = max((order for order, start in keyed if start < key), default=-1)
+            stats["cursor_mapped_by_hour_offset"] += 1
+        else:
+            last = -1
+            stats["cursor_unparseable_start_of_history"] += 1
+        cut = max((sequences[mid] for mid, order in accepted.items() if order <= last), default=0)
+        earlier = next((r for r in reversed(rows) if sequences.get(r["message_id"], len(events) + 1) <= cut
+                        and core["visible_audience"](r, name) is not None), None)
+        token = core["encode_position"](name, earlier["message_id"]) if earlier else START_OF_HISTORY
+        tokens[pos_name(name)] = (token + "\n").encode("ascii")
+        stats["positions_written"] += 1
+        if earlier is None:
+            stats["positions_explicit_start_of_history"] += 1
+    return tokens, stats
+
+
+def seed_positions(P, events, core, store_dir, names):
+    import contextlib
     posdir = Path(store_dir) / ".positions"
     posdir.mkdir(mode=0o700, exist_ok=True)
     uri = (Path(store_dir) / "currierforge.sqlite3").resolve().as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
-        rows = db.execute(core["INBOX_PAGE"], (0,)).fetchall()
-        for name in names:
-            cur = P["cursors"].get(name)
-            if cur is None:
-                stats["no_cursor_recent_hours_window"] += 1
-                continue
-            if len(cur) >= 3 and cur[2] in order_of:
-                last = order_of[cur[2]]; stats["cursor_mapped_by_id"] += 1
-            elif (len(cur) >= 2 and HOUR_FILE.fullmatch(f"BUS-{cur[0]}.md")
-                  and re.fullmatch(r"[0-9]{1,20}", cur[1])):
-                key = (cur[0], int(cur[1]))
-                before = [o for o, k in keyed if k < key]
-                last = before[-1] if before else None; stats["cursor_mapped_by_hour_offset"] += 1
-            else:
-                last = None; stats["cursor_unparseable_start_of_history"] += 1
-            cut = cut_for(last)
-            earlier = next((r for r in reversed(rows)
-                            if r["sequence"] <= cut and core["visible_audience"](r, name) is not None), None)
-            token = core["encode_position"](name, earlier["message_id"]) if earlier else START_OF_HISTORY
-            (posdir / pos_name(name)).write_text(token + "\n", encoding="ascii")
-            stats["positions_written"] += 1
-            if earlier is None:
-                stats["positions_explicit_start_of_history"] += 1
+        tokens, stats = initial_positions(P, events, core, names, db)
+    for name, payload in tokens.items():
+        (posdir / name).write_bytes(payload)
     return stats
 
 
@@ -552,6 +553,26 @@ def file_digest(path):
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             raise OSError("expected a regular file")
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def initial_position_mismatches(store, expected):
+    """Only import-time positions can be reconciled, without writing any position file."""
+    directory = store / ".positions"
+    try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            return max(1, len(expected))
+        actual = {p.name: p for p in directory.iterdir() if p.suffix == ".pos"}
+    except FileNotFoundError:
+        return len(expected)
+    except OSError:
+        return max(1, len(expected))
+    count = len(expected.keys() ^ actual.keys())
+    for name in expected.keys() & actual.keys():
+        try:
+            count += file_digest(actual[name]) != hashlib.sha256(expected[name]).hexdigest()
+        except OSError:
+            count += 1
+    return count
 
 
 def import_provenance(P, database, report):
@@ -622,6 +643,7 @@ def cmd_reconcile(a):
     wk = load_wake(a.wake_check)
     P = legacy_snapshot(a.legacy)
     events, disputes, omitted, _ = build(P, core)
+    source_names = recipients_of(P["posts"], P["cursors"])
     originals = {event["message_id"]: event for event in events
                  if event["operation"] == "post" and event["parent"] is None}
     store = Path(a.store).resolve()
@@ -638,6 +660,7 @@ def cmd_reconcile(a):
             )}
             retained_mismatches = sum(stored.get(mid) != (event["status"], event["audience"])
                                       for mid, event in originals.items())
+            positions, _ = initial_positions(P, events, core, source_names, db)
     except (OSError, sqlite3.Error, wk["CheckError"]) as error:
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
@@ -647,7 +670,7 @@ def cmd_reconcile(a):
                     or post["order"] == originals[post["id"]]["order"]]
     eff = effective_status(before_posts, P["ledger"])
     names, rejected_labels = [], 0
-    for name in recipients_of(P["posts"], P["cursors"]):
+    for name in source_names:
         try:
             names.append(wk["recipient_label"](name))
         except argparse.ArgumentTypeError:
@@ -655,7 +678,7 @@ def cmd_reconcile(a):
     before = {n: set() for n in names}
     for p in before_posts:
         h = p["hdr"]
-        if eff[p["id"]] != "OPEN":
+        if eff[p["order"]] != "OPEN":
             continue
         to = [x.strip() for x in h.get("TO", "").split(",")]
         for n in names:
@@ -700,9 +723,10 @@ def cmd_reconcile(a):
             unexplained += c is None
         for mid in after - before[n]:
             reopened = linked and mid in originals and originals[mid]["status"] == "OPEN"
-            if eff.get(mid) == "ACK" and reopened:
+            legacy_status = eff[originals[mid]["order"]] if reopened else None
+            if legacy_status == "ACK":
                 cats["extra_after:imported_ACK_keeps_open_like_core_ack"] += 1
-            elif eff.get(mid) in ("DONE", "REJECTED") and reopened:
+            elif legacy_status in ("DONE", "REJECTED"):
                 cats["extra_after:disputed_nonrecipient_done_not_applied"] += 1
             else:
                 cats["extra_after:UNEXPLAINED"] += 1
@@ -713,12 +737,14 @@ def cmd_reconcile(a):
     except (OSError, wk["CheckError"]) as error:
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
+    position_mismatches = initial_position_mismatches(store, positions)
     print(json.dumps(dict(recipients_checked=len(names), exact_matches=exact, open_assignments_before=tot_before,
                           open_assignments_after=tot_after, differing_recipients=len(names) - exact,
                           rejected_recipient_labels=rejected_labels, provenance_matches=linked,
                           retained_state_mismatches=retained_mismatches,
+                          initial_position_mismatches=position_mismatches,
                           difference_categories=cats, unexplained_differences=unexplained), indent=1, sort_keys=True))
-    return 0 if linked and unexplained == 0 and retained_mismatches == 0 else 1
+    return 0 if linked and unexplained == 0 and retained_mismatches == 0 and position_mismatches == 0 else 1
 
 
 def main():

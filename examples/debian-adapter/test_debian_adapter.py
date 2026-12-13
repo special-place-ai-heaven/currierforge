@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -320,6 +321,157 @@ class DebianAdapterTests(unittest.TestCase):
                 else:
                     self.assertTrue(result.stderr)
 
+    def test_rejected_receipt_frame_does_not_claim_valid_task_id(self):
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        original = task_frame(body="Canonical recovered task")
+        target = task_frame(NEXT, "An independent open task")
+        stub = self.legacy_ack_frame(NEXT)
+        for category, earlier, receipt, open_count in (
+            ("stub-target-missing", b"", self.legacy_ack_frame(MISSING), 1),
+            ("stub-sender-not-recipient", target, stub, 2),
+            ("cf-shape-collision-hidden-by-core", b"", self.legacy_ack_frame(NEXT, "Not a receipt"), 1),
+        ):
+            for rejected_first in (True, False):
+                with self.subTest(category=category, rejected_first=rejected_first), (
+                    tempfile.TemporaryDirectory(dir=self.root)
+                ) as scratch:
+                    store = Path(scratch) / "store"
+                    first, last = (receipt, original) if rejected_first else (original, receipt)
+                    (archive / HOUR).write_bytes(earlier + first)
+                    (self.legacy / HOUR).write_bytes(last)
+                    imported = json.loads(self.result(self.import_store(store=store)))
+                    with self.subTest(observation="disputes"):
+                        self.assertEqual(imported["disputed"], 1)
+                        [dispute] = [json.loads(row) for row in
+                                     (self.private / "disputes.jsonl").read_text().splitlines()]
+                        self.assertEqual(dispute["id"], ORIGINAL)
+                        allowed = {category} if rejected_first else {category, "duplicate-id"}
+                        self.assertIn(dispute["category"], allowed)
+                    with self.subTest(observation="recovered task"):
+                        recovered = self.result(self.bus("read", "--to", READER, "--recover-open", store=store))
+                        self.assertIn(b"### " + ORIGINAL.encode() + b"\n", recovered)
+                        self.assertIn(b"Canonical recovered task", recovered)
+                    with self.subTest(observation="reconciliation"):
+                        self.check_fresh_reconciliation(store, open_count, before=open_count)
+
+    def test_legitimate_receipt_frames_still_deduplicate(self):
+        target = task_frame(NEXT, "Task addressed to the receipt sender").replace(
+            f"TO: {READER}".encode(), f"TO: {SOURCE}".encode(),
+        )
+        receipt = self.legacy_ack_frame(NEXT)
+        (self.legacy / HOUR).write_bytes(target + receipt + receipt)
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual((imported["events_imported"], imported["disputed"]), (2, 1))
+        [dispute] = [json.loads(row) for row in (self.private / "disputes.jsonl").read_text().splitlines()]
+        self.assertEqual((dispute["category"], dispute["id"]), ("duplicate-id", ORIGINAL))
+        uri = (self.store / DB_NAME).as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            rows = db.execute("SELECT message_id, parent, status FROM events WHERE parent IS NOT NULL").fetchall()
+        self.assertEqual(rows, [(ORIGINAL, NEXT, "ACK")])
+        self.assertIn(NEXT.encode(), self.result(self.bus("read", "--to", SOURCE, "--recover-open")))
+        self.check_fresh_reconciliation(self.store, 1, before=1)
+
+    def legacy_ack_frame(self, target, body=None):
+        body = body if body is not None else f"{SOURCE} ACK on {target}"
+        return (
+            f"### {ORIGINAL}\nFROM: {SOURCE}\nTO: @ALL\nTHREAD: -\nTYPE: STATUS\n"
+            f"PRIORITY: normal\nSTATUS: ACK\nRE: {target}\n---\n{body}\n===\n"
+        ).encode()
+
+    def test_saved_id_cursor_stops_at_the_retained_frame(self):
+        cursor_dir = self.legacy / ".cursor"
+        cursor_dir.mkdir()
+        original = task_frame(body="First original already read")
+        unread = task_frame(NEXT, "Second original still unread")
+        wrong_sender_done = original.replace(f"FROM: {SOURCE}".encode(), f"FROM: {OTHER}".encode()).replace(
+            b"STATUS: OPEN", b"STATUS: DONE",
+        )
+        rejected_ack = self.legacy_ack_frame(MISSING)
+        for label, first, suffix, include_id, offset, expected_read, still_open, categories in (
+            ("wrong sender DONE", original, wrong_sender_done, True, len(original),
+             (NEXT,), (ORIGINAL, NEXT), {"bad-id-shape-or-sender"}),
+            ("identical duplicate", original, original, True, len(original),
+             (NEXT,), (ORIGINAL, NEXT), {"duplicate-id"}),
+            ("later rejected ACK", original, rejected_ack, True, len(original),
+             (NEXT,), (ORIGINAL, NEXT), {"duplicate-id", "stub-target-missing"}),
+            ("wholly rejected ID uses the byte offset", rejected_ack, b"", True, len(rejected_ack),
+             (NEXT,), (NEXT,), {"stub-target-missing"}),
+            ("byte offset without ID", original, original, False, len(original),
+             (NEXT,), (ORIGINAL, NEXT), {"duplicate-id"}),
+            ("zero byte offset", original, b"", False, 0,
+             (ORIGINAL, NEXT), (ORIGINAL, NEXT), set()),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                store = Path(scratch) / "store"
+                (self.legacy / HOUR).write_bytes(first + unread + suffix)
+                saved_id = f" {ORIGINAL}" if include_id else ""
+                (cursor_dir / READER).write_text(f"2026-01-03-11 {offset}{saved_id}\n", encoding="ascii")
+                legacy_before = self.legacy_digest()
+                self.result(self.import_store(store=store))
+                with self.subTest(observation="disputes"):
+                    report = [json.loads(row) for row in (self.private / "disputes.jsonl").read_text().splitlines()]
+                    if categories:
+                        self.assertEqual(len(report), 1)
+                        self.assertEqual(report[0]["id"], ORIGINAL)
+                        self.assertIn(report[0]["category"], categories)
+                    else:
+                        self.assertEqual(report, [])
+                with self.subTest(observation="reconcile before reading"):
+                    self.check_fresh_reconciliation(store, len(still_open), before=len(still_open))
+                with self.subTest(observation="wakecheck sees unread tasks"):
+                    self.assertEqual(self.result(self.bus("wakecheck", "--to", READER, store=store)),
+                                     f"{len(expected_read)}\n".encode())
+                with self.subTest(observation="ordinary read then idle"):
+                    page = self.result(self.bus("read", "--to", READER, store=store))
+                    self.assertEqual(tuple(re.findall(rb"(?m)^### (MSG-[^\r\n]+)$", page)),
+                                     tuple(mid.encode() for mid in expected_read))
+                    self.assertIn(b"Second original still unread", page)
+                    self.result(self.bus("wakecheck", "--to", READER, store=store), 1)
+                    self.assertNotIn(NEXT.encode(), self.result(self.bus("read", "--to", READER, store=store)))
+                with self.subTest(observation="open recovery"):
+                    recovered = self.result(self.bus("read", "--to", READER, "--recover-open", store=store))
+                    self.assertEqual(tuple(re.findall(rb"(?m)^### (MSG-[^\r\n]+)$", recovered)),
+                                     tuple(mid.encode() for mid in still_open))
+                self.assertEqual(self.legacy_digest(), legacy_before)
+
+    def test_reconcile_rejects_a_changed_initial_position_without_writing(self):
+        original = task_frame(body="Task already read")
+        (self.legacy / HOUR).write_bytes(original + task_frame(NEXT, "Still unread before migration"))
+        cursor = self.legacy / ".cursor"
+        cursor.mkdir()
+        (cursor / READER).write_text(f"2026-01-03-11 {len(original)} {ORIGINAL}\n", encoding="ascii")
+        self.result(self.import_store())
+        self.check_fresh_reconciliation(self.store, 2, before=2)
+
+        advanced = self.root / "advanced-store"
+        shutil.copytree(self.store, advanced)
+        [position] = (self.store / ".positions").glob("*.pos")
+        original_token = position.read_bytes()
+        page = self.result(self.bus("read", "--to", READER, store=advanced))
+        self.assertIn(b"### " + NEXT.encode(), page)
+        self.assertNotIn(b"### " + ORIGINAL.encode(), page)
+        later_token = (advanced / position.relative_to(self.store)).read_bytes()
+        self.assertNotEqual(later_token, original_token)
+
+        position.write_bytes(later_token)
+        before = snapshot(self.store), snapshot(self.private), self.legacy_digest()
+        rejected = self.import_store("reconcile")
+        self.assertEqual((snapshot(self.store), snapshot(self.private), self.legacy_digest()), before)
+        with self.subTest(case="changed position"):
+            self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+
+        position.write_bytes(original_token)
+        self.check_fresh_reconciliation(self.store, 2, before=2)
+
+    def check_fresh_reconciliation(self, store, after, *, before):
+        target_before = snapshot(store), snapshot(self.private)
+        result = json.loads(self.result(self.import_store("reconcile", store=store)))
+        self.assertEqual((result["open_assignments_before"], result["open_assignments_after"]), (before, after))
+        self.assertEqual(result["unexplained_differences"], 0)
+        self.assertIs(result["provenance_matches"], True)
+        self.assertEqual((snapshot(store), snapshot(self.private)), target_before)
+
     def test_migrated_cursor_with_no_visible_anchor_preserves_older_work(self):
         cursors = self.legacy / ".cursor"
         cursors.mkdir()
@@ -384,6 +536,9 @@ class DebianAdapterTests(unittest.TestCase):
         imported = json.loads(self.result(self.import_store()))
         self.assertEqual(imported["stats"]["pos:cursor_mapped_by_hour_offset"], 1)
         self.assertEqual(self.stored_posts(), {ORIGINAL: "Already closed", NEXT: body})
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual(report["open_assignments_after"], 1)
+        self.assertEqual(report["unexplained_differences"], 0)
         read_args = ("read", "--to", READER)
         ordinary = self.result(self.bus(*read_args, "--all", "--open", "--all-hours"))
         self.assertIn(b"### " + NEXT.encode(), ordinary)
@@ -418,9 +573,6 @@ class DebianAdapterTests(unittest.TestCase):
                 os.close(master)
             self.assertNotEqual(denied.returncode, 0)
             self.assertEqual(displayed, b"")
-        report = json.loads(self.result(self.import_store("reconcile")))
-        self.assertEqual(report["open_assignments_after"], 1)
-        self.assertEqual(report["unexplained_differences"], 0)
 
     def test_bad_pid_suffixes_are_neither_probed_nor_deleted(self):
         for suffix in ("99999999999999999999", "4194304", "0", "000001", "-1", "other"):
@@ -597,13 +749,13 @@ class DebianAdapterTests(unittest.TestCase):
         self.assertEqual(imported["stats"]["receipts_ack"], 1)
         self.assertEqual(imported["stats"]["receipts_seen"], 1)
         self.assertEqual(imported["stats"]["pos:cursor_mapped_by_hour_offset"], 1)
+        reconciled = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual(reconciled["open_assignments_after"], 3)
+        self.assertEqual(reconciled["unexplained_differences"], 0)
         page = self.result(self.bus("read", "--to", READER))
         self.assertNotIn(b"### " + ORIGINAL.encode(), page)
         self.assertIn(b"### " + NEXT.encode(), page)
         self.assertIn(b"### " + QUEUED.encode(), page)
-        reconciled = json.loads(self.result(self.import_store("reconcile")))
-        self.assertEqual(reconciled["open_assignments_after"], 3)
-        self.assertEqual(reconciled["unexplained_differences"], 0)
         self.assertEqual(self.legacy_digest(), before)
 
     def test_counted_frames_preserve_body_and_combined_byte_cursor(self):
@@ -629,13 +781,13 @@ class DebianAdapterTests(unittest.TestCase):
         self.assertEqual(self.stored_posts(), {
             ORIGINAL: three_lines, NEXT: five_lines, QUEUED: "Fixture: café",
         })
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual((report["open_assignments_before"], report["open_assignments_after"]), (3, 3))
+        self.assertEqual(report["unexplained_differences"], 0)
         page = self.result(self.bus("read", "--to", READER))
         self.assertNotIn(b"### " + ORIGINAL.encode(), page)
         self.assertIn(b"### " + NEXT.encode(), page)
         self.assertIn(b"### " + QUEUED.encode(), page)
-        report = json.loads(self.result(self.import_store("reconcile")))
-        self.assertEqual((report["open_assignments_before"], report["open_assignments_after"]), (3, 3))
-        self.assertEqual(report["unexplained_differences"], 0)
         self.assertEqual(self.legacy_digest(), before)
 
     def test_plain_quoted_headings_do_not_hide_genuine_reconcile_differences(self):

@@ -68,7 +68,9 @@ If a header includes `BODY-LINES`, it must appear once and contain a positive de
 
 Review tasks with multiple recipients before comparing the results. The import preserves the legacy ledger's task-wide completion rule. If one addressed recipient marked a task `DONE` or `REJECTED` in the ledger, it closes for everyone. In a new CurrierForge task, each recipient can finish separately. A ledger `ACK` alone leaves work open.
 
-Run reconciliation before any new writes. The store's `.import-provenance.json` records hashes of the parsed history, imported database and private `disputes.jsonl`. Reconciliation verifies the hashes and checks the database even when there are no recipients. A mismatch fails the check even if the open task counts agree. These hashes detect changes but do not authenticate the source. Earlier imports lack this record and cannot pass this check. Use a new disposable store for the rehearsal.
+Run reconciliation immediately after import, before any regular or filtered read, post or receipt. A read can advance a saved inbox position. The check compares positions with their expected starting points and cannot tell later progress from a skipped message. If a reader has already advanced, repeat the rehearsal in a new disposable store. Leave the existing positions intact.
+
+The store's `.import-provenance.json` records hashes of the parsed history, imported database and private `disputes.jsonl`. Reconciliation verifies the hashes and checks the database even when there are no recipients. A mismatch fails the check even if the open task counts agree. These hashes detect changes but do not authenticate the source. Earlier imports lack this record and cannot pass this check.
 
 Inspect the aggregate counts and review any disputes privately. A duplicate record does not explain a missing original. Resolve unexplained differences and check rejected recipient labels before considering a switch. This example leaves your installed callers alone.
 
