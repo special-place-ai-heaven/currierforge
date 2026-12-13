@@ -21,6 +21,14 @@ READ = re.compile(r"READ (.+?) BY (.+) @ (\S+)")
 HOUR_FILE = re.compile(r"BUS-([0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2})\.md")
 # H2/H5: legacy ID shape: MSG-<ISO ts>-<FROM, spaces kept or hyphenated>-<hex or legacy [0-9a-z] suffix>
 ID_SHAPE = re.compile(r"MSG-\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d-([A-Za-z0-9_-]+(?: [A-Za-z0-9_-]+)*)-([0-9a-z]+)")
+BODY_COUNT = re.compile(r"[1-9][0-9]{0,17}")
+# The legacy writer counts any new record marker inside a body. Without a count,
+# a second complete header could also be a new record after a missing delimiter.
+EMBEDDED_HEADER = re.compile(
+    rf"### {ID_SHAPE.pattern}\r?\nFROM: (?P<header_sender>[^\r\n]+)\r?\nTO: [^\r\n]+\r?\n"
+    r"(?:[A-Z-]+:[^\r\n]*\r?\n)*TYPE: [^\r\n]+\r?\n"
+    r"(?:[A-Z-]+:[^\r\n]*\r?\n)*---(?:\r?\n|$)"
+)
 PILOT_OLD = "pilot = run_path(sys.argv.pop(1))\n"
 PILOT_NEW = ("import hashlib\n_pp = sys.argv.pop(1)\nwith open(_pp, 'rb') as _pf:\n    _pb = _pf.read()\n"
              "if hashlib.sha256(_pb).hexdigest() != %r:\n    raise SystemExit('pinned wake_check hash mismatch')\n"
@@ -111,6 +119,10 @@ def parse_history_file(root, path, tag, base_offset, posts, reads):
     except OSError as error:
         sys.exit(f"cannot read legacy history at {location!r}: {error.strerror}")
 
+    return len(raw), parse_history_records(raw, location, tag, base_offset, posts, reads)
+
+
+def parse_history_records(raw, location, tag, base_offset, posts, reads):
     state = None
     other = 0
     offset = base_offset
@@ -123,33 +135,54 @@ def parse_history_file(root, path, tag, base_offset, posts, reads):
         start = offset
         offset += len(line) + 1
         try:
-            ln = line.decode("utf-8").removesuffix("\r")
+            decoded = line.decode("utf-8")
         except UnicodeDecodeError:
             sys.exit(f"invalid UTF-8 in legacy history at {where!r}")
 
-        if ln.startswith("### MSG-"):
-            if state is not None:
-                sys.exit(f"unfinished legacy {state} at {frame_location!r} before {where!r}")
+        ln = decoded.removesuffix("\r")
+        if state == "body":
+            if remaining:
+                body.append(ln if crlf else decoded)
+                remaining -= 1
+            elif ln == "===":
+                content = "\n".join(body)
+                if count is None and any(
+                    match[1] in (match["header_sender"], match["header_sender"].replace(" ", "-"))
+                    for match in EMBEDDED_HEADER.finditer(content)
+                ):
+                    sys.exit(f"ambiguous uncounted legacy body at {frame_location!r}")
+                posts.append(dict(id=mid, hdr=hdr, body=content, tag=tag,
+                                  src="hour" if tag else "queue", start=frame_offset,
+                                  order=len(posts)))
+                state = None
+            elif count is not None:
+                sys.exit(f"expected frame delimiter after BODY-LINES at {where!r}")
+            else:
+                body.append(ln if crlf else decoded)
+        elif ln.startswith("### MSG-"):
+            if state == "header":
+                sys.exit(f"unfinished legacy header at {frame_location!r} before {where!r}")
             mid, hdr, body, state = ln[4:], {}, [], "header"
+            count = None
             frame_location, frame_offset = where, start
         elif state == "header":
             if ln == "---":
                 if not {"FROM", "TO", "TYPE"} <= hdr.keys():
                     sys.exit(f"incomplete legacy header at {frame_location!r}")
-                state = "body"
+                crlf = decoded.endswith("\r")
+                remaining, state = count or 0, "body"
             elif ":" in ln:
                 key, value = ln.split(":", 1)
-                hdr[key] = value.removeprefix(" ").rstrip()
+                if key.strip().upper() == "BODY-LINES":
+                    if count is not None:
+                        sys.exit(f"duplicate BODY-LINES at {where!r}")
+                    if key != "BODY-LINES" or not value.startswith(" ") or not BODY_COUNT.fullmatch(value[1:]):
+                        sys.exit(f"invalid BODY-LINES at {where!r}")
+                    count = int(value[1:])
+                else:
+                    hdr[key] = value.removeprefix(" ").rstrip()
             elif ln.strip():
                 sys.exit(f"invalid legacy header line at {where!r}")
-        elif state == "body":
-            if ln == "===":
-                posts.append(dict(id=mid, hdr=hdr, body="\n".join(body), tag=tag,
-                                  src="hour" if tag else "queue", start=frame_offset,
-                                  order=len(posts)))
-                state = None
-            else:
-                body.append(ln)
         elif ln == "===":
             sys.exit(f"unmatched legacy frame delimiter at {where!r}")
         elif ln.strip():
@@ -160,7 +193,7 @@ def parse_history_file(root, path, tag, base_offset, posts, reads):
                 other += 1
     if state is not None:
         sys.exit(f"unfinished legacy {state} at {frame_location!r}")
-    return len(raw), other
+    return other
 
 
 def parse_legacy(legacy):
@@ -610,7 +643,15 @@ def cmd_reconcile(a):
             ))
         except Exception as e:
             sys.exit("recover-open failed for a recipient: " + str(e)[:200])
-        after = set(re.findall(r"^### (MSG-.*)$", out.decode("utf-8", "replace"), re.M))
+        # Recover-open emits the pinned core's raw frame stream. Only frame headers
+        # identify records here. Counted body lines may contain complete other frames.
+        recovered, recovery_reads = [], []
+        if out != b"(no messages this hour)\n":
+            other = parse_history_records(out, "recovered open-work output", None, 0,
+                                          recovered, recovery_reads)
+            if other or recovery_reads:
+                sys.exit("invalid recovered open-work output outside a message frame")
+        after = {post["id"] for post in recovered}
         tot_before += len(before[n]); tot_after += len(after)
         if before[n] == after:
             exact += 1

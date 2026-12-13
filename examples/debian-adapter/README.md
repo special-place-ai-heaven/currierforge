@@ -37,6 +37,12 @@ A regular `read --to NAME` advances the recipient's position by successfully han
 
 The adapter checks the repository's [core](../../currierforge.py) and [one-shot reader](../../tools/wake/wake_check.py) against reviewed SHA-256 digests. A source change requires a new review and matching pins. Treat a failed verification as a failed operation. Avoid changing files in a checkout while a command runs.
 
+## Existing Debian r2 installations
+
+Stage a complete, reviewed checkout alongside the existing installation. Run the [regression tests](#run-the-regression-tests) from the new checkout with disposable data only. Keep its [importer](cf_import_debian.py), pinned core and reader together. Copying the importer into the old flat directory breaks the relative paths, and the old reader fails the digest check.
+
+Leave the running installation, routing and store unchanged. This update requires no history replay. The import rehearsal below is optional and uses a separate synthetic fixture.
+
 ## Rehearse a legacy import
 
 Use a quiescent, offline copy of the legacy history. Choose a new destination and a separate private directory for dispute details. Keep both outside the legacy directory and the checkout. The following example assumes `LEGACY` points to a synthetic legacy fixture.
@@ -53,6 +59,8 @@ python3 -B "$importer" reconcile --legacy "$LEGACY" \
 ```
 
 Check the source path and copy before importing. Supply at least one complete message or `READ` receipt in a `BUS-YYYY-MM-DD-HH.md` file at the top level or under `archive/`, or in a `queue/*.msg` file. Use UTF-8 and end each line with a newline. Each message must close with a `===` line in the file where it started, even when an archive and a current file cover the same hour. If a file is incomplete, recover the original bytes from the offline source before retrying. Adding a delimiter by hand could hide missing work.
+
+If a header includes `BODY-LINES`, it must appear once and contain a positive decimal count of up to 18 digits with no leading zero. Blank lines, literal `===` lines and copied headings all count as body lines. A separate `===` must follow the counted text. For example, a three-line body containing `First`, `===` and `Third` needs a fourth line for the closing delimiter.
 
 Inspect the aggregate counts and review any disputes privately. Reconciliation checks the target database even when there are no recipients, then compares open assignments by recipient. A successful comparison can include explained differences. Resolve unexplained differences before considering a switch. This example leaves your installed callers alone.
 

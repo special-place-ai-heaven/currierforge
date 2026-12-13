@@ -30,11 +30,11 @@ BODY_MARKER = "SYNTHETIC_BODY_MUST_STAY_PRIVATE"
 DB_NAME = "currierforge.sqlite3"
 
 
-def task_frame(message_id=ORIGINAL, body="Fixture: café"):
+def task_frame(message_id=ORIGINAL, body="Fixture: café", extra_headers=""):
     return (
         f"### {message_id}\nFROM: {SOURCE}\nTO: {READER}\n"
         "THREAD: synthetic\nTYPE: TASK\nPRIORITY: normal\n"
-        f"STATUS: OPEN\n---\n{body}\n===\n"
+        f"STATUS: OPEN\n{extra_headers}---\n{body}\n===\n"
     ).encode()
 
 
@@ -295,6 +295,116 @@ class DebianAdapterTests(unittest.TestCase):
         self.assertEqual(reconciled["open_assignments_after"], 3)
         self.assertEqual(reconciled["unexplained_differences"], 0)
         self.assertEqual(self.legacy_digest(), before)
+
+    def test_counted_frames_preserve_body_and_combined_byte_cursor(self):
+        quote = "### MSG-2026-01-03T11:05:00+00:00-QA_SOURCE-abcdef0123456789abcdef0123456789"
+        three_lines = "café\n===\nThird line"
+        five_lines = f"Quoted heading follows\n\n{quote}\n### MSG-example\n"
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        cursors = self.legacy / ".cursor"
+        cursors.mkdir()
+        (self.legacy / "queue").mkdir()
+        archived = task_frame(ORIGINAL, three_lines, "BODY-LINES: 3\n").replace(b"\n", b"\r\n")
+        active = task_frame(NEXT, five_lines, "BODY-LINES: 5\n")
+        (archive / HOUR).write_bytes(archived)
+        (self.legacy / HOUR).write_bytes(active)
+        (self.legacy / "queue" / "one.msg").write_bytes(task_frame(QUEUED))
+        (cursors / READER).write_text(f"2026-01-03-11 {len(archived)}\n", encoding="ascii")
+        before = self.legacy_digest()
+
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual(imported["events_imported"], 3)
+        self.assertEqual(imported["stats"]["pos:cursor_mapped_by_hour_offset"], 1)
+        self.assertEqual(self.stored_posts(), {
+            ORIGINAL: three_lines, NEXT: five_lines, QUEUED: "Fixture: café",
+        })
+        page = self.result(self.bus("read", "--to", READER))
+        self.assertNotIn(b"### " + ORIGINAL.encode(), page)
+        self.assertIn(b"### " + NEXT.encode(), page)
+        self.assertIn(b"### " + QUEUED.encode(), page)
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual((report["open_assignments_before"], report["open_assignments_after"]), (3, 3))
+        self.assertEqual(report["unexplained_differences"], 0)
+        self.assertEqual(self.legacy_digest(), before)
+
+    def test_plain_quoted_headings_do_not_hide_genuine_reconcile_differences(self):
+        quoted_id = "MSG-2026-01-03T11:05:00+00:00-QA_SOURCE-abcdef0123456789abcdef0123456789"
+        body = f"Quoted below:\n### MSG-example\n### {quoted_id}\nContinued text"
+        hour = self.legacy / HOUR
+        hour.write_bytes(task_frame(ORIGINAL, body) + task_frame(NEXT))
+        self.result(self.import_store())
+        self.assertEqual(self.stored_posts(), {ORIGINAL: body, NEXT: "Fixture: café"})
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual((report["open_assignments_before"], report["open_assignments_after"]), (2, 2))
+        self.assertEqual(report["unexplained_differences"], 0)
+
+        hour.write_bytes(task_frame(ORIGINAL, body) + task_frame(quoted_id))
+        before = snapshot(self.store)
+        report = json.loads(self.result(self.import_store("reconcile"), 1))
+        self.assertEqual(report["unexplained_differences"], 2)
+        self.assertEqual(report["difference_categories"], {
+            "missing_after:UNEXPLAINED": 1, "extra_after:UNEXPLAINED": 1,
+        })
+        self.assertEqual(snapshot(self.store), before)
+
+    def stored_posts(self):
+        uri = (self.store / DB_NAME).as_uri() + "?mode=ro"
+        with sqlite3.connect(uri, uri=True) as db:
+            return dict(db.execute("SELECT message_id, body FROM events WHERE operation = 'post'"))
+
+    def test_malformed_body_counts_and_wrong_boundaries_are_rejected(self):
+        target = self.root / "valid-target"
+        hour = self.legacy / HOUR
+        hour.write_bytes(task_frame() + task_frame(NEXT, BODY_MARKER))
+        self.result(self.import_store(store=target))
+        values = ("", "0", "03", "+3", "-3", "3.0", "3 ", "٣", "1234567890123456789")
+        cases = {
+            f"count={count!r}": task_frame(NEXT, BODY_MARKER, f"BODY-LINES: {count}\n")
+            for count in values
+        }
+        cases.update({
+            "duplicate count": task_frame(NEXT, BODY_MARKER, "BODY-LINES: 1\nBODY-LINES: 1\n"),
+            "underflow at internal delimiter": task_frame(
+                NEXT, f"{BODY_MARKER}\n===\nThird line", "BODY-LINES: 3\n"
+            ).split(b"===\n", 1)[0] + b"===\n",
+            "overflow": task_frame(NEXT, f"{BODY_MARKER}\nUncounted line", "BODY-LINES: 1\n"),
+            "missing final delimiter": task_frame(
+                NEXT, f"{BODY_MARKER}\n===\nThird line", "BODY-LINES: 3\n"
+            ).removesuffix(b"===\n"),
+        })
+        for case, frame in cases.items():
+            with self.subTest(case=case):
+                hour.write_bytes(task_frame() + frame)
+                before = self.legacy_digest()
+                self.check_rejected_source(self.legacy, HOUR, target)
+                self.assertEqual(self.legacy_digest(), before)
+
+    def test_counted_frame_cannot_borrow_terminator_from_later_record_or_file(self):
+        target = self.root / "valid-target"
+        self.result(self.import_store(store=target))
+        hour = self.legacy / HOUR
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        queue = self.legacy / "queue"
+        queue.mkdir()
+        torn = task_frame(NEXT, f"{BODY_MARKER}\n===\nThird line", "BODY-LINES: 3\n")
+        torn = torn.removesuffix(b"===\n")
+        actual_id = "MSG-2026-01-03T11:05:00+00:00-QA_SOURCE-abcdef0123456789abcdef0123456789"
+        actual_frame = task_frame(actual_id, "Later record", "RE: -\n")
+
+        hour.write_bytes(task_frame(ORIGINAL, BODY_MARKER).removesuffix(b"===\n") + actual_frame)
+        self.check_rejected_source(self.legacy, HOUR, target)
+        hour.write_bytes(torn + actual_frame)
+        self.check_rejected_source(self.legacy, HOUR, target)
+
+        hour.write_bytes(task_frame())
+        (archive / HOUR).write_bytes(torn)
+        self.check_rejected_source(self.legacy, f"archive/{HOUR}", target)
+        (archive / HOUR).unlink()
+        (queue / "one.msg").write_bytes(torn)
+        (queue / "two.msg").write_bytes(task_frame(QUEUED))
+        self.check_rejected_source(self.legacy, "queue/one.msg", target)
 
     def test_reconcile_validates_target_even_when_no_recipients(self):
         # A complete READ line with an archived-away target has no inbox labels.
