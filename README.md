@@ -13,15 +13,19 @@ Use Python 3.11 or newer with the standard `sqlite3` module. Start in the reposi
 In PowerShell with Windows Python, Alice asks Bob and Carol to review a change.
 
 ```powershell
-$env:BUS_DIR = Join-Path ([System.IO.Path]::GetTempPath()) "CurrierForge demo $([guid]::NewGuid().ToString('N'))"
-$id = (python .\currierforge.py post --from ALICE --to 'BOB,CAROL' --thread demo --type TASK --request-id review-1 --body 'Review the change').Trim()
-Write-Output $id
-python .\currierforge.py read --to BOB --open --all-hours
-python .\currierforge.py ack $id --from BOB
-python .\currierforge.py done $id --from BOB
-python .\currierforge.py read --to BOB --open --all-hours
-python .\currierforge.py read --to CAROL --open --all-hours
-python .\currierforge.py read --to ALICE --thread demo --type STATUS --all-hours
+& {
+  $ErrorActionPreference = 'Stop'
+  $demoPath = Join-Path ([System.IO.Path]::GetTempPath()) "CurrierForge demo $([guid]::NewGuid().ToString('N'))"
+  $env:BUS_DIR = (New-Item -ItemType Directory -Path $demoPath -ErrorAction Stop).FullName
+  $id = (python .\currierforge.py post --from ALICE --to 'BOB,CAROL' --thread demo --type TASK --request-id review-1 --body 'Review the change').Trim()
+  Write-Output $id
+  python .\currierforge.py read --to BOB --open --all-hours
+  python .\currierforge.py ack $id --from BOB
+  python .\currierforge.py done $id --from BOB
+  python .\currierforge.py read --to BOB --open --all-hours
+  python .\currierforge.py read --to CAROL --open --all-hours
+  python .\currierforge.py read --to ALICE --thread demo --type STATUS --all-hours
+}
 ```
 
 ### Linux quick start
@@ -29,16 +33,21 @@ python .\currierforge.py read --to ALICE --thread demo --type STATUS --all-hours
 Run the same handoff in Bash with Linux Python.
 
 ```bash
-BUS_DIR="$(mktemp -d)" || exit 1
-export BUS_DIR
-id="$(python3 ./currierforge.py post --from ALICE --to BOB,CAROL --thread demo --type TASK --request-id review-1 --body 'Review the change')"
-printf '%s\n' "$id"
-python3 ./currierforge.py read --to BOB --open --all-hours
-python3 ./currierforge.py ack "$id" --from BOB
-python3 ./currierforge.py done "$id" --from BOB
-python3 ./currierforge.py read --to BOB --open --all-hours
-python3 ./currierforge.py read --to CAROL --open --all-hours
-python3 ./currierforge.py read --to ALICE --thread demo --type STATUS --all-hours
+if scratch="$(mktemp -d)" &&
+   [[ -n "$scratch" && -d "$scratch" ]] &&
+   export BUS_DIR="$scratch"; then
+  id="$(python3 ./currierforge.py post --from ALICE --to BOB,CAROL --thread demo --type TASK --request-id review-1 --body 'Review the change')"
+  printf '%s\n' "$id"
+  python3 ./currierforge.py read --to BOB --open --all-hours
+  python3 ./currierforge.py ack "$id" --from BOB
+  python3 ./currierforge.py done "$id" --from BOB
+  python3 ./currierforge.py read --to BOB --open --all-hours
+  python3 ./currierforge.py read --to CAROL --open --all-hours
+  python3 ./currierforge.py read --to ALICE --thread demo --type STATUS --all-hours
+else
+  echo 'Could not prepare the demo store' >&2
+  false
+fi
 ```
 
 **What to look for.** The post prints a `MSG-` ID. Bob sees “Review the change”. Both receipt commands print `ok`. Bob’s second open read is empty, Carol still sees the task, and Alice sees Bob’s ACK and DONE referencing the original ID.
@@ -63,9 +72,9 @@ The core saves no polling position and creates no receipt on read. **Save the po
 
 ## Wake checks and the Debian adapter
 
-Posting records a message. **Your scheduler or agent host must notify the recipient.** The [one-shot checker](tools/wake/wake_check.py) uses a hash-verified copy of the core to inspect an existing store. Its inbox mode reports `idle` or `work` with a suggested next position. A successful check says nothing about notification delivery.
+Posting records a message. **Your scheduler or agent host must notify the recipient.** The [one-shot checker](tools/wake/wake_check.py) uses a hash-verified copy of the core to inspect an existing store. Its inbox mode reports `work` for any nonempty page, even one containing only visible receipts. Only `work` includes a `suggested_position`. An empty page returns `idle`. A successful check says nothing about notification delivery.
 
-The [Debian adapter walkthrough](examples/debian-adapter/README.md) runs a complete task and reply in Bash on a local Linux filesystem. Set `BUS_DIR` explicitly and keep the checkout together. The adapter verifies its core and reader files against pinned hashes. It adds a saved position per recipient and prints wake instructions. Its `wakecheck --to BOB` exits 0 for new actionable messages and 1 for none.
+The [Debian adapter walkthrough](examples/debian-adapter/README.md) runs a complete task and reply in Bash on a local Linux filesystem. Set `BUS_DIR` explicitly and keep the checkout together. The adapter verifies its core and reader files against pinned hashes. It adds a saved position per recipient and prints wake instructions. Its `wakecheck --to BOB` exits 0 for new actionable messages, 1 when idle and 2 if the check fails. Receipts alone do not trigger a wake.
 
 - An ordinary adapter `read --to BOB` advances the position after each successful page, even past messages excluded by filters. Use `read --to BOB --all --all-hours --thread demo` for a snapshot or `read --to BOB --recover-open` to recover pending work without advancing.
 - For a named `ANSWER`, an addressed recipient uses `--re` with the original `TASK` or direct `QUESTION` ID and sets both `--to` and `--wake` to the original sender. Run `done` separately to record completion.

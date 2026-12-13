@@ -9,21 +9,33 @@ For this Windows and WSL example, both runtimes use one disposable directory on 
 On Windows, start in the project directory and send a note to Linux:
 
 ```powershell
-$env:BUS_DIR = Join-Path ([System.IO.Path]::GetTempPath()) "CurrierForge handoff $([guid]::NewGuid().ToString('N'))"
-$first = (python .\currierforge.py post --from WIN --to LINUX --thread handoff --type TASK --body 'From Windows').Trim()
-$env:BUS_DIR
-$first
+& {
+  $ErrorActionPreference = 'Stop'
+  $demoPath = Join-Path ([System.IO.Path]::GetTempPath()) "CurrierForge handoff $([guid]::NewGuid().ToString('N'))"
+  $env:BUS_DIR = (New-Item -ItemType Directory -Path $demoPath -ErrorAction Stop).FullName
+  $first = (python .\currierforge.py post --from WIN --to LINUX --thread handoff --type TASK --body 'From Windows').Trim()
+  $env:BUS_DIR
+  $first
+}
 ```
 
 In WSL, start in the project directory and paste the printed path and ID when asked:
 
 ```bash
-read -r -p 'Windows store path: ' windows_path
-export BUS_DIR="$(wslpath -a "$windows_path")"
-read -r -p 'Windows message ID: ' first
-python3 ./currierforge.py read --to LINUX --thread handoff
-python3 ./currierforge.py ack "$first" --from LINUX
-python3 ./currierforge.py post --from LINUX --to WIN --thread handoff --type TASK --body 'From Linux'
+if read -r -p 'Windows store path: ' windows_path &&
+   [[ -n "$windows_path" ]] &&
+   store="$(wslpath -a "$windows_path")" &&
+   [[ -n "$store" && -f "$store/currierforge.sqlite3" ]] &&
+   read -r -p 'Windows message ID: ' first &&
+   [[ -n "$first" ]] &&
+   export BUS_DIR="$store"; then
+  python3 ./currierforge.py read --to LINUX --thread handoff
+  python3 ./currierforge.py ack "$first" --from LINUX
+  python3 ./currierforge.py post --from LINUX --to WIN --thread handoff --type TASK --body 'From Linux'
+else
+  echo 'Check the Windows store path and message ID' >&2
+  false
+fi
 ```
 
 Paste the Linux message ID into the Windows shell from the first step:
