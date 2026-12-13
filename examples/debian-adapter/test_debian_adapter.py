@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,19 @@ OTHER = "QA_OTHER"
 ORIGINAL = "MSG-2026-01-03T11:00:00+00:00-QA_SOURCE-111"
 MISSING = "MSG-2026-01-03T11:00:00+00:00-QA_SOURCE-999"
 MESSAGE_ID = re.compile(rb"(?m)^MSG-[^\r\n]+$")
+HOUR = "BUS-2026-01-03-11.md"
+NEXT = "MSG-2026-01-03T11:01:00+00:00-QA_SOURCE-222"
+QUEUED = "MSG-2026-01-03T11:02:00+00:00-QA_SOURCE-333"
+BODY_MARKER = "SYNTHETIC_BODY_MUST_STAY_PRIVATE"
+DB_NAME = "currierforge.sqlite3"
+
+
+def task_frame(message_id=ORIGINAL, body="Fixture: café"):
+    return (
+        f"### {message_id}\nFROM: {SOURCE}\nTO: {READER}\n"
+        "THREAD: synthetic\nTYPE: TASK\nPRIORITY: normal\n"
+        f"STATUS: OPEN\n---\n{body}\n===\n"
+    ).encode()
 
 
 def snapshot(path):
@@ -43,12 +57,7 @@ class DebianAdapterTests(unittest.TestCase):
         self.legacy.mkdir()
         self.private = self.root / "private"
         self.private.mkdir(mode=0o700)
-        (self.legacy / "BUS-2026-01-03-11.md").write_text(
-            f"### {ORIGINAL}\nFROM: {SOURCE}\nTO: {READER}\n"
-            "THREAD: synthetic\nTYPE: TASK\nPRIORITY: normal\n"
-            "STATUS: OPEN\n---\nFixture: café\n===\n",
-            encoding="utf-8",
-        )
+        (self.legacy / HOUR).write_bytes(task_frame())
 
     def launch(self, argv, *, wake=None, core=None):
         env = {
@@ -67,10 +76,11 @@ class DebianAdapterTests(unittest.TestCase):
             capture_output=True, timeout=30, check=False,
         )
 
-    def import_store(self, operation="import", *, core=CORE, wake=WAKE):
+    def import_store(self, operation="import", *, core=CORE, wake=WAKE, legacy=None, store=None):
         return self.launch([
             sys.executable, "-I", "-B", RUNTIME / "cf_import_debian.py", operation,
-            "--legacy", self.legacy, "--store", self.store, "--private-dir", self.private,
+            "--legacy", legacy or self.legacy, "--store", store or self.store,
+            "--private-dir", self.private,
             "--source", core, "--source-sha256", hashlib.sha256(CORE.read_bytes()).hexdigest(),
             "--wake-check", wake,
         ])
@@ -165,6 +175,165 @@ class DebianAdapterTests(unittest.TestCase):
         self.assertIn(ORIGINAL.encode(), recovered)
         self.assertIn("Fixture: café".encode(), recovered)
         self.assertEqual(self.legacy_digest(), before)
+
+    def assert_rejected(self, process, location):
+        self.assertNotEqual(process.returncode, 0, process)
+        self.assertIn(os.fsencode(location), process.stderr, process)
+        self.assertNotIn(BODY_MARKER.encode(), process.stdout + process.stderr)
+
+    def check_rejected_source(self, legacy, location, target):
+        before = snapshot(target)
+        private_before = snapshot(self.private)
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            dest = Path(scratch) / "store"
+            for operation, store in (("import", dest), ("reconcile", target)):
+                with self.subTest(operation=operation, location=str(location)):
+                    self.assert_rejected(self.import_store(operation, legacy=legacy, store=store),
+                                         location)
+                    self.assertFalse(dest.exists())
+                    self.assertEqual(list(Path(scratch).glob("*.partial-*")), [])
+                    self.assertEqual(snapshot(target), before)
+                    self.assertEqual(snapshot(self.private), private_before)
+
+    def test_unavailable_and_empty_sources_are_rejected(self):
+        target = self.root / "valid-target"
+        self.result(self.import_store(store=target))
+        missing = self.root / "misspelled-source"
+        not_directory = self.root / "not-a-directory"
+        not_directory.write_text("Synthetic decoy", encoding="utf-8")
+        no_matches = self.root / "no-matching-input"
+        no_matches.mkdir()
+        (no_matches / "unrelated.txt").write_text("Synthetic decoy", encoding="utf-8")
+        self.check_rejected_source(missing, missing.name, target)
+        self.check_rejected_source(not_directory, not_directory.name, target)
+        self.check_rejected_source(no_matches, no_matches.name, target)
+        hour = self.legacy / HOUR
+        hour.write_bytes(b"")
+        self.check_rejected_source(self.legacy, self.legacy.name, target)
+
+    def test_unreadable_input_is_rejected(self):
+        target = self.root / "valid-target"
+        self.result(self.import_store(store=target))
+        hour = self.legacy / HOUR
+        hour.chmod(0)
+        try:
+            if os.access(hour, os.R_OK):
+                self.skipTest("the test process can read a mode-000 fixture")
+            self.check_rejected_source(self.legacy, hour.name, target)
+        finally:
+            hour.chmod(0o600)
+
+    def test_incomplete_records_are_rejected_at_each_physical_boundary(self):
+        target = self.root / "valid-target"
+        self.result(self.import_store(store=target))
+        hour = self.legacy / HOUR
+        truncated = task_frame(NEXT, BODY_MARKER).removesuffix(b"===\n")
+        hour.write_bytes(truncated)
+        self.check_rejected_source(self.legacy, HOUR, target)
+        hour.write_bytes(task_frame() + truncated)
+        self.check_rejected_source(self.legacy, HOUR, target)
+        hour.write_bytes(task_frame() + f"### {NEXT}\nFROM: {SOURCE}\n".encode())
+        self.check_rejected_source(self.legacy, HOUR, target)
+
+        hour.write_bytes(task_frame())
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        archived_hour = archive / HOUR
+        archived_hour.write_bytes(truncated)
+        self.check_rejected_source(self.legacy, f"archive/{HOUR}", target)
+        archived_hour.unlink()
+
+        queue = self.legacy / "queue"
+        queue.mkdir()
+        interrupted = queue / "one.msg"
+        interrupted.write_bytes(truncated)
+        self.check_rejected_source(self.legacy, "queue/one.msg", target)
+
+    def test_corrected_source_can_retry_at_the_same_paths(self):
+        hour = self.legacy / HOUR
+        hour.write_bytes(task_frame(ORIGINAL, BODY_MARKER).removesuffix(b"===\n"))
+        self.assert_rejected(self.import_store(), HOUR)
+        self.assertFalse(self.store.exists())
+        self.assertEqual(list(self.root.glob("store.partial-*")), [])
+        hour.write_bytes(task_frame())
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual(imported["events_imported"], 1)
+        reconciled = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual(reconciled["open_assignments_after"], 1)
+        self.assertEqual(reconciled["unexplained_differences"], 0)
+
+    def test_mixed_input_preserves_receipts_metadata_and_combined_cursor(self):
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        cursor = self.legacy / ".cursor"
+        cursor.mkdir()
+        queue = self.legacy / "queue"
+        queue.mkdir()
+        archived = task_frame() + (
+            f"READ {ORIGINAL} BY {READER} @ 2026-01-03T11:00:15+00:00\n"
+        ).encode()
+        (archive / HOUR).write_bytes(archived)
+        (self.legacy / HOUR).write_bytes(task_frame(NEXT))
+        (queue / "one.msg").write_bytes(task_frame(QUEUED))
+        (cursor / READER).write_text(f"2026-01-03-11 {len(archived)}\n", encoding="ascii")
+        (self.legacy / "status.log").write_text(
+            f"{ORIGINAL} | ACK | {READER} | 2026-01-03T11:00:30+00:00\n", encoding="ascii",
+        )
+        before = self.legacy_digest()
+
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual(imported["events_imported"], 5)
+        self.assertEqual(imported["disputed"], 0)
+        self.assertEqual(imported["stats"]["receipts_ack"], 1)
+        self.assertEqual(imported["stats"]["receipts_seen"], 1)
+        self.assertEqual(imported["stats"]["pos:cursor_mapped_by_hour_offset"], 1)
+        page = self.result(self.bus("read", "--to", READER))
+        self.assertNotIn(b"### " + ORIGINAL.encode(), page)
+        self.assertIn(b"### " + NEXT.encode(), page)
+        self.assertIn(b"### " + QUEUED.encode(), page)
+        reconciled = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual(reconciled["open_assignments_after"], 3)
+        self.assertEqual(reconciled["unexplained_differences"], 0)
+        self.assertEqual(self.legacy_digest(), before)
+
+    def test_reconcile_validates_target_even_when_no_recipients(self):
+        # A complete READ line with an archived-away target has no inbox labels.
+        (self.legacy / HOUR).write_text(
+            f"READ {ORIGINAL} BY {READER} @ 2026-01-03T11:00:15+00:00\n", encoding="ascii",
+        )
+        target = self.root / "sound-store"
+        imported = json.loads(self.result(self.import_store(store=target)))
+        self.assertEqual((imported["recipients"], imported["events_imported"]), (0, 0))
+        target_before = snapshot(target)
+        report = json.loads(self.result(self.import_store("reconcile", store=target)))
+        self.assertEqual((report["recipients_checked"], report["unexplained_differences"]), (0, 0))
+        self.assertEqual(snapshot(target), target_before)
+
+        for case in ("missing-store", "missing-database", "invalid-header",
+                     "truncated-database", "unrelated-sqlite"):
+            bad = self.root / case
+            database = bad / DB_NAME
+            if case != "missing-store":
+                bad.mkdir()
+            if case == "invalid-header":
+                database.write_bytes(b"not sqlite\n" * 20)
+            if case == "truncated-database":
+                database.write_bytes((target / DB_NAME).read_bytes()[:-1])
+            if case == "unrelated-sqlite":
+                connection = sqlite3.connect(database)
+                try:
+                    connection.execute("CREATE TABLE unrelated (value TEXT)")
+                finally:
+                    connection.close()
+
+            with self.subTest(case=case):
+                result_before = snapshot(self.root)
+                failure = self.import_store("reconcile", store=bad)
+                self.assertNotEqual(failure.returncode, 0, failure)
+                self.assertTrue(failure.stderr, failure)
+                self.assertEqual(snapshot(self.root), result_before)
+                self.assertEqual(bad.exists(), case != "missing-store")
+                self.assertEqual(database.exists(), case not in {"missing-store", "missing-database"})
 
     def test_reader_failure_preserves_cursor_and_does_not_report_idle(self):
         original = self.fresh_original()

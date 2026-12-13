@@ -18,6 +18,7 @@ WAKE_SHA = "83ad6567f2ceade3c2900ff50fd004d044b6276a1efb7d4eecce6af899e8c778"
 RANK = {"OPEN": 0, "ACK": 1, "DONE": 2, "REJECTED": 2}
 STUB = re.compile(r"([^ ]+) (ACK|DONE) on (MSG-\S+)")
 READ = re.compile(r"READ (.+?) BY (.+) @ (\S+)")
+HOUR_FILE = re.compile(r"BUS-([0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2})\.md")
 # H2/H5: legacy ID shape: MSG-<ISO ts>-<FROM, spaces kept or hyphenated>-<hex or legacy [0-9a-z] suffix>
 ID_SHAPE = re.compile(r"MSG-\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d-([A-Za-z0-9_-]+(?: [A-Za-z0-9_-]+)*)-([0-9a-z]+)")
 PILOT_OLD = "pilot = run_path(sys.argv.pop(1))\n"
@@ -89,46 +90,102 @@ def id_ts(mid):
     return parse_ts(mid[4:29])
 
 
+def legacy_entries(root, folder=None):
+    path = root if folder is None else root / folder
+    try:
+        return sorted(path.iterdir())
+    except FileNotFoundError:
+        if folder is not None:
+            return []
+        sys.exit(f"legacy history directory is missing: {str(root)!r}")
+    except OSError as error:
+        sys.exit(f"cannot list legacy history at {str(path)!r}: {error.strerror}")
+
+
+def parse_history_file(root, path, tag, base_offset, posts, reads):
+    location = path.relative_to(root).as_posix()
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            sys.exit(f"legacy history must be a regular file at {location!r}")
+        raw = path.read_bytes()
+    except OSError as error:
+        sys.exit(f"cannot read legacy history at {location!r}: {error.strerror}")
+
+    state = None
+    other = 0
+    offset = base_offset
+    lines = raw.split(b"\n")
+    if lines[-1]:
+        where = f"{location}:{len(lines)}"
+        sys.exit(f"incomplete legacy history line at {where!r}")
+    for number, line in enumerate(lines[:-1], 1):
+        where = f"{location}:{number}"
+        start = offset
+        offset += len(line) + 1
+        try:
+            ln = line.decode("utf-8").removesuffix("\r")
+        except UnicodeDecodeError:
+            sys.exit(f"invalid UTF-8 in legacy history at {where!r}")
+
+        if ln.startswith("### MSG-"):
+            if state is not None:
+                sys.exit(f"unfinished legacy {state} at {frame_location!r} before {where!r}")
+            mid, hdr, body, state = ln[4:], {}, [], "header"
+            frame_location, frame_offset = where, start
+        elif state == "header":
+            if ln == "---":
+                if not {"FROM", "TO", "TYPE"} <= hdr.keys():
+                    sys.exit(f"incomplete legacy header at {frame_location!r}")
+                state = "body"
+            elif ":" in ln:
+                key, value = ln.split(":", 1)
+                hdr[key] = value.removeprefix(" ").rstrip()
+            elif ln.strip():
+                sys.exit(f"invalid legacy header line at {where!r}")
+        elif state == "body":
+            if ln == "===":
+                posts.append(dict(id=mid, hdr=hdr, body="\n".join(body), tag=tag,
+                                  src="hour" if tag else "queue", start=frame_offset,
+                                  order=len(posts)))
+                state = None
+            else:
+                body.append(ln)
+        elif ln == "===":
+            sys.exit(f"unmatched legacy frame delimiter at {where!r}")
+        elif ln.strip():
+            match = READ.fullmatch(ln)
+            if match:
+                reads.append(dict(ref=match[1], by=match[2].strip(), ts=match[3], raw=ln))
+            else:
+                other += 1
+    if state is not None:
+        sys.exit(f"unfinished legacy {state} at {frame_location!r}")
+    return len(raw), other
+
+
 def parse_legacy(legacy):
     legacy = Path(legacy)
-    tags = sorted({Path(p).stem[4:] for p in glob.glob(str(legacy / "archive" / "BUS-*.md")) + glob.glob(str(legacy / "BUS-[0-9]*.md"))})
-    texts = []
-    for tag in tags:
-        t = ""
-        for p in (legacy / "archive" / f"BUS-{tag}.md", legacy / f"BUS-{tag}.md"):
-            if p.is_file():
-                t += p.read_bytes().decode("utf-8", "replace")
-        texts.append((tag, "hour", t))
-    for q in sorted(glob.glob(str(legacy / "queue" / "*.msg"))):
-        texts.append((None, "queue", Path(q).read_bytes().decode("utf-8", "replace")))
+    hours = collections.defaultdict(list)
+    for entries in (legacy_entries(legacy, "archive"), legacy_entries(legacy)):
+        for path in entries:
+            match = HOUR_FILE.fullmatch(path.name)
+            if match:
+                hours[match[1]].append(path)
+    queued = [path for path in legacy_entries(legacy, "queue") if path.suffix == ".msg"]
+
     posts, reads, other = [], [], 0
-    for tag, src, text in texts:
-        state, hdr, body, mid, off, start = 0, {}, [], None, 0, 0
-        for ln in text.split("\n"):
-            line_start, off = off, off + len(ln.encode("utf-8")) + 1
-            if state == 0:
-                if ln.startswith("### MSG-"):
-                    mid, hdr, body, state, start = ln[4:], {}, [], 1, line_start
-                elif ln.startswith("READ "):
-                    m = READ.fullmatch(ln)
-                    if m:
-                        reads.append(dict(ref=m[1], by=m[2].strip(), ts=m[3], raw=ln))
-                    else:
-                        other += 1
-                elif ln.strip():
-                    other += 1
-            elif state == 1:
-                if ln == "---":
-                    state = 2
-                elif ":" in ln:
-                    k, v = ln.split(":", 1)
-                    hdr[k] = v[1:].rstrip() if v.startswith(" ") else v.rstrip()
-            else:
-                if ln.startswith("==="):
-                    posts.append(dict(id=mid, hdr=hdr, body="\n".join(body), tag=tag, src=src, start=start, order=len(posts)))
-                    state = 0
-                else:
-                    body.append(ln)
+    for tag, paths in sorted(hours.items()):
+        offset = 0
+        for path in paths:
+            size, unparsed = parse_history_file(legacy, path, tag, offset, posts, reads)
+            offset += size
+            other += unparsed
+    for path in queued:
+        _, unparsed = parse_history_file(legacy, path, None, 0, posts, reads)
+        other += unparsed
+    if not (posts or reads):
+        sys.exit(f"no nonempty legacy history with a complete record at {str(legacy)!r}")
+
     ledger = []
     sl = legacy / "status.log"
     if sl.is_file():
@@ -143,8 +200,7 @@ def parse_legacy(legacy):
             if f.is_file() and not f.name.endswith(".tmp"):
                 parts = f.read_text(encoding="utf-8", errors="replace").split()
                 cursors[f.name] = parts
-    return dict(posts=posts, reads=reads, ledger=ledger, cursors=cursors, other=other, hours=len(tags),
-                queued=sum(1 for t in texts if t[1] == "queue"))
+    return dict(posts=posts, reads=reads, ledger=ledger, cursors=cursors, other=other, hours=len(hours), queued=len(queued))
 
 
 def recipients_of(posts, cursors):
@@ -449,7 +505,6 @@ def pid_alive(pid):
 def cmd_import(a):
     core = load_core(a.source, a.source_sha256)
     store = Path(a.store)
-    priv = private_dir(a.private_dir)
     # Serialize imports on a persistent lock inode, including retries and cleanup.
     lfd = os.open(str(store) + ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
@@ -468,6 +523,7 @@ def cmd_import(a):
                 shutil.rmtree(old)
 
         P = legacy_snapshot(a.legacy)
+        priv = private_dir(a.private_dir)
         events, disputes, st = build(P, core)
         tmp = Path(str(store) + f".partial-{os.getpid()}")
         tmp.mkdir(mode=0o700)
@@ -503,6 +559,17 @@ def cmd_reconcile(a):
     core = load_core(a.source, a.source_sha256)
     wk = load_wake(a.wake_check)
     P = legacy_snapshot(a.legacy)
+    store = Path(a.store).resolve()
+    database = store / wk["STORE_NAME"]
+    try:
+        expected = wk["database_identity"](database)
+        with wk["bound_store"](store, expected) as db:
+            db.execute("SELECT sender, request_id, message_id FROM post_requests LIMIT 0")
+            if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
+                sys.exit("reconciliation target database failed its integrity check")
+    except (OSError, sqlite3.Error, wk["CheckError"]) as error:
+        sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
+
     eff = effective_status(P["posts"], P["ledger"])
     imp = import_status(P["posts"], P["ledger"], core)
     names = recipients_of(P["posts"], P["cursors"])
@@ -538,7 +605,7 @@ def cmd_reconcile(a):
     for n in names:
         try:
             out = wk["read_once"](argparse.Namespace(
-                store=Path(a.store), to=wk["recipient_label"](n), source=a.source,
+                store=store, to=wk["recipient_label"](n), source=a.source,
                 source_sha256=a.source_sha256, position_file=None, recover_open=True, fetch=None,
             ))
         except Exception as e:
@@ -564,6 +631,12 @@ def cmd_reconcile(a):
             else:
                 cats["extra_after:UNEXPLAINED"] += 1
                 unexplained += 1
+    try:
+        if wk["database_identity"](database) != expected:
+            sys.exit("reconciliation target database changed during the check")
+    except (OSError, wk["CheckError"]) as error:
+        sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
+
     print(json.dumps(dict(recipients_checked=len(names), exact_matches=exact, open_assignments_before=tot_before,
                           open_assignments_after=tot_after, differing_recipients=len(names) - exact,
                           difference_categories=cats, unexplained_differences=unexplained), indent=1, sort_keys=True))

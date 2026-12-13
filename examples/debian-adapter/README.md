@@ -52,7 +52,9 @@ python3 -B "$importer" reconcile --legacy "$LEGACY" \
   --store "$scratch/store" --private-dir "$scratch/private"
 ```
 
-Inspect the aggregate counts and review any disputes privately. Reconciliation compares open assignments by recipient. A successful comparison can include explained differences. Resolve unexplained differences before considering a switch. This example leaves your installed callers alone.
+Check the source path and copy before importing. Supply at least one complete message or `READ` receipt in a `BUS-YYYY-MM-DD-HH.md` file at the top level or under `archive/`, or in a `queue/*.msg` file. Use UTF-8 and end each line with a newline. Each message must close with a `===` line in the file where it started, even when an archive and a current file cover the same hour. If a file is incomplete, recover the original bytes from the offline source before retrying. Adding a delimiter by hand could hide missing work.
+
+Inspect the aggregate counts and review any disputes privately. Reconciliation checks the target database even when there are no recipients, then compares open assignments by recipient. A successful comparison can include explained differences. Resolve unexplained differences before considering a switch. This example leaves your installed callers alone.
 
 An existing destination prevents import. A competing importer holds a persistent lock file. Leave that file in place. If writing the private dispute report fails, correct the private destination and retry the import. Keep the original history and any unrelated partial directories intact.
 
