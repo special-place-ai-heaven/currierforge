@@ -501,7 +501,7 @@ class FixtureRun:
             "applied_deliveries": {}, "delivery_confirmations": {},
             "registrations": {actor: list(registration) for actor, registration in routes["registrations"].items()},
             "assignments": {},
-            "inbound_receipts": [], "accepted": {}, "sources": {}, "requests": {},
+            "inbound_receipts": [], "accepted": {}, "origins": {}, "sources": {}, "requests": {},
         }
 
     def restart(self):
@@ -509,30 +509,56 @@ class FixtureRun:
         return "restored"
 
     def principal(self, actor):
-        registration = self.state["registrations"].get(actor)
-        if (registration and registration[2] == actor
+        registration = self.state["registrations"].get(actor) if self._maps("registrations") else None
+        if (self._endpoint(registration) and registration[2] == actor
                 and registration == self.routes["registrations"].get(actor)):
             return registered_principal(registration, self.routes)
         return None
+
+    def _maps(self, *fields):
+        return all(type(self.state.get(field)) is dict for field in fields)
+
+    @staticmethod
+    def _endpoint(value):
+        return type(value) is list and len(value) == 3 and all(type(part) is str and part for part in value)
 
     def active_assignment(self, actor, name):
         principal = self.principal(actor)
         if principal is None:
             return False
+        if not self._maps("accepted", "assignments", "queues"):
+            raise ValueError("inconsistent assignment records")
         event = self.state["accepted"].get(name)
-        if event is not None and event["project"] != principal[0]:
+        if type(event) is dict and type(event.get("project")) is str and event["project"] != principal[0]:
             return False
-        assigned = self.state["assignments"].get(actor, {}).get(name)
+        assignments = self.state["assignments"].get(actor, {})
+        if type(assignments) is not dict:
+            raise ValueError("inconsistent recipient assignments")
+        assigned = assignments.get(name)
         queue = self.state["queues"].get(actor)
         if assigned is not None or (type(queue) is list and name in queue):
-            return (self._binding_active(assigned) and assigned["event"] == name
-                    and assigned["destination"][2] == actor)
+            if type(assigned) is not dict:
+                if type(event) is dict and "type" not in event:
+                    raise ValueError("inconsistent receipt assignment")
+                return False
+            self._check_assignment(actor, name, assigned)
+            return self._binding_active(assigned)
         return True
 
     def _destinations(self, event):
-        return event["to"] if "type" in event else [self.state["sources"][event["event"]][2]]
+        if type(event) is dict and "type" in event:
+            recipients = event.get("to")
+            if type(recipients) is list and recipients and all(type(actor) is str for actor in recipients):
+                return recipients
+        elif type(event) is dict and type(event.get("event")) is str and self._maps("sources"):
+            source = self.state["sources"].get(event["event"])
+            if self._endpoint(source) and source[0] == event.get("project"):
+                return [source[2]]
+        raise ValueError("inconsistent retained destination")
 
     def _recipient_stream(self, actor, name=None):
+        if not self._maps("assignments", "queues", "accepted", "confirmed"):
+            raise ValueError("inconsistent recipient records")
         assigned = self.state["assignments"].get(actor, {})
         queues = self.state["queues"]
         event = self.state["accepted"].get(name)
@@ -541,7 +567,8 @@ class FixtureRun:
         if actor not in queues and not assigned and not expected:
             queue = []
         position = self.state["confirmed"].get(actor, 0)
-        if (type(queue) is not list or type(position) is not int or not 0 <= position <= len(queue)
+        if (type(assigned) is not dict or type(queue) is not list
+                or type(position) is not int or not 0 <= position <= len(queue)
                 or (not queue and assigned)):
             raise ValueError("reconcile")
         if expected:
@@ -563,8 +590,10 @@ class FixtureRun:
                         for endpoint in (binding["source"], binding["destination"])))
 
     def _return_binding(self, actor, parent):
+        if not self.active_assignment(actor, parent):
+            return None
         binding = self.state["assignments"].get(actor, {}).get(parent)
-        if binding is None or not self.active_assignment(actor, parent):
+        if binding is None:
             return None
         return {**binding, "source": binding["destination"], "destination": binding["source"]}
 
@@ -586,10 +615,13 @@ class FixtureRun:
         if (type(binding) is not dict or binding.get("event") != name
                 or type(binding.get("position")) is not int or binding["position"] != slot
                 or binding.get("destination") != destination
-                or type(binding.get("revision")) is not int or binding["revision"] < 1):
+                or type(binding.get("revision")) is not int or binding["revision"] < 1
+                or not self._endpoint(destination) or not self._maps("sources")):
             return False
         accepted = self.state["accepted"]
-        event = accepted[name]
+        event = accepted.get(name)
+        if type(event) is not dict:
+            return False
         actor = destination[2]
         source = binding.get("source")
         try:
@@ -601,7 +633,7 @@ class FixtureRun:
             else:
                 receipt = decode_receipt(canonical(event))
                 sender, parent_id = receipt["recipient"], receipt["event"]
-            if (type(source) is not list or len(source) != 3 or not all(type(part) is str and part for part in source)
+            if (not self._endpoint(source)
                     or source[0] != event["project"] or source[2] != sender or destination[0] != event["project"]):
                 return False
             if parent_id is None:
@@ -616,7 +648,27 @@ class FixtureRun:
             return False
         return binding.get("edge") == edge
 
+    def _check_assignment(self, actor, name, binding):
+        destination = binding.get("destination") if type(binding) is dict else None
+        if (not self._endpoint(destination) or destination[2] != actor
+                or not self._retained_binding(name, binding, destination, binding.get("position"))):
+            raise ValueError("inconsistent retained assignment")
+
+    def _local_digests_agree(self, name, event, recipient, digest):
+        actors = (event["sender"], recipient) if "type" in event else (recipient,)
+        for actor in actors:
+            local = self.state["local"].get(actor, {})
+            if type(local) is not dict:
+                return False
+            if name in local:
+                record = local[name]
+                if type(record) is not dict or record.get("digest") != digest:
+                    return False
+        return True
+
     def _appendable(self, bindings):
+        if not self._maps("sources", "local", "origins"):
+            return False
         accepted = self.state["accepted"]
         for binding in bindings:
             destination = binding["destination"]
@@ -631,6 +683,10 @@ class FixtureRun:
             if (type(assigned) is not dict or assigned.keys() != retained or len(queue) != len(assigned)
                     or not all(type(name) is str and name in assigned
                                and self._retained_binding(name, assigned[name], destination, slot)
+                               and self._origin_agrees(name, accepted[name])
+                               and self._local_digests_agree(
+                                   name, accepted[name], actor, self.state["origins"][name]["digest"]
+                               )
                                for slot, name in enumerate(queue, start=1))):
                 return False
         return True
@@ -644,19 +700,75 @@ class FixtureRun:
             canonical({**binding, "event": name, "position": len(queue)})
         )
 
+    def _origin_agrees(self, name, event):
+        return (type(event) is dict and self._maps("origins")
+                and self.state["origins"].get(name) == _event_origin(event))
+
+    def _retained_event(self, name):
+        event = self.state["accepted"].get(name) if self._maps("accepted") else None
+        if not self._origin_agrees(name, event):
+            raise ValueError("reconcile")
+        return event
+
+    def _recorded_event(self, identity):
+        if not self._maps("accepted", "origins"):
+            raise ValueError("inconsistent event records")
+        accepted = self.state["accepted"]
+        origins = self.state["origins"]
+        retained = [name for name, event in accepted.items()
+                    if type(event) is dict and _event_identity(event) == identity]
+        original = [name for name, origin in origins.items()
+                    if type(origin) is dict and origin.get("identity") == identity]
+        if retained != original or len(original) > 1:
+            raise ValueError("inconsistent retained identity")
+        if not original:
+            return None
+        name, = original
+        self._retained_event(name)
+        return name
+
+    def _request_original(self, event):
+        key = request_key(event)
+        name = self._recorded_event(["message", *key])
+        index_key = canonical(key).decode()
+        requests = self.state["requests"]
+        if index_key in requests and (name is None or requests[index_key] != name):
+            raise ValueError("inconsistent retained request")
+        if name is None:
+            # A missing original key cannot prove that a new key is unused.
+            origins, sources = self.state["origins"], self.state["sources"]
+            names = self.state["events"]
+            if any(type(retained) is not str for retained in names):
+                raise ValueError("inconsistent retained messages")
+            for retained in set(names) | sources.keys():
+                origin = origins.get(retained)
+                identity = origin.get("identity") if type(origin) is dict else None
+                if (type(identity) is list and len(identity) == 4 and identity[0] == "message"
+                        and all(type(part) is str and part for part in identity)):
+                    continue
+                source = sources.get(retained)
+                if not self._endpoint(source) or (source[0], source[2]) == key[:2]:
+                    raise ValueError("unverifiable retained request")
+        return name
+
     def queue(self, actor, name, now=0):
         event = self.messages[name]
         principal = self.principal(actor)
         if principal != (event["project"], event["sender"]):
             return "forbidden"
+        if (not self._maps("accepted", "assignments", "confirmed", "local", "origins",
+                           "queues", "requests", "sources")
+                or type(self.state.get("events")) is not list
+                or type(self.state["local"].get(actor, {})) is not dict
+                or type(self.state["assignments"].get(actor, {})) is not dict):
+            return "reconcile"
         accepted = self.state["accepted"]
-        key = canonical(request_key(event)).decode()
-        original_id = self.state["requests"].get(key)
+        try:
+            original_id = self._request_original(event)
+        except ValueError:
+            return "reconcile"
         if original_id is not None:
-            original = accepted[original_id]
-            if not all(self.active_assignment(recipient, original_id) for recipient in original["to"]):
-                return "forbidden"
-            return self._retry(original_id, event, now)
+            return self._retry(original_id, event, now, check_authority=True)
         parent_id = event["parent"]
         parents = {}
         if type(parent_id) is str and parent_id in self.state["events"]:
@@ -673,10 +785,13 @@ class FixtureRun:
 
         parent = event["parent"]
         if parent is not None:
-            binding = self._return_binding(actor, parent)
-            if binding is None:
-                return "forbidden"
-            problem = self._parent_status(actor, event)
+            try:
+                binding = self._return_binding(actor, parent)
+                if binding is None:
+                    return "forbidden"
+                problem = self._parent_status(actor, event)
+            except ValueError:
+                return "reconcile"
             if problem is not None:
                 return problem
             bindings = [binding]
@@ -686,7 +801,7 @@ class FixtureRun:
                 "source": list(registrations[actor]), "destination": list(registrations[recipient]),
                 "edge": [event["project"], actor, recipient, event["type"]],
                 "revision": self.routes.get("revision", 1),
-            } for recipient in event["to"] if recipient in registrations]
+            } for recipient in event["to"] if self._endpoint(registrations.get(recipient))]
             if len(bindings) != len(event["to"]) or not all(map(self._binding_active, bindings)):
                 return "forbidden"
 
@@ -698,9 +813,14 @@ class FixtureRun:
         while event_id in accepted:
             suffix += 1
             event_id = f"{name}-{suffix}"
+        if (event_id in self.state["assignments"].get(actor, {}) or event_id in self.state["origins"]
+                or event_id in self.state["local"].get(actor, {}) or event_id in self.state["sources"]
+                or event_id in self.state["events"]):
+            return "reconcile"
         accepted[event_id] = snapshot
+        self.state["origins"][event_id] = _event_origin(snapshot)
         self.state["sources"][event_id] = list(self.state["registrations"][actor])
-        self.state["requests"][key] = event_id
+        self.state["requests"][canonical(request_key(event)).decode()] = event_id
         self.state["events"].append(event_id)
         self._write_local(actor, event_id)
         for binding in bindings:
@@ -708,8 +828,15 @@ class FixtureRun:
         return "queued"
 
     def _local_identity(self, actor, name):
-        binding = self.state["assignments"].get(actor, {}).get(name)
-        origin = binding["destination"] if binding else self.state["sources"][name]
+        if not self._maps("accepted", "assignments", "sources"):
+            raise ValueError("inconsistent local identity records")
+        assignments = self.state["assignments"].get(actor, {})
+        if type(assignments) is not dict:
+            raise ValueError("inconsistent local assignments")
+        binding = assignments.get(name)
+        origin = binding.get("destination") if type(binding) is dict else self.state["sources"].get(name)
+        if not self._endpoint(origin):
+            raise ValueError("inconsistent local origin")
         return {"id": f"{actor}:{name}", "origin": list(origin),
                 "digest": hashlib.sha256(canonical(self.state["accepted"][name])).hexdigest()}
 
@@ -728,33 +855,73 @@ class FixtureRun:
             return None
         if check_authority and not self.active_assignment(actor, parent):
             return "forbidden"
+        if not self._maps("local") or type(self.state["local"].get(actor, {})) is not dict:
+            raise ValueError("inconsistent parent mapping")
         local = self.state["local"].get(actor, {}).get(parent)
         if local is None or parent not in self.state["accepted"]:
             return "missing_parent"
+        self._retained_event(parent)
         if local != self._local_record(actor, parent):
             return "mismatched_parent"
         return None
 
-    def _receipt_evidence(self, name):
-        target = self.state["accepted"][name]["event"]
-        applied = self.state["applied"]
-        return (self.state["inbound_receipts"].count(name),
+    def _receipt_provenance(self, actor, name, event):
+        if self._recorded_receipt(event) != name:
+            raise ValueError("inconsistent receipt marker")
+        if not self._maps("assignments", "queues", "local", "applied_deliveries"):
+            raise ValueError("inconsistent receipt records")
+        sender, parent_id = event["recipient"], event["event"]
+        self._recipient_stream(sender, parent_id)
+        assignments = self.state["assignments"]
+        parent = assignments.get(sender, {}).get(parent_id)
+        self._check_assignment(sender, parent_id, parent)
+        if self._parent_status(sender, event, check_authority=False) is not None:
+            raise ValueError("inconsistent receipt original")
+        deliveries = assignments.get(actor, {})
+        assigned = deliveries.get(name) if type(deliveries) is dict else None
+        if (type(assigned) is not dict or assigned.get("source") != parent["destination"]
+                or assigned.get("destination") != parent["source"]
+                or assigned.get("revision") != parent["revision"]):
+            raise ValueError("inconsistent receipt assignment")
+        for field, container in (("assignments", dict), ("queues", list), ("local", dict),
+                                 ("applied_deliveries", list)):
+            if any(other != actor and type(records) is container and name in records
+                   for other, records in self.state[field].items()):
+                raise ValueError("duplicate receipt delivery")
+
+    def _receipt_effects(self, name, event):
+        target = event["event"]
+        applied = self.state.get("applied")
+        inbound = self.state.get("inbound_receipts")
+        if (type(applied) is not dict or type(inbound) is not list
+                or type(applied.get(target, [])) is not list):
+            raise ValueError("inconsistent receipt evidence")
+        return (inbound.count(name),
                 applied.get(target, []).count(name),
-                sum(effects.count(name) for effects in applied.values()))
+                sum(effects.count(name) for effects in applied.values() if type(effects) is list))
 
     def _applied_status(self, actor, name, *, confirmed=False):
-        local = self.state["local"].get(actor, {})
-        proofs = self.state["applied_deliveries"].get(actor, []).count(name)
-        history = self.state["delivery_confirmations"].get(name, {})
-        event = self.state["accepted"][name]
-        receipt = "type" not in event
-        intents, matching, effects = self._receipt_evidence(name) if receipt else (0, 0, 0)
-        if type(history) is not dict:
+        event = self._retained_event(name)
+        if "type" not in event:
+            self._receipt_provenance(actor, name, event)
+        return self._application_status(actor, name, event, confirmed=confirmed)
+
+    def _application_status(self, actor, name, event, *, confirmed=False):
+        if not self._maps("local", "applied_deliveries", "delivery_confirmations", "confirmed_at"):
             return "reconcile"
+        local = self.state["local"].get(actor, {})
+        deliveries = self.state["applied_deliveries"].get(actor, [])
+        history = self.state["delivery_confirmations"].get(name, {})
+        if type(local) is not dict or type(deliveries) is not list or type(history) is not dict:
+            return "reconcile"
+        proofs = deliveries.count(name)
+        receipt = "type" not in event
+        intents, matching, effects = self._receipt_effects(name, event) if receipt else (0, 0, 0)
         if (confirmed or actor in history or name in self.state["confirmed_at"]
                 or name in local or proofs or effects):
             if (proofs != 1 or local.get(name) != self._local_record(actor, name)
-                    or (receipt and (intents, matching, effects) != (1, 1, 1))):
+                    or (receipt and ((intents, matching, effects) != (1, 1, 1)
+                                     or self._parent_status(actor, event, check_authority=False) is not None))):
                 return "reconcile"
             return "applied"
         # One inbound intent can survive the first attempt before any effect.
@@ -765,16 +932,18 @@ class FixtureRun:
         for name in names:
             event = self.state["accepted"].get(name) if type(name) is str else None
             if (event is None or self._applied_status(actor, name, confirmed=True) != "applied"
-                    or self._parent_status(actor, event, check_authority=False) is not None):
+                    or ("type" in event and self._parent_status(actor, event, check_authority=False) is not None)):
                 raise ValueError("inconsistent confirmed delivery")
             _, confirmed_at = self._confirmation_history(name)
             latest = max(latest, confirmed_at)
         return latest
 
     def _confirmation_history(self, name):
-        event = self.state["accepted"][name]
-        message = "type" in event
+        if not self._maps("accepted", "delivery_confirmations", "confirmed_at"):
+            raise ValueError("inconsistent confirmation records")
+        event = self._retained_event(name)
         recipients = self._destinations(event)
+        message = "type" in event
         ledger = self.state["delivery_confirmations"]
         history = ledger.get(name, {})
         if (type(history) is not dict or (name in ledger and not history)
@@ -783,6 +952,7 @@ class FixtureRun:
             raise ValueError("inconsistent delivery confirmation")
         for actor in recipients:
             queue, position = self._recipient_stream(actor, name)
+            self._check_assignment(actor, name, self.state["assignments"].get(actor, {}).get(name))
             if actor not in history and queue.index(name) < position:
                 raise ValueError("inconsistent delivery confirmation")
         latest = max(history.values(), default=0)
@@ -794,14 +964,31 @@ class FixtureRun:
             raise ValueError("inconsistent final confirmation")
         return history, latest
 
-    def _retry(self, name, candidate, now):
+    def _retry(self, name, candidate, now, *, check_authority=False):
         try:
-            _, latest = self._confirmation_history(name)
+            if (not self._maps("accepted", "local", "origins", "sources")
+                    or type(self.state.get("events")) is not list):
+                return "reconcile"
+            event = decode_envelope(canonical(self._retained_event(name)))
+            if check_authority and not all(self.active_assignment(actor, name) for actor in event["to"]):
+                return "forbidden"
+            sender = event["sender"]
+            local = self.state["local"].get(sender, {})
+            if (self.state["events"].count(name) != 1 or type(local) is not dict
+                    or local.get(name) != self._local_record(sender, name)
+                    or self._parent_status(sender, event, check_authority=False) is not None):
+                return "reconcile"
+            history, latest = self._confirmation_history(name)
+            for actor in event["to"]:
+                status = self._applied_status(actor, name, confirmed=actor in history)
+                if status == "reconcile" or (
+                    status == "applied" and self._parent_status(actor, event, check_authority=False) is not None
+                ):
+                    return "reconcile"
         except ValueError:
             return "reconcile"
         if type(now) is not int or now < latest:
             return "reconcile"
-        event = self.state["accepted"][name]
         return retry_result(event, candidate, confirmed_at=self.state["confirmed_at"].get(name), now=now)
 
     def _delivery_scope(self, actor):
@@ -819,14 +1006,19 @@ class FixtureRun:
         pending = queue[after:after + page_limit()]
         if any(type(name) is not str or name not in self.state["accepted"] for name in pending):
             raise ValueError("reconcile")
-        if not all(self.active_assignment(actor, name) for name in pending):
-            raise PermissionError("forbidden")
-        entries = []
-        for position, name in enumerate(pending, start=after + 1):
-            self._recipient_stream(actor, name)
-            payload = json.loads(canonical(self.state["accepted"][name]))
-            kind = "message" if "type" in payload else "receipt"
-            entries.append(_delivery(payload, position, event_id=name, kind=kind))
+        try:
+            if not all(self.active_assignment(actor, name) for name in pending):
+                raise PermissionError("forbidden")
+            entries = []
+            for position, name in enumerate(pending, start=after + 1):
+                self._recipient_stream(actor, name)
+                event = self._retained_event(name)
+                kind = "message" if "type" in event else "receipt"
+                if kind == "receipt":
+                    self._receipt_provenance(actor, name, event)
+                entries.append(_delivery(json.loads(canonical(event)), position, event_id=name, kind=kind))
+        except ValueError:
+            raise ValueError("reconcile") from None
         return scope, after, page_prefix(entries, after=after, scope=scope)
 
     def save_cursor(self, actor):
@@ -855,9 +1047,9 @@ class FixtureRun:
         return "current_cursor"
 
     def deliver(self, actor, name, raw=None):
-        if not self.active_assignment(actor, name):
-            return "forbidden"
         try:
+            if not self.active_assignment(actor, name):
+                return "forbidden"
             queue, _ = self._recipient_stream(actor, name)
             scope, after, entries = self.page(actor)
         except PermissionError:
@@ -889,13 +1081,16 @@ class FixtureRun:
             return "empty"
         try:
             self._confirmation_history(name)
+            # The page already verified the retained bytes and receipt provenance.
+            event = self.state["accepted"][name]
+            status = self._application_status(actor, name, event)
+            if status == "reconcile":
+                return status
+            problem = None
+            if status == "unapplied" or "type" in event:
+                problem = self._parent_status(actor, event)
         except ValueError:
             return "reconcile"
-        status = self._applied_status(actor, name)
-        if status == "reconcile":
-            return status
-        event = self.state["accepted"][name]
-        problem = self._parent_status(actor, event)
         if problem is not None:
             return problem
         if status == "applied":
@@ -911,8 +1106,11 @@ class FixtureRun:
         return "linked" if event["parent"] is not None else "inserted"
 
     def confirm(self, actor, name, now, raw=None):
-        if not self.active_assignment(actor, name):
-            return "forbidden"
+        try:
+            if not self.active_assignment(actor, name):
+                return "forbidden"
+        except ValueError:
+            return "reconcile"
         scope = self._delivery_scope(actor)
         if raw is not None:
             try:
@@ -929,8 +1127,11 @@ class FixtureRun:
         suffix = queue[position:through]
         if any(type(pending) is not str or pending not in self.state["accepted"] for pending in suffix):
             return "reconcile"
-        if not all(self.active_assignment(actor, pending) for pending in suffix):
-            return "forbidden"
+        try:
+            if not all(self.active_assignment(actor, pending) for pending in suffix):
+                return "forbidden"
+        except ValueError:
+            return "reconcile"
         if raw is None:
             record = decode_confirmation(canonical({"v": 1, "scope": scope, "through": through}))
         try:
@@ -950,15 +1151,15 @@ class FixtureRun:
         for pending in queue[position:requested]:
             if type(pending) is not str or pending not in self.state["accepted"]:
                 return "reconcile"
-            if not self.active_assignment(actor, pending):
-                return "gap"
-            status = self._applied_status(actor, pending)
-            if status == "reconcile":
-                return status
-            event = self.state["accepted"][pending]
-            if status == "unapplied" or self._parent_status(actor, event) is not None:
-                return "gap"
             try:
+                if not self.active_assignment(actor, pending):
+                    return "gap"
+                status = self._applied_status(actor, pending)
+                if status == "reconcile":
+                    return status
+                event = self.state["accepted"][pending]
+                if status == "unapplied" or ("type" in event and self._parent_status(actor, event) is not None):
+                    return "gap"
                 history, confirmed_at = self._confirmation_history(pending)
             except ValueError:
                 return "reconcile"
@@ -978,60 +1179,160 @@ class FixtureRun:
                     self.state["confirmed_at"].setdefault(pending, max(history.values()))
         return result
 
+    def _recorded_receipt(self, receipt):
+        recorded = self.state.get("receipt_ids")
+        if type(recorded) is not list:
+            raise ValueError("inconsistent receipt markers")
+        identity = _receipt_identity(receipt)
+        name = self._recorded_event(["receipt", *identity])
+        if recorded.count(identity) != int(name is not None):
+            raise ValueError("inconsistent receipt marker")
+        return name
+
+    def _receipt_delivery(self, name):
+        event = self._retained_event(name)
+        actor, = self._destinations(event)
+        history, _ = self._confirmation_history(name)
+        status = self._applied_status(actor, name, confirmed=actor in history)
+        if status == "unapplied" and self._parent_status(actor, event, check_authority=False) is not None:
+            return "reconcile"
+        return status
+
     def receipt(self, actor, name):
         try:
             receipt = decode_receipt(canonical(self.receipts[name]))
         except ValueError:
             return "invalid"
+        if not self._maps("accepted"):
+            return "reconcile"
         target = receipt["event"]
         event = self.state["accepted"].get(target)
         principal = self.principal(actor)
-        binding = self._return_binding(actor, target)
-        if event is None or not _receipt_allowed(receipt, event, principal) or binding is None:
+        if not _receipt_allowed(receipt, event, principal):
             return "forbidden"
-        problem = self._parent_status(actor, receipt)
+        try:
+            binding = self._return_binding(actor, target)
+            if binding is None:
+                # Only a validated original assignment can establish withdrawal.
+                assigned = self.state["assignments"].get(actor, {}).get(target)
+                if type(assigned) is dict:
+                    return "forbidden"
+            original = self._recorded_receipt(receipt)
+            if original is not None and (
+                canonical(self.state["accepted"][original]) != canonical(receipt)
+                or self._receipt_delivery(original) == "reconcile"
+            ):
+                return "reconcile"
+            if binding is None:
+                return "forbidden"
+            if original is not None:
+                return "replay"
+            self._recipient_stream(actor, target)
+            problem = self._parent_status(actor, receipt, check_authority=False)
+        except ValueError:
+            return "reconcile"
         if problem is not None:
             return problem
-        identity = [receipt[key] for key in ("project", "event", "recipient", "action")]
-        if identity in self.state["receipt_ids"]:
-            return "replay"
         if name in self.state["accepted"]:
             return "conflict"
+        if name in self.state["origins"]:
+            return "reconcile"
         if not self._appendable([binding]):
             return "reconcile"
-        self.state["receipt_ids"].append(identity)
+        self.state["receipt_ids"].append(_receipt_identity(receipt))
         self.state["accepted"][name] = receipt
+        self.state["origins"][name] = _event_origin(receipt)
         self.enqueue(name, binding)
         return "recorded"
 
     def receipt_export(self, name):
-        if name in self.state["inbound_receipts"]:
+        inbound = self.state.get("inbound_receipts")
+        if type(inbound) is not list or name in inbound or not self._maps("accepted", "origins"):
             return "suppressed"
         event = self.state["accepted"].get(name)
-        if event is not None and "type" not in event:
-            actor, = self._destinations(event)
-            try:
-                queue, position = self._recipient_stream(actor, name)
-            except ValueError:
+        try:
+            if type(event) is not dict:
+                if name in self.state["accepted"] or name in self.state["origins"]:
+                    return "suppressed"
+                receipt = self.receipts.get(name)
+                if type(receipt) is dict:
+                    if self._recorded_receipt(receipt) is not None:
+                        return "suppressed"
+                    # A lost receipt may survive only as a gap in its return inbox.
+                    parent = receipt.get("event")
+                    if type(parent) is str and self._maps("sources"):
+                        destination = self.state["sources"].get(parent)
+                        if self._endpoint(destination) and not self._appendable([{"destination": destination}]):
+                            return "suppressed"
+            elif "type" not in event:
+                if self._receipt_delivery(name) != "unapplied":
+                    return "suppressed"
+            elif not self._origin_agrees(name, event):
                 return "suppressed"
-            confirmed = queue.index(name) < position
-            if self._applied_status(actor, name, confirmed=confirmed) != "unapplied":
-                return "suppressed"
+        except ValueError:
+            return "suppressed"
         return "local"
 
     def pending(self, name):
-        accepted = self.state["accepted"]
-        done = {accepted[key]["recipient"] for key in self.state["applied"].get(name, [])
-                if accepted[key]["action"] == "DONE"}
-        return [recipient for recipient in accepted[name]["to"] if recipient not in done]
+        try:
+            task = decode_envelope(canonical(self._retained_event(name)))
+            if not self._maps("applied") or type(self.state.get("receipt_ids")) is not list:
+                raise ValueError("reconcile")
+            effects = self.state["applied"].get(name, [])
+            if type(effects) is not list or any(type(effect) is not str for effect in effects):
+                raise ValueError("reconcile")
+
+            # Either the original identity or the retained copy can identify a
+            # receipt whose effect was lost. Limit this read to the current task.
+            receipts = set(effects)
+            for key, origin in self.state["origins"].items():
+                identity = origin.get("identity") if type(origin) is dict else None
+                if type(identity) is list and identity[:1] == ["receipt"] and identity[2:3] == [name]:
+                    receipts.add(key)
+            receipts.update(key for key, event in self.state["accepted"].items()
+                            if type(event) is dict and "type" not in event and event.get("event") == name)
+
+            done, known = set(), []
+            for key in receipts:
+                receipt = decode_receipt(canonical(self._retained_event(key)))
+                if receipt["event"] != name:
+                    raise ValueError("reconcile")
+                status = self._receipt_delivery(key)
+                if status == "reconcile":
+                    raise ValueError("reconcile")
+                known.append(_receipt_identity(receipt))
+                if status == "applied" and receipt["action"] == "DONE":
+                    done.add(receipt["recipient"])
+            if any(type(marker) is list and marker[1:2] == [name] and marker not in known
+                   for marker in self.state["receipt_ids"]):
+                raise ValueError("reconcile")
+        except ValueError:
+            raise ValueError("reconcile") from None
+        return [recipient for recipient in task["to"] if recipient not in done]
 
     def retention(self, name, now):
-        return self._retry(name, self.state["accepted"][name], now)
+        original = self.state["accepted"].get(name) if self._maps("accepted") else None
+        return self._retry(name, original, now)
 
 
 def _receipt_allowed(receipt, event, principal):
     return (principal == (receipt["project"], receipt["recipient"])
-            and event["project"] == receipt["project"] and receipt["recipient"] in event["to"])
+            and type(event) is dict and event.get("project") == receipt["project"]
+            and type(event.get("to")) is list and receipt["recipient"] in event["to"])
+
+
+def _receipt_identity(receipt):
+    return [receipt.get(field) for field in ("project", "event", "recipient", "action")]
+
+
+def _event_identity(event):
+    if "type" in event:
+        return ["message", *(event.get(field) for field in ("project", "sender", "request_id"))]
+    return ["receipt", *_receipt_identity(event)]
+
+
+def _event_origin(event):
+    return {"identity": _event_identity(event), "digest": hashlib.sha256(canonical(event)).hexdigest()}
 
 
 def _authority_checks(fixture, messages, observed):

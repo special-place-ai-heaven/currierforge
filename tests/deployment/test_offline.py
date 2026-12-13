@@ -1729,11 +1729,689 @@ class ContractTests(unittest.TestCase):
         self.assertNotIn("PEER", run.state["queues"])
 
         run, first, _, _, _ = self.admission_after_restore("receipt", "rolled_back")
-        self.corrupt_recipient_queue(run, "LEAD", first, "missing", None)
         before = wire(run.state)
         self.assertEqual((run.receipt("BUILDER", first), wire(run.state) == before), ("replay", True))
+        self.corrupt_recipient_queue(run, "LEAD", first, "missing", None)
+        before = wire(run.state)
+        self.assertEqual((run.receipt("BUILDER", first), wire(run.state) == before), ("reconcile", True))
         run.receipts[first] = dict(run.receipts[first], action="ACK")
         self.assertEqual((run.receipt("BUILDER", first), wire(run.state) == before), ("conflict", True))
+
+
+    def check_recovery_without_writes(self, run, action, expected=("reconcile",)):
+        before = wire(run.state)
+        try:
+            result = action()
+        except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+            after = wire(run.state)
+            error.add_note(f"state_changed={after != before}\nbefore={before!r}\nafter={after!r}")
+            raise
+        after = wire(run.state)
+        self.assertTrue(result in expected and after == before,
+                        f"expected {expected!r} with unchanged state, got {result!r} "
+                        f"state_changed={after != before}\nbefore={before!r}\nafter={after!r}")
+
+    def test_missing_request_binding_never_creates_a_second_event(self):
+        for confirmed in (False, True):
+            for restored in (False, True):
+                for candidate, change, allowed in (
+                    ("task", {}, ("reconcile", "replay")),
+                    ("alias", {}, ("reconcile", "replay")),
+                    ("alias", {"body_b64": "eA=="}, ("reconcile", "conflict")),
+                ):
+                    with self.subTest(confirmed=confirmed, restored=restored, candidate=candidate,
+                                      changed=bool(change)):
+                        run = self.new_run()
+                        self.assertEqual(run.queue("LEAD", "task"), "queued")
+                        if confirmed:
+                            self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                            self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                        key = wire([self.task[name] for name in ("project", "sender", "request_id")]).decode()
+                        self.assertEqual(run.state["requests"].pop(key), "task")
+                        if restored:
+                            self.assertEqual(run.restart(), "restored")
+                        run.messages[candidate] = dict(self.task, **change)
+                        self.check_recovery_without_writes(
+                            run, lambda: run.queue("LEAD", candidate, now=20), allowed,
+                        )
+
+    def test_retry_reconciles_invalid_retained_request_references(self):
+        for damage in ("dangling", "wrong_event", "null_event", "missing_audience", "null_audience"):
+            with self.subTest(damage=damage):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "task"), "queued")
+                self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+                key = wire([self.task[name] for name in ("project", "sender", "request_id")]).decode()
+                if damage == "wrong_event":
+                    run.state["requests"][key] = "next_task"
+                elif damage == "dangling":
+                    del run.state["accepted"]["task"]
+                elif damage == "null_event":
+                    run.state["accepted"]["task"] = None
+                elif damage == "missing_audience":
+                    del run.state["accepted"]["task"]["to"]
+                else:
+                    run.state["accepted"]["task"]["to"] = None
+                self.assertEqual(run.restart(), "restored")
+                self.check_recovery_without_writes(run, lambda: run.queue("LEAD", "task", now=20))
+
+    def test_recovery_reconciles_malformed_local_and_application_records(self):
+        for operation in ("apply", "confirm", "confirmation_replay"):
+            for field in ("local", "applied_deliveries"):
+                with self.subTest(operation=operation, field=field):
+                    run = self.new_run()
+                    self.assertEqual(run.queue("LEAD", "task"), "queued")
+                    self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                    if operation == "confirmation_replay":
+                        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                    self.assertEqual(run.reset_generation("BUILDER"), "reset")
+                    run.state[field]["BUILDER"] = None
+                    self.assertEqual(run.restart(), "restored")
+                    action = (lambda: run.deliver("BUILDER", "task")) if operation == "apply" else (
+                        lambda: self.recovery_confirm(run, "BUILDER", "task", 20, raw=True)
+                    )
+                    self.check_recovery_without_writes(run, action)
+
+    def test_receipt_recovery_reconciles_missing_or_malformed_retained_source(self):
+        for operation in ("apply", "confirm", "confirmation_replay"):
+            for missing in (False, True):
+                with self.subTest(operation=operation, missing=missing):
+                    run, actor, _, applied, _ = self.recovery_head("done")
+                    self.assertEqual(run.deliver(actor, "done"), applied)
+                    if operation == "confirmation_replay":
+                        self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                    self.assertEqual(run.reset_generation(actor), "reset")
+                    scope, _, _ = run.page(actor)
+                    through = run.state["assignments"][actor]["done"]["position"]
+                    raw = wire({"v": 1, "scope": scope, "through": through})
+                    if missing:
+                        del run.state["sources"]["multi_task"]
+                    else:
+                        run.state["sources"]["multi_task"] = None
+                    self.assertEqual(run.restart(), "restored")
+                    action = (lambda: run.deliver(actor, "done")) if operation == "apply" else (
+                        lambda: run.confirm(actor, "done", 20, raw=raw)
+                    )
+                    self.check_recovery_without_writes(run, action)
+
+    def test_queue_reconciles_invalid_write_containers_without_partial_state(self):
+        for field in ("accepted", "assignments", "confirmed", "events", "local", "queues",
+                      "requests", "sender_local", "sources"):
+            with self.subTest(field=field):
+                run = self.new_run()
+                if field == "sender_local":
+                    run.state["local"]["LEAD"] = None
+                else:
+                    run.state[field] = None
+                self.assertEqual(run.restart(), "restored")
+                self.check_recovery_without_writes(run, lambda: run.queue("LEAD", "multi_task"))
+
+    def test_distinct_send_after_request_binding_loss_keeps_original_delivery(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        key = wire([self.task[name] for name in ("project", "sender", "request_id")]).decode()
+        self.assertEqual(run.state["requests"].pop(key), "task")
+        self.assertEqual(run.restart(), "restored")
+        original = wire(run.state["accepted"]["task"])
+        self.assertEqual(run.queue("LEAD", "next_task", now=20), "queued")
+        self.assertEqual(wire(run.state["accepted"]["task"]), original)
+        self.assertEqual(run.state["confirmed_at"], {"task": 10})
+        self.assertEqual(run.state["queues"]["BUILDER"], ["task", "next_task"])
+        assigned = run.state["assignments"]["BUILDER"]
+        self.assertEqual([assigned[name]["position"] for name in ("task", "next_task")], [1, 2])
+
+
+    def test_missing_request_binding_with_two_retained_matches_requires_reconciliation(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+        original = run.state["accepted"]["task"]
+        run.state["accepted"]["next_task"] = deepcopy(original)
+        run.state["local"]["LEAD"]["next_task"]["digest"] = hashlib.sha256(wire(original)).hexdigest()
+        run.state["requests"].clear()
+        run.messages["alias"] = deepcopy(original)
+        self.assertEqual(run.restart(), "restored")
+        self.check_recovery_without_writes(run, lambda: run.queue("LEAD", "alias", now=20))
+
+
+    def test_inconsistent_retained_request_does_not_admit_same_request_again(self):
+        for confirmed in (False, True):
+            for candidate in ("task", "alias"):
+                with self.subTest(confirmed=confirmed, candidate=candidate):
+                    run = self.new_run()
+                    original = deepcopy(run.messages["task"])
+                    self.assertEqual(run.queue("LEAD", "task"), "queued")
+                    if confirmed:
+                        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                    key = wire([original[name] for name in ("project", "sender", "request_id")]).decode()
+                    self.assertEqual(run.state["requests"].pop(key), "task")
+                    retained = run.state["accepted"]["task"]
+                    retained["request_id"] = "damaged-retained-key"
+                    self.assertEqual(run.restart(), "restored")
+                    digest = run.state["local"]["LEAD"]["task"]["digest"]
+                    self.assertEqual(digest, hashlib.sha256(wire(original)).hexdigest())
+                    self.assertNotEqual(digest, hashlib.sha256(wire(run.state["accepted"]["task"])).hexdigest())
+                    run.messages[candidate] = original
+                    self.check_recovery_without_writes(run, lambda: run.queue("LEAD", candidate, now=20))
+
+    def test_inconsistent_retained_request_leaves_other_destination_available(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        key = wire([self.task[name] for name in ("project", "sender", "request_id")]).decode()
+        self.assertEqual(run.state["requests"].pop(key), "task")
+        run.state["accepted"]["task"]["request_id"] = "damaged-retained-key"
+        self.assertEqual(run.restart(), "restored")
+        original = wire(run.state["accepted"]["task"])
+        builder = wire(run.state["assignments"]["BUILDER"])
+        run.messages["other_destination"] = dict(run.messages["next_task"], to=["PEER"])
+
+        self.assertEqual(run.queue("LEAD", "other_destination", now=20), "queued")
+        self.assertEqual(run.state["queues"], {"BUILDER": ["task"], "PEER": ["other_destination"]})
+        self.assertEqual(run.state["assignments"]["PEER"]["other_destination"]["position"], 1)
+        self.assertEqual(wire(run.state["assignments"]["BUILDER"]), builder)
+        self.assertEqual(wire(run.state["accepted"]["task"]), original)
+
+    def test_recorded_done_retry_requires_intact_accepted_receipt(self):
+        for phase in ("recorded", "applied", "confirmed"):
+            for evidence in ("intact", "missing", "contradictory"):
+                with self.subTest(phase=phase, evidence=evidence):
+                    run, actor, _, applied, _ = self.recovery_head("done")
+                    if phase in ("applied", "confirmed"):
+                        self.assertEqual(run.deliver(actor, "done"), applied)
+                    if phase == "confirmed":
+                        self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                    if evidence == "missing":
+                        del run.state["accepted"]["done"]
+                    elif evidence == "contradictory":
+                        run.state["accepted"]["done"]["action"] = "ACK"
+                    self.assertEqual(run.restart(), "restored")
+                    if evidence == "missing":
+                        self.check_recovery_without_writes(
+                            run, lambda: run.receipt_export("done"), ("suppressed",),
+                        )
+                    expected = ("replay",) if evidence == "intact" else ("reconcile",)
+                    self.check_recovery_without_writes(run, lambda: run.receipt("BUILDER", "done"), expected)
+
+
+    def test_used_request_key_cannot_be_redirected_after_restore(self):
+        for confirmed in (False, True):
+            for name in ("task", "alias"):
+                with self.subTest(confirmed=confirmed, name=name):
+                    run = self.new_run()
+                    original = deepcopy(run.messages["task"])
+                    self.assertEqual(run.queue("LEAD", "task"), "queued")
+                    if confirmed:
+                        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                    key = wire([original[field] for field in ("project", "sender", "request_id")]).decode()
+                    self.assertEqual(run.state["requests"].pop(key), "task")
+                    run.state["accepted"]["task"]["request_id"] = "different-retained-key"
+                    self.assertEqual(run.restart(), "restored")
+                    digest = run.state["local"]["LEAD"]["task"]["digest"]
+                    self.assertEqual(digest, hashlib.sha256(wire(original)).hexdigest())
+
+                    run.messages[name] = dict(original, to=["PEER"])
+                    self.check_recovery_without_writes(run, lambda: run.queue("LEAD", name, now=20))
+
+    def test_recipient_evidence_holds_request_when_sender_copy_is_missing(self):
+        for confirmed in (False, True):
+            for name in ("task", "alias"):
+                with self.subTest(confirmed=confirmed, name=name):
+                    run = self.new_run()
+                    original = deepcopy(run.messages["task"])
+                    self.assertEqual(run.queue("LEAD", "task"), "queued")
+                    self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                    if confirmed:
+                        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                    key = wire([original[field] for field in ("project", "sender", "request_id")]).decode()
+                    self.assertEqual(run.state["requests"].pop(key), "task")
+                    run.state["accepted"]["task"]["request_id"] = "different-retained-key"
+                    del run.state["local"]["LEAD"]["task"]
+                    self.assertEqual(run.restart(), "restored")
+                    replica = run.state["local"]["BUILDER"]["task"]
+                    self.assertEqual(replica["digest"], hashlib.sha256(wire(original)).hexdigest())
+
+                    run.messages[name] = original
+                    self.check_recovery_without_writes(run, lambda: run.queue("LEAD", name, now=20))
+
+    def test_intact_request_key_still_replays_conflicts_and_expires_after_restore(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        original = deepcopy(run.messages["task"])
+        key = wire([original[field] for field in ("project", "sender", "request_id")]).decode()
+        self.assertEqual(run.state["requests"].pop(key), "task")
+        self.assertEqual(run.restart(), "restored")
+        for changed, now, result in (
+            (True, 20, "conflict"),
+            (False, 10 + RETENTION_SECONDS, "replay"),
+            (False, 11 + RETENTION_SECONDS, "stale"),
+        ):
+            with self.subTest(changed=changed, now=now):
+                run.messages["alias"] = dict(original, to=["PEER"]) if changed else original
+                self.check_recovery_without_writes(
+                    run, lambda: run.queue("LEAD", "alias", now=now), (result,),
+                )
+
+    def recorded_done_at_phase(self, phase):
+        run, actor, _, applied, _ = self.recovery_head("done")
+        if phase in ("applied", "confirmed"):
+            self.assertEqual(run.deliver(actor, "done"), applied)
+        if phase == "confirmed":
+            self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+        run.receipts["alias"] = deepcopy(run.receipts["done"])
+        return run, actor
+
+    def test_recorded_done_retry_holds_when_marker_or_accepted_event_id_is_lost(self):
+        for phase in ("recorded", "applied", "confirmed"):
+            for damage in ("intact", "missing_marker", "moved_accepted"):
+                run, _ = self.recorded_done_at_phase(phase)
+                if damage == "missing_marker":
+                    receipt = run.receipts["done"]
+                    marker = [receipt[field] for field in ("project", "event", "recipient", "action")]
+                    run.state["receipt_ids"].remove(marker)
+                elif damage == "moved_accepted":
+                    run.state["accepted"]["unassigned"] = run.state["accepted"].pop("done")
+                self.assertEqual(run.restart(), "restored")
+                expected = ("replay",) if damage == "intact" else ("reconcile",)
+                with self.subTest(phase=phase, damage=damage, operation="export"):
+                    export = "local" if phase == "recorded" and damage == "intact" else "suppressed"
+                    self.check_recovery_without_writes(run, lambda: run.receipt_export("done"), (export,))
+                for name in ("done", "alias"):
+                    with self.subTest(phase=phase, damage=damage, operation=name):
+                        restored = wire(run.state)
+                        try:
+                            self.check_recovery_without_writes(run, lambda: run.receipt("BUILDER", name), expected)
+                        finally:
+                            run.state = json.loads(restored)
+
+    def test_recorded_done_retry_holds_on_inconsistent_delivery_evidence(self):
+        for phase, damage in (
+            ("recorded", "missing_assignment"),
+            ("recorded", "contradictory_assignment"),
+            ("recorded", "missing_queue_entry"),
+            ("recorded", "duplicate_queue_entry"),
+            ("applied", "missing_applied_entry"),
+            ("applied", "duplicate_applied_entry"),
+            ("confirmed", "contradictory_local_digest"),
+        ):
+            run, actor = self.recorded_done_at_phase(phase)
+            if damage == "missing_assignment":
+                del run.state["assignments"][actor]["done"]
+            elif damage == "contradictory_assignment":
+                run.state["assignments"][actor]["done"]["position"] += 1
+            elif damage == "missing_queue_entry":
+                run.state["queues"][actor].remove("done")
+            elif damage == "duplicate_queue_entry":
+                run.state["queues"][actor].append("done")
+            elif damage == "missing_applied_entry":
+                run.state["applied_deliveries"][actor].remove("done")
+            elif damage == "duplicate_applied_entry":
+                run.state["applied_deliveries"][actor].append("done")
+            elif damage == "contradictory_local_digest":
+                run.state["local"][actor]["done"]["digest"] = "0" * 64
+            self.assertEqual(run.restart(), "restored")
+            with self.subTest(damage=damage, operation="export"):
+                self.check_recovery_without_writes(run, lambda: run.receipt_export("done"), ("suppressed",))
+            with self.subTest(damage=damage, operation="alias"):
+                self.check_recovery_without_writes(run, lambda: run.receipt("BUILDER", "alias"))
+
+
+    def check_recovery_read_reconciles(self, run, action):
+        before = wire(run.state)
+        try:
+            with self.assertRaisesRegex(ValueError, "^reconcile$"):
+                action()
+        finally:
+            self.assertEqual(wire(run.state), before)
+
+    def test_altered_message_cannot_be_paged_applied_or_confirmed(self):
+        for phase, operation in (
+            ("queued", "page"), ("applied", "page"),
+            ("queued", "deliver"), ("applied", "deliver"), ("confirmed", "deliver"),
+            ("applied", "confirm"), ("confirmed", "confirm"),
+            ("altered_delivery", "deliver"), ("altered_delivery", "confirm"),
+        ):
+            with self.subTest(phase=phase, operation=operation):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "task"), "queued")
+                if phase != "queued":
+                    self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+                if phase == "confirmed":
+                    self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+                run.state["accepted"]["task"]["body_b64"] = "eA=="
+                self.assertNotEqual(run.state["origins"]["task"]["digest"],
+                                    hashlib.sha256(wire(run.state["accepted"]["task"])).hexdigest())
+                if phase == "altered_delivery":
+                    # Simulate recipient evidence already written from the altered payload.
+                    run.state["local"]["BUILDER"]["task"]["digest"] = hashlib.sha256(
+                        wire(run.state["accepted"]["task"])
+                    ).hexdigest()
+                self.assertEqual(run.restart(), "restored")
+
+                if operation == "page":
+                    self.check_recovery_read_reconciles(run, lambda: run.page("BUILDER"))
+                elif operation == "deliver":
+                    self.check_recovery_without_writes(run, lambda: run.deliver("BUILDER", "task"))
+                else:
+                    self.check_recovery_without_writes(run, lambda: run.confirm("BUILDER", "task", 20))
+
+    def test_missing_origin_cannot_replay_message_confirmation(self):
+        run = self.new_run()
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        scope, _, _ = run.page("BUILDER")
+        confirmation = wire({"v": 1, "scope": scope, "through": 1})
+        self.assertEqual(run.restart(), "restored")
+        for raw in (None, confirmation):
+            with self.subTest(origin="intact", raw=raw is not None):
+                self.check_recovery_without_writes(
+                    run, lambda: run.confirm("BUILDER", "task", 20, raw=raw), ("replay",),
+                )
+        del run.state["origins"]["task"]
+        self.assertEqual(run.restart(), "restored")
+        for raw in (None, confirmation):
+            with self.subTest(origin="missing", raw=raw is not None):
+                self.check_recovery_without_writes(
+                    run, lambda: run.confirm("BUILDER", "task", 20, raw=raw),
+                )
+
+    def test_altered_receipt_cannot_be_paged_applied_or_confirmed(self):
+        for phase, operation in (
+            ("recorded", "page"), ("applied", "page"),
+            ("recorded", "deliver"), ("applied", "deliver"), ("confirmed", "deliver"),
+            ("applied", "confirm"), ("confirmed", "confirm"),
+        ):
+            with self.subTest(phase=phase, operation=operation):
+                run, actor = self.recorded_done_at_phase(phase)
+                run.state["accepted"]["done"]["action"] = "ACK"
+                self.assertEqual(run.restart(), "restored")
+                if operation == "page":
+                    self.check_recovery_read_reconciles(run, lambda: run.page(actor))
+                elif operation == "deliver":
+                    self.check_recovery_without_writes(run, lambda: run.deliver(actor, "done"))
+                else:
+                    self.check_recovery_without_writes(run, lambda: run.confirm(actor, "done", 20))
+
+    def test_altered_ack_cannot_report_fanout_completion(self):
+        for confirm_ack in (False, True):
+            with self.subTest(confirm_ack=confirm_ack):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                for actor in ("BUILDER", "PEER"):
+                    self.assertEqual(run.deliver(actor, "multi_task"), "inserted")
+                self.assertEqual(run.receipt("PEER", "peer_done"), "recorded")
+                self.assertEqual(run.deliver("LEAD", "peer_done"), "receipt_applied")
+                self.assertEqual(run.confirm("LEAD", "peer_done", 10), "confirmed")
+                self.assertEqual(run.receipt("BUILDER", "ack"), "recorded")
+                self.assertEqual(run.deliver("LEAD", "ack"), "receipt_applied")
+                if confirm_ack:
+                    self.assertEqual(run.confirm("LEAD", "ack", 11), "confirmed")
+                before = wire(run.state)
+                self.assertEqual(run.pending("multi_task"), ["BUILDER"])
+                self.assertEqual(wire(run.state), before)
+                run.state["accepted"]["ack"]["action"] = "DONE"
+                self.assertEqual(run.restart(), "restored")
+
+                self.check_recovery_read_reconciles(run, lambda: run.pending("multi_task"))
+
+    def test_unrelated_damage_keeps_valid_fanout_completion_and_replays(self):
+        run = self.new_run()
+        run.messages["unrelated"] = dict(run.messages["task"], to=["PEER"])
+        self.assertEqual(run.queue("LEAD", "unrelated"), "queued")
+        self.assertEqual(run.deliver("PEER", "unrelated"), "inserted")
+        self.assertEqual(run.confirm("PEER", "unrelated", 5), "confirmed")
+        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+        for actor in ("BUILDER", "PEER"):
+            self.assertEqual(run.deliver(actor, "multi_task"), "inserted")
+        run.state["accepted"]["unrelated"]["body_b64"] = "eA=="
+        self.assertEqual(run.restart(), "restored")
+        before = wire(run.state)
+        self.assertEqual(run.pending("multi_task"), ["BUILDER", "PEER"])
+        self.assertEqual(wire(run.state), before)
+        for actor, name, pending in (("BUILDER", "done", ["PEER"]), ("PEER", "peer_done", [])):
+            with self.subTest(actor=actor):
+                self.assertEqual(run.receipt(actor, name), "recorded")
+                self.assertEqual(run.deliver("LEAD", name), "receipt_applied")
+                self.assertEqual(run.confirm("LEAD", name, 10), "confirmed")
+                self.check_recovery_without_writes(run, lambda: run.receipt(actor, name), ("replay",))
+                self.check_recovery_without_writes(run, lambda: run.confirm("LEAD", name, 20), ("replay",))
+                before = wire(run.state)
+                self.assertEqual(run.pending("multi_task"), pending)
+                self.assertEqual(wire(run.state), before)
+
+
+    def damage_restored_receipt_assignment(self, run, name, fault, *, local):
+        if fault == "parent assignment":
+            del run.state["assignments"]["BUILDER"]["multi_task"]
+        else:
+            run.state["local"].setdefault("PEER", {})[name] = dict(local)
+        self.assertEqual(run.restart(), "restored")
+
+    def test_receipt_delivery_requires_original_assignment_and_unique_local_copy(self):
+        for name in ("done", "ack"):
+            for fault in ("parent assignment", "foreign local copy"):
+                for phase in ("before apply", "after apply", "after confirm"):
+                    for raw in (False, True):
+                        with self.subTest(name=name, fault=fault, phase=phase, raw=raw):
+                            run = self.new_run()
+                            self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                            self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                            self.assertEqual(run.receipt("BUILDER", name), "recorded")
+                            scope, after, entries = run.page("LEAD")
+                            self.assertEqual([entry["event_id"] for entry in entries], [name])
+                            response = wire(frame(entries, after=after, scope=scope)) if raw else None
+                            confirmation = wire({"v": 1, "scope": scope, "through": 1}) if raw else None
+                            if phase != "before apply":
+                                self.assertEqual(run.deliver("LEAD", name), "receipt_applied")
+                            if phase == "after confirm":
+                                self.assertEqual(run.confirm("LEAD", name, 10), "confirmed")
+                            self.damage_restored_receipt_assignment(
+                                run, name, fault, local=run._local_record("LEAD", name),
+                            )
+                            if phase == "before apply":
+                                action = lambda: run.deliver("LEAD", name, raw=response)
+                            else:
+                                action = lambda: run.confirm("LEAD", name, 20, raw=confirmation)
+                            self.check_recovery_without_writes(run, action)
+
+    def test_damaged_receipt_assignment_holds_dependent_reads_and_replay(self):
+        for fault in ("parent assignment", "foreign local copy"):
+            for name in ("done", "ack"):
+                for operation in ("page", "pending", "export", "receipt replay"):
+                    with self.subTest(fault=fault, name=name, operation=operation):
+                        run = self.new_run()
+                        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                        self.assertEqual(run.receipt("BUILDER", name), "recorded")
+                        self.damage_restored_receipt_assignment(
+                            run, name, fault, local=run._local_record("LEAD", name),
+                        )
+                        if operation == "page":
+                            self.check_recovery_read_reconciles(run, lambda: run.page("LEAD"))
+                        elif operation == "pending":
+                            self.check_recovery_read_reconciles(run, lambda: run.pending("multi_task"))
+                        elif operation == "export":
+                            self.check_recovery_without_writes(run, lambda: run.receipt_export(name),
+                                                               ("suppressed",))
+                        else:
+                            self.check_recovery_without_writes(run, lambda: run.receipt("BUILDER", name))
+
+    def test_cumulative_confirmation_holds_damaged_receipt_but_accepts_intact_prefix(self):
+        for fault in ("parent assignment", "foreign local copy"):
+            for operation in ("intact prefix", "advance", "replay", "apply successor"):
+                for raw in (False, True):
+                    with self.subTest(fault=fault, operation=operation, raw=raw):
+                        run, actor, successor, applied, _ = self.recovery_head("done")
+                        scope, after, entries = run.page(actor)
+                        response = wire(frame(entries, after=after, scope=scope))
+                        self.assertEqual(run.deliver(actor, "done"), applied)
+                        if operation in ("replay", "apply successor"):
+                            self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                            scope, after, entries = run.page(actor)
+                            response = wire(frame(entries, after=after, scope=scope))
+                        if operation == "replay":
+                            self.assertEqual(run.deliver(actor, successor), applied)
+                            self.assertEqual(run.confirm(actor, successor, 11), "confirmed")
+                        elif operation == "advance":
+                            # Leave the first receipt applied but roll its position back,
+                            # so the attempt covers both it and the newly applied successor.
+                            self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                            self.assertEqual(run.deliver(actor, successor), applied)
+                            run.state["confirmed"][actor] = 1
+                        if operation == "intact prefix":
+                            run.state["confirmed"][actor] = 0
+                        self.damage_restored_receipt_assignment(
+                            run, "done", fault, local=run.state["local"][actor]["done"],
+                        )
+                        if operation == "apply successor":
+                            action = lambda: run.deliver(actor, successor, raw=response if raw else None)
+                        else:
+                            event, through = ("answer", 1) if operation == "intact prefix" else (successor, 3)
+                            record = wire({"v": 1, "scope": scope, "through": through}) if raw else None
+                            action = lambda: run.confirm(actor, event, 20, raw=record)
+                        if operation == "intact prefix":
+                            expected = deepcopy(run.state)
+                            expected["confirmed"][actor] = 1
+                            self.assertEqual(action(), "confirmed")
+                            self.assertEqual(wire(run.state), wire(expected))
+                        else:
+                            self.check_recovery_without_writes(run, action)
+
+    def test_intact_receipt_assignment_recovers_intent_and_preserves_fanout(self):
+        for raw in (False, True):
+            with self.subTest(raw=raw):
+                run = self.new_run()
+                self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                for actor in ("BUILDER", "PEER"):
+                    self.assertEqual(run.deliver(actor, "multi_task"), "inserted")
+                    self.assertEqual(run.confirm(actor, "multi_task", 5), "confirmed")
+                self.assertEqual(run.receipt("BUILDER", "ack"), "recorded")
+                self.assertEqual(run.receipt("BUILDER", "done"), "recorded")
+                self.assertEqual(run.receipt("PEER", "peer_done"), "recorded")
+                run.state["inbound_receipts"].append("ack")
+                self.assertEqual(run.restart(), "restored")
+                for index, (sender, name, pending) in enumerate((
+                    ("BUILDER", "ack", ["BUILDER", "PEER"]),
+                    ("BUILDER", "done", ["PEER"]),
+                    ("PEER", "peer_done", []),
+                ), start=1):
+                    scope, after, entries = run.page("LEAD")
+                    response = wire(frame(entries, after=after, scope=scope)) if raw else None
+                    record = wire({"v": 1, "scope": scope, "through": index}) if raw else None
+                    self.assertEqual(run.deliver("LEAD", name, raw=response), "receipt_applied")
+                    self.check_recovery_without_writes(
+                        run, lambda: run.deliver("LEAD", name, raw=response), ("replay",),
+                    )
+                    self.assertEqual(run.confirm("LEAD", name, 10 + index, raw=record), "confirmed")
+                    self.check_recovery_without_writes(run, lambda: run.pending("multi_task"), (pending,))
+                    self.check_recovery_without_writes(run, lambda: run.receipt(sender, name), ("replay",))
+                    self.check_recovery_without_writes(
+                        run, lambda: run.confirm("LEAD", name, 20, raw=record), ("replay",),
+                    )
+                self.assertEqual(run.state["inbound_receipts"], ["ack", "done", "peer_done"])
+                self.assertEqual(run.state["applied"]["multi_task"], ["ack", "done", "peer_done"])
+                run.state["confirmed"]["LEAD"] = 2
+                self.assertEqual(run.restart(), "restored")
+                self.assertEqual(run.confirm("LEAD", "peer_done", 25, raw=record), "confirmed")
+                self.assertEqual(run.state["delivery_confirmations"]["peer_done"], {"LEAD": 13})
+                self.check_recovery_without_writes(run, lambda: run.pending("multi_task"), ([],))
+
+    def test_receipt_confirmation_requires_complete_applied_evidence(self):
+        for fault in ("original local mapping", "receipt identity", "delivery proof", "effect"):
+            with self.subTest(fault=fault):
+                run, actor, _, applied, _ = self.recovery_head("done")
+                self.assertEqual(run.deliver(actor, "done"), applied)
+                scope, _, _ = run.page(actor)
+                confirmation = wire({"v": 1, "scope": scope, "through": 2})
+                if fault == "original local mapping":
+                    self.assertEqual(run.confirm(actor, "done", 10), "confirmed")
+                    del run.state["local"][actor]["multi_task"]
+                elif fault == "receipt identity":
+                    run.state["receipt_ids"].clear()
+                elif fault == "delivery proof":
+                    run.state["applied_deliveries"][actor].remove("done")
+                else:
+                    run.state["applied"]["multi_task"].remove("done")
+                self.assertEqual(run.restart(), "restored")
+                self.check_recovery_without_writes(
+                    run, lambda: run.confirm(actor, "done", 20, raw=confirmation),
+                )
+
+    def test_receipt_assignment_fault_does_not_hold_unrelated_traffic(self):
+        for fault in ("parent assignment", "foreign local copy"):
+            with self.subTest(fault=fault):
+                run = self.new_run()
+                run.messages["multi_task"] = dict(run.messages["multi_task"], to=["BUILDER"])
+                self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                self.assertEqual(run.receipt("BUILDER", "done"), "recorded")
+                self.damage_restored_receipt_assignment(
+                    run, "done", fault, local=run._local_record("LEAD", "done"),
+                )
+                run.messages["unrelated"] = dict(run.messages["next_task"], to=["PEER"])
+                self.assertEqual(run.queue("LEAD", "unrelated"), "queued")
+                self.assertEqual(run.deliver("PEER", "unrelated"), "inserted")
+                self.assertEqual(run.confirm("PEER", "unrelated", 20), "confirmed")
+
+
+    def test_receipt_denial_is_uniform_across_restored_receipt_history(self):
+        for name in ("ack", "done"):
+            for history in ("none", "intact", "marker-lost"):
+                for revoked in (False, True):
+                    with self.subTest(name=name, history=history, revoked=revoked):
+                        run = self.new_run()
+                        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                        receipt = run.receipts[name]
+                        identity = [receipt[field] for field in ("project", "event", "recipient", "action")]
+                        if history != "none":
+                            self.assertEqual(run.receipt("BUILDER", name), "recorded")
+                        if history == "marker-lost":
+                            run.state["receipt_ids"].remove(identity)
+                        if revoked:
+                            run.routes["edges"]["A"].remove(["LEAD", "BUILDER", "TASK"])
+                        self.assertEqual(run.restart(), "restored")
+                        self.assertIsNotNone(run.principal("BUILDER"))
+                        self.assertIs(run.active_assignment("BUILDER", "multi_task"), not revoked)
+
+                        before = wire(run.state)
+                        expected = deepcopy(run.state)
+                        if revoked:
+                            result = "forbidden"
+                        elif history == "intact":
+                            result = "replay"
+                        elif history == "marker-lost":
+                            result = "reconcile"
+                        else:
+                            result = "recorded"
+                            parent = expected["assignments"]["BUILDER"]["multi_task"]
+                            queue = expected["queues"].setdefault("LEAD", [])
+                            queue.append(name)
+                            expected["assignments"].setdefault("LEAD", {})[name] = {
+                                "event": name,
+                                "position": len(queue),
+                                "source": parent["destination"],
+                                "destination": parent["source"],
+                                "revision": parent["revision"],
+                                "edge": parent["edge"],
+                            }
+                            expected["accepted"][name] = receipt
+                            expected["receipt_ids"].append(identity)
+                            expected["origins"][name] = {
+                                "identity": ["receipt", *identity],
+                                "digest": hashlib.sha256(wire(receipt)).hexdigest(),
+                            }
+                        actual = run.receipt("BUILDER", name)
+                        after = wire(run.state)
+                        self.assertEqual(after, wire(expected))
+                        self.assertEqual(actual, result,
+                                         f"got {actual!r}, expected {result!r}, state_changed={after != before}")
 
 
 if __name__ == "__main__":
