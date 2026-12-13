@@ -1222,5 +1222,172 @@ class ContractTests(unittest.TestCase):
                                   run.state["confirmed_at"]), (2, local, {"task": 10, "next_task": 20}))
 
 
+    def confirmation_stream(self, kind):
+        if kind == "task":
+            run, actor, successor, _, _ = self.recovery_head(kind)
+            run.messages["third_task"] = dict(run.messages[successor], request_id="task-3")
+            self.assertEqual(run.queue("LEAD", "third_task"), "queued")
+            return run, actor, ("task", successor, "third_task"), ("inserted",) * 3
+        run = self.queued_returns()
+        self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+        self.assertEqual(run.receipt("PEER", "peer_done"), "recorded")
+        return run, "LEAD", ("answer", "done", "peer_done"), ("linked", "receipt_applied", "receipt_applied")
+
+    def cover_before_history_damage(self, kind, operation, position):
+        run, actor, names, outcomes = self.confirmation_stream(kind)
+        for index in range(position):
+            self.assertEqual(run.deliver(actor, names[index]), outcomes[index])
+            self.assertEqual(run.confirm(actor, names[index], 10 + index), "confirmed")
+        successor = names[position]
+        if operation != "apply":
+            self.assertEqual(run.deliver(actor, successor), outcomes[position])
+        if operation == "replay":
+            self.assertEqual(run.confirm(actor, successor, 10 + position), "confirmed")
+        self.assertEqual(run.restart(), "restored")
+        self.assertEqual(run.reset_generation(actor), "reset")
+        self.assertEqual(run.page(actor)[1], position + (operation == "replay"))
+        return run, actor, names, successor
+
+    def check_history_denial(self, run, actor, successor, operation, raw):
+        self.assertEqual(run.restart(), "restored")
+        scope, position, entries = run.page(actor)
+        before = wire(run.state)
+        if operation == "apply":
+            self.assertEqual(entries[0]["event_id"], successor)
+            response = wire(frame(entries, after=position, scope=scope)) if raw else None
+            result = run.deliver(actor, successor, raw=response)
+        else:
+            result = self.recovery_confirm(run, actor, successor, 20, raw=raw)
+        self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+
+    def test_confirmed_message_history_damage_holds_apply_advance_and_replay(self):
+        for kind, damaged, position in (
+            ("task", 0, 1), ("task", 0, 2), ("task", 1, 2), ("return", 0, 1), ("return", 0, 2),
+        ):
+            for operation in ("apply", "advance", "replay"):
+                for raw in (False, True):
+                    for damage in ("recipient_missing", "final_missing", "both_missing", "final_wrong",
+                                   "unexpected_recipient", "recipient_bool", "recipient_null",
+                                   "final_bool", "final_null", "ledger_null"):
+                        with self.subTest(kind=kind, damaged=damaged, position=position,
+                                          operation=operation, raw=raw, damage=damage):
+                            run, actor, names, successor = self.cover_before_history_damage(kind, operation, position)
+                            event = names[damaged]
+                            histories = run.state["delivery_confirmations"]
+                            history = histories[event]
+                            final = run.state["confirmed_at"]
+                            self.assertEqual((history, final[event]), ({actor: 10 + damaged}, 10 + damaged))
+                            if damage in ("recipient_missing", "both_missing"):
+                                del history[actor]
+                            if damage in ("final_missing", "both_missing"):
+                                del final[event]
+                            if damage == "final_wrong":
+                                final[event] = 12 + damaged
+                            if damage == "unexpected_recipient":
+                                history["PEER"] = 10 + damaged
+                            if damage == "recipient_bool":
+                                history[actor] = True
+                            if damage == "recipient_null":
+                                history[actor] = None
+                            if damage == "final_bool":
+                                final[event] = True
+                            if damage == "final_null":
+                                final[event] = None
+                            if damage == "ledger_null":
+                                histories[event] = None
+                            self.check_history_denial(run, actor, successor, operation, raw)
+
+    def test_confirmed_receipt_history_requires_recipient_time_and_no_final_time(self):
+        for operation in ("apply", "advance", "replay"):
+            for raw in (False, True):
+                for damage in ("missing_recipient", "impossible_final"):
+                    with self.subTest(operation=operation, raw=raw, damage=damage):
+                        run, actor, names, successor = self.cover_before_history_damage("return", operation, 2)
+                        event = names[1]
+                        self.assertEqual(event, "done")
+                        self.assertEqual(run.state["delivery_confirmations"][event], {actor: 11})
+                        self.assertNotIn(event, run.state["confirmed_at"])
+                        if damage == "missing_recipient":
+                            del run.state["delivery_confirmations"][event][actor]
+                        else:
+                            run.state["confirmed_at"][event] = 11
+                        self.check_history_denial(run, actor, successor, operation, raw)
+
+    def test_cumulative_confirmation_replay_checks_earlier_local_and_application_evidence(self):
+        for kind, damaged, field in (
+            ("task", 0, "mapping"), ("task", 1, "mapping"), ("return", 0, "mapping"),
+            ("return", 0, "referenced_parent"), ("return", 1, "application"),
+            ("return", 1, "receipt_provenance"), ("return", 1, "receipt_effect"),
+        ):
+            for raw in (False, True):
+                with self.subTest(kind=kind, damaged=damaged, field=field, raw=raw):
+                    run, actor, names, successor = self.cover_before_history_damage(kind, "replay", 2)
+                    event = names[damaged]
+                    if field == "mapping":
+                        del run.state["local"][actor][event]
+                    elif field == "referenced_parent":
+                        del run.state["local"][actor]["task"]
+                    elif field == "application":
+                        run.state["applied_deliveries"][actor].remove(event)
+                    elif field == "receipt_provenance":
+                        run.state["inbound_receipts"].remove(event)
+                    else:
+                        run.state["applied"]["multi_task"].remove(event)
+                    self.check_history_denial(run, actor, successor, "replay", raw)
+
+    def test_successor_confirmation_clock_covers_every_recipient_and_earlier_event(self):
+        for operation in ("advance", "replay"):
+            for raw in (False, True):
+                for now in (None, False, -1, 14, 15):
+                    with self.subTest(operation=operation, raw=raw, now=now):
+                        run = self.new_run()
+                        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                        self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+                        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                        self.assertEqual(run.confirm("BUILDER", "multi_task", 8), "confirmed")
+                        self.assertNotIn("multi_task", run.state["confirmed_at"])
+                        self.assertEqual(run.deliver("BUILDER", "next_task"), "inserted")
+                        if operation == "replay":
+                            self.assertEqual(run.confirm("BUILDER", "next_task", 10), "confirmed")
+                        self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+                        self.assertEqual(run.confirm("PEER", "multi_task", 15), "confirmed")
+                        self.assertEqual(run.state["delivery_confirmations"]["multi_task"],
+                                         {"BUILDER": 8, "PEER": 15})
+                        self.assertEqual(run.state["confirmed_at"]["multi_task"], 15)
+                        self.assertEqual(run.restart(), "restored")
+                        self.assertEqual(run.reset_generation("BUILDER"), "reset")
+                        before = wire(run.state)
+                        result = self.recovery_confirm(run, "BUILDER", "next_task", now, raw=raw)
+                        if now != 15:
+                            self.assertEqual((result, wire(run.state) == before), ("reconcile", True))
+                        elif operation == "replay":
+                            self.assertEqual((result, wire(run.state) == before), ("replay", True))
+                        else:
+                            self.assertEqual((result, run.state["confirmed_at"]),
+                                             ("confirmed", {"multi_task": 15, "next_task": 15}))
+
+    def test_successor_apply_without_a_clock_accepts_partial_and_complete_history(self):
+        for final in (False, True):
+            for raw in (False, True):
+                with self.subTest(final=final, raw=raw):
+                    run = self.new_run()
+                    self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+                    self.assertEqual(run.queue("LEAD", "next_task"), "queued")
+                    self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+                    self.assertEqual(run.confirm("BUILDER", "multi_task", 10), "confirmed")
+                    if final:
+                        self.assertEqual(run.deliver("PEER", "multi_task"), "inserted")
+                        self.assertEqual(run.confirm("PEER", "multi_task", 1_000_000_000), "confirmed")
+                    self.assertEqual(run.restart(), "restored")
+                    self.assertEqual(run.reset_generation("BUILDER"), "reset")
+                    scope, position, entries = run.page("BUILDER")
+                    response = wire(frame(entries, after=position, scope=scope)) if raw else None
+                    history = wire(run.state["delivery_confirmations"])
+                    final_times = wire(run.state["confirmed_at"])
+                    self.assertEqual(run.deliver("BUILDER", "next_task", raw=response), "inserted")
+                    self.assertEqual((wire(run.state["delivery_confirmations"]),
+                                      wire(run.state["confirmed_at"])), (history, final_times))
+
+
 if __name__ == "__main__":
     unittest.main()

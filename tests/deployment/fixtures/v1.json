@@ -187,6 +187,16 @@
       [-1,{"history":"intact","original_key":true,"mapping":true,"rolled_back":false},"reconcile"]
     ]
   },
+  "covered_history": {
+    "prefixes": [["task",0,"task"],["task",1,"task"],["answer",0,"answer"],["answer",1,"done"],["done",0,"done"]],
+    "damage": {
+      "task": [["recipient"],["history"],["final"],["both"],["final",12],["unexpected",10],["recipient",true],["recipient",null],["recipient","10"],["final",true],["final",null],["mapping"]],
+      "answer": [["recipient"],["final"],["both"],["mapping"],["parent"]],
+      "done": [["recipient"],["history"],["recipient",true],["recipient",null],["final",10],["final",null],["mapping"],["parent"],["effect"],["provenance"]]
+    },
+    "denials": ["reconcile","reconcile","reconcile","reconcile"],
+    "invalid_clocks": [9,null,true,"10",10.5,-1]
+  },
   "restoration": {
     "deliveries": [
       ["task","inserted","next_task","inserted"],

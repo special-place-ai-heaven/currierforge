@@ -659,37 +659,44 @@ class FixtureRun:
         # One inbound intent can survive the first attempt before any effect.
         return "reconcile" if intents > 1 else "unapplied"
 
-    def _confirmed_prefix_intact(self, actor, names):
-        return all(
-            self._applied_status(actor, name, confirmed=True) == "applied"
-            and self._parent_status(actor, self.state["accepted"][name], check_authority=False) is None
-            for name in names
-        )
+    def _confirmed_prefix_time(self, actor, names):
+        latest = 0
+        for name in names:
+            event = self.state["accepted"][name]
+            if (self._applied_status(actor, name, confirmed=True) != "applied"
+                    or self._parent_status(actor, event, check_authority=False) is not None):
+                raise ValueError("inconsistent confirmed delivery")
+            _, confirmed_at = self._confirmation_history(name)
+            latest = max(latest, confirmed_at)
+        return latest
 
-    def _confirmation_history(self, name, now):
+    def _confirmation_history(self, name):
         event = self.state["accepted"][name]
         message = "type" in event
         recipients = event["to"] if message else [self.state["sources"][event["event"]][2]]
         ledger = self.state["delivery_confirmations"]
         history = ledger.get(name, {})
-        if (type(now) is not int or now < 0 or type(history) is not dict
-                or any(actor not in recipients or type(at) is not int or not 0 <= at <= now
+        if (type(history) is not dict or (name in ledger and not history)
+                or any(actor not in recipients or type(at) is not int or at < 0
                        for actor, at in history.items())
                 or any(actor not in history and name in self.state["queues"][actor][
                     :self.state["confirmed"].get(actor, 0)] for actor in recipients)):
             raise ValueError("inconsistent delivery confirmation")
+        latest = max(history.values(), default=0)
         final = self.state["confirmed_at"]
         if message and len(history) == len(recipients):
-            if type(final.get(name)) is not int or final[name] != max(history.values()):
+            if type(final.get(name)) is not int or final[name] != latest:
                 raise ValueError("inconsistent final confirmation")
         elif name in final:
             raise ValueError("inconsistent final confirmation")
-        return history
+        return history, latest
 
     def _retry(self, name, candidate, now):
         try:
-            self._confirmation_history(name, now)
+            _, latest = self._confirmation_history(name)
         except ValueError:
+            return "reconcile"
+        if type(now) is not int or now < latest:
             return "reconcile"
         event = self.state["accepted"][name]
         return retry_result(event, candidate, confirmed_at=self.state["confirmed_at"].get(name), now=now)
@@ -756,15 +763,22 @@ class FixtureRun:
             return "invalid"
         next_name = entries[0]["event_id"] if entries else None
         confirmed = self.state["queues"].get(actor, [])[:after]
+        if name != next_name and name not in confirmed:
+            return "gap"
+        try:
+            covered = confirmed if name == next_name else confirmed[:confirmed.index(name) + 1]
+            self._confirmed_prefix_time(actor, covered)
+        except ValueError:
+            return "reconcile"
         if name != next_name:
-            if name in confirmed and not self._confirmed_prefix_intact(actor, [name]):
-                return "reconcile"
             return "gap"
         if next_name is None:
             empty = json.loads(page_bytes([], after=after, scope=scope))
             require(cursor_position(empty["cursor"], scope=scope) == after, "empty_cursor")
             return "empty"
-        if not self._confirmed_prefix_intact(actor, confirmed):
+        try:
+            self._confirmation_history(name)
+        except ValueError:
             return "reconcile"
         status = self._applied_status(actor, name)
         if status == "reconcile":
@@ -809,27 +823,33 @@ class FixtureRun:
             return "invalid"
         if result not in ("confirmed", "replay"):
             return result
-        if result == "confirmed" and not self._confirmed_prefix_intact(actor, queue[:position]):
-            return "reconcile"
-        # A retry checks the requested position. An advance validates the whole
-        # new prefix before it changes the watermark or writes any times.
+        # Both forms cover the confirmed prefix up to the requested position.
+        # An advance also validates the new suffix before any writes.
         requested = record["through"]
+        try:
+            latest = self._confirmed_prefix_time(actor, queue[:min(position, requested)])
+        except ValueError:
+            return "reconcile"
         histories = {}
-        for pending in queue[min(position, requested - 1):requested]:
+        for pending in queue[position:requested]:
             if not self.active_assignment(actor, pending):
                 return "gap"
-            status = self._applied_status(actor, pending, confirmed=result == "replay")
+            status = self._applied_status(actor, pending)
             if status == "reconcile":
                 return status
             event = self.state["accepted"][pending]
             if status == "unapplied" or self._parent_status(actor, event) is not None:
                 return "gap"
             try:
-                histories[pending] = self._confirmation_history(pending, now)
+                history, confirmed_at = self._confirmation_history(pending)
             except ValueError:
                 return "reconcile"
+            histories[pending] = history
+            latest = max(latest, confirmed_at)
         if requested != through:
             return "invalid"
+        if type(now) is not int or now < latest:
+            return "reconcile"
         if result == "confirmed":
             self.state["confirmed"][actor] = through
             for pending, history in histories.items():
@@ -1336,6 +1356,7 @@ def _restoration_checks(fixture, messages, observed):
     observed["delivery_recovery"] = {"records": records, "receipts": receipts,
                                      "cumulative": cumulative, "successors": successors}
     _restored_confirmation_checks(fresh, restore, frame, vectors, observed)
+    _covered_history_checks(fresh, ready, restore, frame, fixture["covered_history"], observed)
 
 
 def _restored_confirmation_checks(fresh, restore, frame, vectors, observed):
@@ -1410,6 +1431,99 @@ def _restored_confirmation_checks(fresh, restore, frame, vectors, observed):
     retained["cumulative"] = run.state["confirmed_at"]
     require(retained["cumulative"] == vectors["cumulative_times"], "restore_time_cumulative_exact")
     observed["confirmation_recovery"] = retained
+
+
+def _covered_history_checks(fresh, ready, restore, frame, vectors, observed):
+    def stream(name):
+        run, actor = ready(name)
+        if name == "task":
+            third = {**run.messages["task"], "request_id": "third-history"}
+            run.messages = {**run.messages, "third_task": third}
+            result = run.queue("LEAD", "third_task")
+            require(result == "queued", "history_third_task")
+        elif name == "answer":
+            require(run.deliver("PEER", "multi_task") == "inserted"
+                    and run.receipt("PEER", "peer_done") == "recorded", "history_third_return")
+        else:
+            require(run.receipt("BUILDER", "ack") == "recorded", "history_third_receipt")
+        return run, actor, run.state["queues"][actor]
+
+    def damage(run, actor, name, field, value):
+        state = run.state
+        ledger, final, local = state["delivery_confirmations"], state["confirmed_at"], state["local"][actor]
+        event = state["accepted"][name]
+        if field == "both":
+            del ledger[name]
+            del final[name]
+        elif field == "effect":
+            state["applied"][event["event"]].remove(name)
+        elif field == "provenance":
+            state["inbound_receipts"].remove(name)
+        else:
+            records = {
+                "recipient": (ledger[name], actor),
+                "unexpected": (ledger[name], "UNEXPECTED"),
+                "history": (ledger, name),
+                "final": (final, name),
+                "mapping": (local, name),
+                "parent": (local, event.get("parent", event.get("event"))),
+            }
+            table, key = records[field]
+            if value:
+                table[key] = value[0]
+            else:
+                del table[key]
+
+    checks = {}
+    for starter, index, kind in vectors["prefixes"]:
+        count = 0
+        for field, *value in vectors["damage"][kind]:
+            for phase in ("apply", "advance", "replay"):
+                run, actor, queue = stream(starter)
+                for position, event in enumerate(queue[:2], 1):
+                    require(run.deliver(actor, event) in ("inserted", "linked", "receipt_applied")
+                            and run.confirm(actor, event, position * 10) == "confirmed", "history_prefix")
+                if phase != "apply":
+                    require(run.deliver(actor, queue[2]) in ("inserted", "linked", "receipt_applied"),
+                            "history_successor_apply")
+                if phase == "replay":
+                    require(run.confirm(actor, queue[2], 30) == "confirmed", "history_successor_confirm")
+                restore(run, actor)
+                damage(run, actor, queue[index], field, value)
+                before = canonical(run.state)
+                scope, after, entries = run.page(actor)
+                raw_page = page_bytes(entries, after=after, scope=scope)
+                actual = [run.deliver(actor, queue[2]), run.deliver(actor, queue[2], raw_page),
+                          run.confirm(actor, queue[2], 40), run.confirm(actor, queue[2], 40, frame(run, actor, 3))]
+                require(actual == vectors["denials"] and canonical(run.state) == before,
+                        "history_covered_damage")
+                if index == 1:
+                    require(run.confirm(actor, queue[0], 40) == "replay"
+                            and run.confirm(actor, queue[0], 40, frame(run, actor, 1)) == "replay"
+                            and canonical(run.state) == before, "history_earlier_intact_prefix")
+                count += 1
+        checks[f"{starter}/{index + 1}"] = count
+
+    run = fresh()
+    require(run.queue("LEAD", "multi_task") == "queued" and run.queue("LEAD", "next_task") == "queued"
+            and run.deliver("BUILDER", "multi_task") == "inserted"
+            and run.confirm("BUILDER", "multi_task", 8) == "confirmed"
+            and "multi_task" not in run.state["confirmed_at"]
+            and run.deliver("PEER", "multi_task") == "inserted"
+            and run.confirm("PEER", "multi_task", 10) == "confirmed", "history_fanout_setup")
+    actor = "BUILDER"
+    restore(run, actor)
+    require(run.deliver(actor, "next_task") == "inserted", "history_apply_without_clock")
+    before = canonical(run.state)
+    for now in vectors["invalid_clocks"]:
+        require(run.confirm(actor, "next_task", now) == "reconcile"
+                and run.confirm(actor, "next_task", now, frame(run, actor, 2)) == "reconcile"
+                and canonical(run.state) == before, "history_covered_clock")
+    require(run.confirm(actor, "next_task", 10, frame(run, actor, 2)) == "confirmed"
+            and run.confirm(actor, "next_task", 10) == "replay"
+            and run.state["confirmed_at"] == {"multi_task": 10, "next_task": 10}, "history_equal_clock")
+    observed["covered_history"] = {"damage_checks": checks, "clocks": vectors["invalid_clocks"],
+                                   "equal_time": run.state["confirmed_at"]}
 
 
 def _simulated_flow(fixture, messages, observed):
