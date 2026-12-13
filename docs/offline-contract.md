@@ -1,0 +1,182 @@
+# Offline handoff and version 1 message fixtures
+
+Use one synthetic task to check two different claims. **A0 runs the real local CLI** against two disposable stores. **A1 checks a proposed exchange format** and simulates failures with fixed inputs. A passing A1 describes how a future client and relay must behave. It gives no evidence of network delivery, authentication, durable remote storage or notifications.
+
+## Run from the repository root
+
+Use Python 3.11 or newer with SQLite and a writable private local temporary directory. No installation, accounts, shared folder, message history or network connection is required. Leave the two stores separate. The scenario supplies its own store paths to the CLI. A1 includes the local A0 checks.
+
+### Windows PowerShell
+
+```powershell
+python -B -m tests.deployment.scenario A0
+python -B -m tests.deployment.scenario A1
+python -B -m unittest -v tests.deployment.test_offline
+```
+
+### Debian
+
+```bash
+python3 -B -m tests.deployment.scenario A0
+python3 -B -m tests.deployment.scenario A1
+python3 -B -m unittest -v tests.deployment.test_offline
+```
+
+Each scenario writes one JSON result. Check the process exit code as well as the status. The following examples show only selected fields. The `real` and `simulated` sections keep observations from the local CLI separate from fixture expectations.
+
+| Exit | Example fields | Meaning |
+| --- | --- | --- |
+| 0 | `{"case":"A1","status":"pass"}` | All requested checks completed. |
+| 1 | `{"case":"A1","status":"fail","error":"page_byte_limit"}` | A behavior differed from the contract. |
+| 2 | `{"case":"A1","status":"invalid","error":"invalid_setup"}` | The invocation or setup was invalid. Check the case, checkout, interpreter and temporary storage. |
+
+Keep reports free of message text, local paths and generated IDs. Compare logical identities and exact bytes inside the run. Each new database can assign different IDs.
+
+## A0 · Local evidence
+
+Post the task with a request key and a UTF-8 body file. The body includes non-ASCII text, CRLF, a literal `===` separator and a final LF. Read open work across all hours, inspect an inbox page with a limit of one and fetch the visible event. Compare the raw framed body without decoding line endings or stripping trailing whitespace. An identical retry must keep the original ID. Check both stores using local-only controls so that silently sharing one database fails the scenario.
+
+See the [local CLI reference](wiki/CLI-reference.md) for snapshot, paging and receipt behavior. The [deployment proposal](deployment-plan.md#delivery-contract) describes the future network boundary.
+
+## A1 · Proposed message contract
+
+Use the [portable vectors](../tests/deployment/fixtures/v1.json) as data. The JSON file is a container for examples. Measure the encoded object inside it, excluding indentation and any newline added by a file editor.
+
+Encode a message as one compact UTF-8 JSON object, with keys sorted in ascending order, no insignificant whitespace, no ASCII escaping of ordinary Unicode and no trailing newline. Preserve array order. Reject duplicate, unknown and missing fields, invalid UTF-8 and noncanonical encodings. For the Python reference use `json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")`. Check the input against that encoding after validating field types.
+
+These rules cover this fixed schema only. All field names are ASCII. Use unsigned decimal integers without leading zeros. Escape double quotes and backslashes, leave forward slashes literal and reject control characters in headers. Reject a byte-order mark before a JSON object. Preserve a leading byte-order mark *inside the decoded body* as content. Never normalize Unicode. For example, precomposed `é` and `e` followed by U+0301 are different bytes, including in a retry.
+
+| Field | Rule |
+| --- | --- |
+| `v` | Integer 1. Reject other versions and booleans. |
+| `project`, `sender`, `request_id` | These three values identify a request. Different projects may reuse the same sender and key. |
+| `to` | Ordered, nonempty list of named recipients. Reject duplicate, broadcast, unknown or ambiguous destinations. |
+| `type`, `thread`, `priority`, `status` | TASK, QUESTION or ANSWER. Use a nonempty thread, `normal` or `high` priority and `OPEN` status. |
+| `parent` | Null for a new TASK or direct QUESTION. An ANSWER refers to the original event in the same project. |
+| `body_b64` | Standard padded base64 of the original nonempty UTF-8 bytes. No line wrapping, replacement characters from decoding errors or newline conversion. |
+
+### Portable field limits
+
+Measure decoded field values in UTF-8 bytes before JSON escaping. Count the escaped form toward the complete object budget. These limits are inclusive.
+
+| Value | Bound |
+| --- | --- |
+| Project, sender, recipient and other actor labels | 1 to 64 bytes each |
+| Named recipients | 1 to 16 distinct labels |
+| Thread | 1 to 512 bytes |
+| Other IDs, including device, relay, event, delivery, parent and request | 1 to 128 bytes each when present |
+| Cursor | 1 to 1,024 ASCII bytes |
+| Generation, entry position and confirmation through position | Integers from 1 through 9,007,199,254,740,991 |
+| Starting position and empty-page cursor position | Same range with zero also allowed |
+
+The integer ceiling preserves exact positions in clients that use binary64 numbers. Never wrap a position. Stop and reconcile before exhaustion. Use nonempty single-line text for IDs and threads. Reject surrounding whitespace, control and format characters, and Unicode line and paragraph separators. Routing uses stable labels. A display name is never an address.
+
+**Local command budget.** Check the whole argument list before applying a message, including the executable, script, options and absolute paths. For both platforms use Windows quoting (`subprocess.list2cmdline`), count UTF-16 code units and include one terminating NUL. Refuse more than 8,192 units. This conservative fixture budget keeps path and quoting overhead visible even on a host with more room. Do not truncate or change a stored field. Hold an item that cannot be applied locally at the last safe position.
+
+Pass body bytes to the core through a private file with `--body-file`. Keep them out of the command line. Use dedicated local temporary directories, an explicit disposable store and a child environment limited to the required OS and temporary-directory settings. Never inherit a live bus path or credentials. The maximum-size example checks a real keyed post and raw fetch from a path containing spaces.
+
+### Trusted inputs and local compatibility
+
+The private lab assumes a trusted operator who can read message content. All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile.
+
+The fixture registration supplies the project, device and permitted actor independently of the submitted message. Compare the claimed project and sender against that registration. Check the recipient on a receipt the same way. Reject forged labels, even if an identically named actor exists in another project. These are policy examples with synthetic principals. No device credential is issued or authenticated.
+
+Use the portable subset `[A-Z][A-Z0-9_-]*` for project and agent labels. Exclude Windows device names such as `CON`, `NUL`, `COM1` and `LPT1`. Reject case aliases, whitespace, commas, path components, control characters and invisible formatting. Do not repair input by trimming or changing its case. Preserve the exact spelling of other header fields across the local CLI boundary. The local CLI and Debian adapter each allow some additional names. No local naming rule changes here.
+
+Validate the entire audience before admission. Each recipient must resolve to one allowed device. A TASK can have several recipients. A direct QUESTION has exactly one. A named ANSWER requires the exact parent event ID in the same project, a matching thread, an addressed actor and the original sender as sole destination. A local helper gains no remote permission from a delegation. A denial leaves the queue and confirmation position unchanged.
+
+**Assignment.** Resolve every recipient and commit all delivery assignments at one route revision or none. Recipients receive the original immutable envelope including the full ordered audience. An actor entitled to the message can therefore see the other named recipients. Do not include registration records or device credentials. Recheck the active device, project, actor and assignment at pull, confirmation, reply, parent lookup and receipt time, even on an existing connection. Pause on reassignment or revocation. Never silently reroute pending work. Revoke the old access and explicitly resolve, cancel or reassign those entries before resuming the affected stream. A later entry cannot bypass the stopped position.
+
+**Parent lookup.** Order predecessors first when possible. For an accepted child with no local parent, allow a separate authorized lookup of that exact original. The lookup cannot advance the delivery position. Recheck the parent route and compare its identity and immutable content. If absent or denied, hold the child and later entries for reconciliation. Never manufacture a local parent.
+
+**Route outcomes.** Check syntax before routing. Malformed input fails decoding. For valid messages, `unknown_route` means a recipient has no destination and `ambiguous_route` means it has several. Use `forbidden` for a principal, sender, project, edge or parent mismatch. The separate `route_defense` examples bypass decoding to check the policy in isolation, including the `broadcast` denial. Stop automatic retries after an identity error, a conflicting request or a stale cursor. Retry a temporary disconnection with the same request key.
+
+**Receipts.** A separate version 1 object has exactly `v`, `project`, `event`, `recipient` and `action`. Use `seen`, `ACK` or `DONE` with the original event ID. Track each action by project, original event, recipient and action. Repeating the same action has one effect. Seen and ACK leave work open. DONE closes it for that recipient alone. An answer does not imply completion. A delivery confirmation records transfer and cannot substitute for any of these actions.
+
+## Full delivery page
+
+The following example is the canonical empty first page. It carries the starting position forward. It differs from the local CLI, which emits zero bytes for an empty inbox page.
+
+```json
+{"after":0,"cursor":"WyJyMSIsIkEiLCJyaWdodCIsMSwwXQ","entries":[],"scope":{"device":"right","generation":1,"project":"A","relay_id":"r1"},"v":1}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `scope` | Permanent relay identity, project, receiving device and paging generation. Validate against the registered destination. |
+| `after` | Last contiguous position requested, initially zero. The first entry has position `after + 1`. |
+| `entries` | Ordered delivery records. Each has exactly `position`, `delivery_id`, `event_id`, `kind` and `payload`. The kind is `message` or `receipt`. |
+| `cursor` | Continuation after the last returned position, or after the unchanged starting position for an empty page. |
+
+An event has its own permanent ID. Identify each delivery by relay, project, destination device and delivery ID. The same delivery ID text can appear on another device. A generation change invalidates the cursor and preserves the delivery and event identities. A receipt is a new event whose payload names the original in `event`. An answer carries the original in `parent`. Keep these references distinct from the generated IDs in each local database. Use the permanent relay, project and event tuple for replay across a generation change.
+
+For deterministic vectors, encode the canonical array `[relay_id,project,device,generation,last_position]` in URL-safe base64 without padding. Treat the cursor as opaque. This encoding supplies no proof of authorization or integrity. Refuse a different scope or an old generation. A cursor indicates what was returned, never what was committed. Confirm only a contiguous, durably applied prefix in that scope. If positions 1 and 2 arrived but only 1 committed, confirm 1 and resume there. Never acknowledge 2 first.
+
+**Validate before applying.** Check the entire response against its actual encoded byte length, version, exact fields, requested scope and starting position. Verify count, contiguous positions, unique delivery and event identities, every payload, destination, references and the final cursor. Reject a malformed batch before local effects. A well-formed batch can still stop during apply. Recheck current authority before each effect and confirm only the committed prefix.
+
+### Confirmation and errors
+
+A cumulative confirmation has exactly `v`, `scope` and `through`. The scope matches the page. A valid example follows.
+
+```json
+{"scope":{"device":"right","generation":1,"project":"A","relay_id":"r1"},"through":1,"v":1}
+```
+
+Check field bounds, then active authority, then scope. Deny a revoked actor. Reject a stale generation or different relay, project or device. A valid repeated watermark at or below the confirmed position is a replay. An overlapping confirmation advances only the new contiguous suffix, never beyond what was issued and durably applied. Reject gaps. An empty page requires no confirmation. After a lost response, retry the same confirmation. Neither a cursor nor a client-supplied position can authorize an advance.
+
+Return only a fixed response such as `{"error":"forbidden","v":1}`. The error is one of `forbidden`, `stale`, `gap`, `conflict`, `invalid` or `reconcile`. Do not include message bodies, names, IDs, internal route reasons or clues about foreign records. Distinguish unknown and ambiguous destinations only inside the trusted checks. Return the same denial for unauthorized access regardless of record existence.
+
+## Proposed limits and boundary cases
+
+| Limit | Inclusive rule | Why this boundary |
+| --- | --- | --- |
+| One envelope | 1,048,576 bytes including metadata and base64 | Bounds a single item while leaving room for substantial text. A larger body needs a separate design. |
+| Requested page count | Default 50, integer 1 through 200 | Matches the existing local inbox count range. JSON strings, fractions and booleans are invalid even when they resemble integers. |
+| One page | 4,194,304 bytes including all framing | Caps the encoded batch independently of the count. The local CLI pages metadata only. This proposed ceiling applies to full fixture envelopes. |
+| Duplicate recognition | While any delivery is pending, then through 2,592,000 seconds after the last delivery confirmation | Covers a 30-day replay window without expiring work during disconnection. Retaining retired identities requires additional storage. |
+
+**Measure the encoded bytes.** For a body of *n* bytes, base64 takes `4 × ceil(n / 3)` bytes. The sample TASK with an empty base64 field has 170 bytes of metadata and JSON framing. With those fields unchanged, at most 786,303 source bytes fit. The empty field is for arithmetic only. Vary a legal metadata field by one ASCII byte to hit an exact ceiling and the first rejected byte, since base64 grows in steps of four.
+
+**Return a safe prefix.** Measure the complete canonical page, including scope, delivery and event IDs, positions, receipt or message payloads, the candidate cursor and every JSON delimiter. Include no trailing newline. Recompute the cursor for the last included entry, even when adding a digit changes its size. Four maximum-size envelopes exhaust the page budget before framing. Stop before the first entry that would exceed either bound. Start the next page with that entry, even if a smaller successor could fit. If even the empty frame or the first entry alone cannot fit, report an error. Returning an empty page in that case would strand pending work. Reject an invalid first entry. Check a page of exactly 4,194,304 bytes and a candidate one byte larger. A single legal envelope always fits. Even allowing twice the byte length for quote and backslash escaping, the four 128-byte IDs in the scope and entry use at most 1,024 bytes together. The 64-byte project label, 1,024-byte cursor, numbers and fixed JSON syntax keep that single entry’s framing below 4,096 bytes.
+
+**Retire keys without forgetting them.** Compare all immutable fields, including audience order and exact body bytes. While pending or in the replay window, an identical request returns its original identity. Changed content under the same key conflicts. The final confirmation time is fixed once. Neither retries nor repeated confirmations extend it.
+
+For final confirmation at UTC second `T`, identical retries at `T + 2,591,999` and `T + 2,592,000` replay. At `T + 2,592,001`, even an identical retry requires reconciliation. Never treat a retired key as a new send. Retain a permanent, project-scoped record of retired request identities after the full response expires. Keep that record, pending requests, reply mappings and in-window results in the backup and recovery policy. Restore the intervening records before accepting retries. If history is incomplete or a backup is outside the supported window, suspend automatic replay for the affected scope until reconciled. The restore vectors use the snapshot age in seconds, whether intervening history is complete, and whether state rolled back. With complete history inside the window, resume normally or replay the pending prefix after rollback. In either case, check the original identity and immutable envelope before applying any item again. A1 models these decisions with a fixed clock. Storage and recovery mechanisms belong to later work.
+
+## Recovery rules for future clients
+
+An intact store has a stable profile, store identity and history. Check all three before polling or applying. An empty inbox alone cannot establish that the expected store exists. These rules describe required outcomes. The examples simulate selected cases in memory.
+
+| Interruption | Resume rule |
+| --- | --- |
+| Sender lost the acceptance response | Keep the original outbox request and key. Recover its assigned event before materializing the sender’s local copy. Never issue a replacement request. |
+| Incoming message before local insertion | Record inbound intent, direction, identity and immutable content first. Derive a stable local request key from the permanent relay, project and event tuple. |
+| Local post committed before mapping | Replay the same keyed post against the intact store. Recover its original ID, commit the mapping and record any notification intent separately. A notification retry must never insert again. |
+| Receipt observed before mapping | Hold it durably or retain the observation position until the original is mapped. Record inbound receipt intent before applying it. Polling must recognize that intent even after a crash and must never export an imported receipt or post. |
+| Relay restored, local history intact | Reject old cursors. Compare pending events to the retained mappings, reuse the original IDs and confirm again in the new generation. |
+| Client or both sides restored | Verify the original core rows, keys, mapping and history. A keyed retry cannot reproduce a lost local ID in a replacement store. Pause for an explicit disposition of lost or changed identities. |
+
+Automatic recovery requires a snapshot at most 30 days old, intact originals and continuous independent coverage from that snapshot through the latest assignments, revocations and confirmations. A snapshot alone cannot prove a key was never used. Missing records, uncertain time or incomplete authority history require reconciliation even within 30 days. Preserve the original final-confirmation time through restore and credential rotation. Keep reply and receipt references while dependencies exist. Never evict pending or retired identities to admit new work under storage pressure. Pause admission if capacity is exhausted.
+
+## Review the simulated transitions
+
+| Event | Required observation |
+| --- | --- |
+| Disconnect with two ordered messages | Both stay pending in their original order. Local-only work stays local. |
+| Commit the first item, then lose confirmation | The original mapping survives the simulated restart. A retry reuses it. |
+| Replay the first and receive the next | One logical effect per item. A confirmation cannot jump over a missing predecessor. |
+| Return an answer and receipts | The parent resolves to the corresponding local original. A duplicate receipt cannot close a different recipient’s work. |
+| Reverse the direction with a direct QUESTION | Apply the same parent and audience rules. |
+| Reject a malformed, unauthorized, conflicting or stale request | Preserve the last safe position and all earlier accepted work. Require reconciliation for stale identity or missing history. |
+
+## Decisions before implementation
+
+- **Local transport.** The 1 MiB wire ceiling is independent of OS command-line limits. The Debian adapter also caps TASK, QUESTION and ANSWER bodies at 3,000 bytes and normalizes body files. Use the core's byte-preserving file input and raw fetch for the entire fixture range. Keep remote-sized composition and retrieval out of the adapter until its compatibility is resolved. Before exchange, verify the wire version, core schema, local adapter capabilities and sync-state version. Refuse incompatible peers before consuming work. Local-only use must remain available.
+- **Trust.** Choose how to verify devices and protect cursor integrity before accepting traffic. Fixture registration and base64 encoding cannot perform these jobs.
+- **Recovery.** Define the durable storage, backup coverage and capacity for retired keys. If restoring a snapshot would lose later confirmations or retired identities, keep replay paused until the missing state is reconciled. A rollback must not move the final confirmation forward or reopen an expired retry window.
+
+## Independent review before integration
+
+Use one clean revision for all reviews. Run the offline examples and independent tests on disposable Windows and native Debian 13 installations. Record commit, tree, interpreter, commands, exit codes, skipped cases and redacted results. Review the byte representation, replay ordering, clean setup, both directions, per-recipient completion, project isolation and denied routes. Resolve disagreements and rerun affected cases against the same candidate. Missing checks or skipped platforms stay open.
+
+This gate precedes relay and sync development. Later integration tests must repeat the scenario with real delivery and recovery. No part of this fixture enables pairing, changes the installed CLI or authorizes a deployment.

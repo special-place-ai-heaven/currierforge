@@ -1,0 +1,629 @@
+"""Independent checks for the offline A0/A1 deployment fixtures."""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE = Path(__file__).with_name("fixtures") / "v1.json"
+ENVELOPE_MAX = 1_048_576
+PAGE_MAX = 4_194_304
+RETENTION_SECONDS = 2_592_000
+MAX_POSITION = 9_007_199_254_740_991
+RIGHT_SCOPE = {"relay_id": "r1", "project": "A", "device": "right", "generation": 1}
+
+
+def wire(value):
+    """Build expected bytes without using the serializer under test."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def delivery(payload, position, *, kind="message"):
+    return {"position": position, "delivery_id": f"d{position}",
+            "event_id": f"event-{position}", "kind": kind, "payload": payload}
+
+
+def frame(entries, *, after=0, scope=RIGHT_SCOPE):
+    last = entries[-1]["position"] if entries else after
+    fields = [scope["relay_id"], scope["project"], scope["device"], scope["generation"], last]
+    cursor = base64.urlsafe_b64encode(wire(fields)).rstrip(b"=").decode("ascii")
+    return {"v": 1, "scope": scope, "after": after, "entries": entries, "cursor": cursor}
+
+
+def child_env(scratch, store):
+    env = {"BUS_DIR": str(store), "TMPDIR": str(scratch), "TMP": str(scratch),
+           "TEMP": str(scratch)}
+    if os.name == "nt":
+        env["SystemRoot"] = os.environ["SystemRoot"]
+    return env
+
+
+class ScenarioTests(unittest.TestCase):
+    def scenario(self, case, *, optimized=False):
+        with tempfile.TemporaryDirectory() as scratch:
+            # Any inherited-store access would be a test failure on disposable data.
+            private = Path(scratch) / "private root"
+            private.mkdir()
+            store = private / "inherited store"
+            store.mkdir()
+            marker = store / "sentinel"
+            marker.write_bytes(b"untouched")
+            opts = ["-O"] if optimized else []
+            proc = subprocess.run(
+                [sys.executable, "-B", *opts, "-m", "tests.deployment.scenario", case],
+                cwd=ROOT, env=child_env(private, store),
+                check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.assertEqual(list(store.iterdir()), [marker])
+            self.assertEqual(marker.read_bytes(), b"untouched")
+            self.assertNotIn(str(store).encode(), proc.stdout + proc.stderr)
+        return proc
+
+    def result(self, proc, code):
+        self.assertEqual(proc.returncode, code, proc.stderr or proc.stdout[:300])
+        if code == 0:
+            self.assertEqual(proc.stderr, b"")
+        self.assertNotRegex(
+            proc.stdout + proc.stderr,
+            rb'MSG-\d{4}-|Traceback|[A-Za-z]:\\\\|"/(?:tmp|home|var|mnt)/',
+        )
+        result = json.loads(proc.stdout)
+        self.assertIsInstance(result, dict)
+        self.assertIsInstance(result["real"], dict)
+        self.assertIsInstance(result["simulated"], dict)
+        return result
+
+    def test_a0_reports_local_observations_in_optimized_python(self):
+        normal = self.scenario("A0")
+        expected = self.result(normal, 0)
+        self.assertEqual((expected["case"], expected["status"]), ("A0", "pass"))
+        self.assertTrue(expected["real"])
+        self.assertEqual(expected["simulated"], {})
+        self.assertEqual(self.scenario("A0", optimized=True).stdout, normal.stdout)
+
+    def test_a1_includes_a0_and_reports_simulation_separately(self):
+        a1 = self.result(self.scenario("A1"), 0)
+        a0 = self.result(self.scenario("A0"), 0)
+        self.assertEqual((a1["case"], a1["status"]), ("A1", "pass"))
+        self.assertEqual({key: a1["real"][key] for key in a0["real"]}, a0["real"])
+        self.assertIs(a1["real"]["portable_headers_exact"], True)
+        self.assertIs(a1["real"]["debian_labels_match"], True)
+        self.assertIs(a1["real"]["max_envelope_exact"], True)
+        task = json.loads(FIXTURE.read_bytes())["task"]
+        empty_body = dict(task, request_id="max-envelope", body_b64="")
+        body_size = (ENVELOPE_MAX - len(wire(empty_body))) // 4 * 3
+        start = b"\xef\xbb\xbf" + base64.b64decode(task["body_b64"]).removesuffix(b"\n")
+        observed_body = start.ljust(body_size - 1, b"x") + b"\n"
+        self.assertEqual(a1["real"]["max_envelope_body_sha256"],
+                         hashlib.sha256(observed_body).hexdigest())
+        sim = a1["simulated"]
+        self.assertEqual(sim["retired_key_after_restore"], "stale")
+        self.assertEqual(
+            sim["authority_and_provenance"],
+            {"atomic_fanout": "forbidden", "revoked": ["forbidden"] * 4,
+             "reassigned": ["forbidden"] * 4,
+             "cross_project": ["forbidden"] * 4, "wrong_actor": ["forbidden"] * 4,
+             "revoked_predecessor": ["forbidden"] * 3, "denied_page_tail": ["forbidden"] * 2,
+             "missing_parent": ["missing_parent", "gap", 0],
+             "forbidden_parent": ["forbidden", "gap", 0],
+             "receipt_intent": ["local", "suppressed", "receipt_applied", "suppressed"]},
+        )
+        intact = {"history": "intact", "original_key": True, "mapping": True, "rolled_back": False}
+        for age, evidence, verdict in (
+            (RETENTION_SECONDS, intact, "resume"),
+            (RETENTION_SECONDS - 1, dict(intact, history="incomplete"), "reconcile"),
+            (RETENTION_SECONDS - 1, dict(intact, history="revoked"), "reconcile"),
+            (RETENTION_SECONDS - 1, dict(intact, original_key=False), "reconcile"),
+            (RETENTION_SECONDS - 1, dict(intact, mapping=False), "reconcile"),
+            (RETENTION_SECONDS - 1, dict(intact, rolled_back=True), "replay_pending"),
+            (RETENTION_SECONDS + 1, dict(intact, rolled_back=True), "reconcile"),
+        ):
+            self.assertIn([age, evidence, verdict], sim["restore_boundaries"])
+        self.assertEqual(sim["state"]["pending_after_all_done"], [])
+        encoded_body = json.loads(FIXTURE.read_bytes())["task"]["body_b64"]
+        body = base64.b64decode(encoded_body)
+        self.assertNotIn(wire(body.decode("utf-8")), wire(a1))
+        self.assertNotIn(encoded_body.encode("ascii"), wire(a1))
+
+    def test_invalid_case_has_structured_failure(self):
+        result = self.result(self.scenario("A2"), 2)
+        self.assertEqual(result["status"], "invalid")
+
+
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        from tests.deployment import contract
+
+        self.contract = contract
+        self.fixture = json.loads(FIXTURE.read_bytes())
+        self.task = self.fixture["task"]
+
+    def sized_task(self, size, request_id, **metadata):
+        # A whole group contributes four base64 bytes. Pad up to three bytes in
+        # the thread, keeping all metadata well below its individual limit.
+        task = dict(self.task, request_id=request_id, body_b64="", thread="démo")
+        task.update(metadata)
+        groups, padding = divmod(size - len(wire(task)), 4)
+        start = "\ufeffcafé / cafe\u0301 / 🧪\r\n===\r\n".encode("utf-8")
+        body = start.ljust(groups * 3 - 1, b"x") + b"\n"
+        task["body_b64"] = base64.b64encode(body).decode("ascii")
+        task["thread"] += "x" * padding
+        self.assertEqual(len(wire(task)), size)
+        return task
+
+    def test_task_fixture_uses_canonical_utf8_and_preserves_exact_body(self):
+        self.assertEqual(
+            {key: value for key, value in self.task.items() if key != "body_b64"},
+            {"v": 1, "project": "A", "sender": "LEAD", "to": ["BUILDER"],
+             "type": "TASK", "thread": "demo", "priority": "normal",
+             "status": "OPEN", "parent": None, "request_id": "task-1"},
+        )
+        raw = wire(self.task)
+        self.assertEqual(self.contract.canonical(self.task), raw)
+        self.assertEqual(self.contract.decode_envelope(raw), self.task)
+        body = base64.b64decode(self.task["body_b64"], validate=True)
+        self.assertEqual(body, "Check café ☕\r\n===\r\nKeep the final LF\n".encode("utf-8"))
+        self.assertEqual(base64.b64encode(body).decode("ascii"), self.task["body_b64"])
+        value = {"z": "démo", "a": 1}
+        self.assertEqual(self.contract.canonical(value), b'{"a":1,"z":"d\xc3\xa9mo"}')
+        unicode_thread = dict(self.task, thread="démo")
+        self.assertEqual(self.contract.decode_envelope(wire(unicode_thread)), unicode_thread)
+
+    def test_decoder_rejects_invalid_wire_and_shape(self):
+        raw = wire(self.task)
+        cases = {
+            "whitespace": raw + b"\n",
+            "unsorted": b'{"v":1,' + raw[1:].removesuffix(b',"v":1}') + b'}',
+            "duplicate field": raw.replace(b'{"body_b64":', b'{"v":1,"body_b64":', 1),
+            "wrong encoding": raw.replace(b'"demo"', b'"\xff"'),
+            "escaped unicode": raw.replace(b'"demo"', b'"d\\u00e9mo"'),
+            "unknown field": wire(dict(self.task, extra="unknown")),
+            "missing field": wire({k: v for k, v in self.task.items() if k != "parent"}),
+            "unsupported version": wire(dict(self.task, v=2)),
+            "boolean version": wire(dict(self.task, v=True)),
+            "scalar audience": wire(dict(self.task, to="BUILDER")),
+            "numeric parent": wire(dict(self.task, parent=1)),
+            "empty body": wire(dict(self.task, body_b64="")),
+            "malformed base64": wire(dict(self.task, body_b64="Zg?=")),
+            "unpadded base64": wire(dict(self.task, body_b64="Zg")),
+            "nonzero padding bits": wire(dict(self.task, body_b64="Zh==")),
+            "invalid UTF-8 body bytes": wire(dict(self.task, body_b64="/w==")),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    self.contract.decode_envelope(payload)
+
+    def test_envelope_limit_counts_canonical_utf8_bytes(self):
+        for size in (ENVELOPE_MAX - 1, ENVELOPE_MAX, ENVELOPE_MAX + 1):
+            with self.subTest(size=size):
+                task = self.sized_task(size, "envelope-size")
+                raw = wire(task)
+                if size <= ENVELOPE_MAX:
+                    self.assertEqual(self.contract.decode_envelope(raw), task)
+                else:
+                    with self.assertRaises(ValueError):
+                        self.contract.decode_envelope(raw)
+
+    def test_exact_maximum_envelope_roundtrips_via_core_in_paths_with_spaces(self):
+        task = self.sized_task(ENVELOPE_MAX, "max-envelope-independent")
+        raw = wire(task)
+        self.assertEqual(self.contract.decode_envelope(raw), task)
+        body = base64.b64decode(task["body_b64"])
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "independent task"
+            root.mkdir()
+            body_file = root / "exact body.txt"
+            body_file.write_bytes(body)
+
+            def core(*args):
+                argv = [sys.executable, "-IB", str(ROOT / "currierforge.py"), *args]
+                self.contract.check_argv(argv)
+                result = subprocess.run(
+                    argv, cwd=ROOT, env=child_env(root, root / "test store"),
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            post = ("post", "--from=LEAD", "--to=BUILDER", "--type=TASK",
+                    f'--thread={task["thread"]}', f'--request-id={task["request_id"]}',
+                    "--body-file", str(body_file))
+            first = core(*post)
+            self.assertRegex(first, rb"^MSG-[^\s]+\n$")
+            self.assertEqual(core(*post), first)
+            fetched = core("fetch", first.strip().decode("ascii"), "--to=BUILDER", "--raw")
+            self.assertIn(f'THREAD: {task["thread"]}\n'.encode("utf-8"), fetched)
+            self.assertEqual(fetched.partition(b"\n---\n")[2], body + b"\n===\n")
+
+    def test_wire_rejects_nonportable_labels_headers_and_reply_shapes(self):
+        labels = ("con", "CON", "LPT1", "LEAD. ", "LEAD/OTHER", "LEAD,PEER",
+                  "@ALL", " LEAD", "LEAD\u200b", "lead")
+        for label in labels:
+            for change in ({"project": label}, {"sender": label}, {"to": [label]}):
+                with self.subTest(change=change):
+                    with self.assertRaises(ValueError):
+                        self.contract.decode_envelope(wire(dict(self.task, **change)))
+        for change in (
+            {"thread": "demo "}, {"thread": "demo\u2028next"}, {"request_id": "task\t1"},
+            {"request_id": "task\u200d1"}, {"type": "ANSWER", "parent": " task"},
+            {"type": "ANSWER"}, {"type": "QUESTION", "to": ["BUILDER", "PEER"]},
+        ):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    self.contract.decode_envelope(wire(dict(self.task, **change)))
+
+    def test_numeric_wire_bounds_and_unicode_bytes_without_normalization(self):
+        project = "P" * 64
+        sender = "S" * 64
+        audience = [f"R{i:02}" + "X" * 61 for i in range(16)]
+        thread = "🧪" * 128
+        identifier = "é" * 64
+        event = dict(self.task, project=project, sender=sender, to=audience,
+                     thread=thread, request_id=identifier, parent=identifier, type="ANSWER")
+        self.assertEqual(self.contract.decode_envelope(wire(event)), event)
+        for change in (
+            {"project": project + "X"}, {"sender": sender + "X"},
+            {"to": [audience[0] + "X"]}, {"to": [*audience, "EXTRA"]},
+            {"thread": thread + "x"}, {"request_id": identifier + "x"},
+            {"parent": identifier + "x"},
+        ):
+            with self.subTest(field=next(iter(change))):
+                with self.assertRaises(ValueError):
+                    self.contract.decode_envelope(wire(dict(event, **change)))
+
+        nfc = dict(self.task, thread="café 🧪")
+        nfd = dict(self.task, thread="cafe\u0301 🧪")
+        self.assertNotEqual(wire(nfc), wire(nfd))
+        for value in (nfc, nfd):
+            self.assertEqual(self.contract.decode_envelope(wire(value)), value)
+            with self.assertRaises(ValueError):
+                self.contract.decode_envelope(b"\xef\xbb\xbf" + wire(value))
+        self.assertEqual(
+            self.contract.retry_result(nfc, nfd, confirmed_at=None, now=0), "conflict",
+        )
+
+    def test_complete_windows_argv_limit_counts_quoting_surrogates_and_nul(self):
+        command = [r"C:\Program Files\Python\python.exe", "-IB",
+                   r"C:\private root\currierforge.py", "post", "--from=LEAD",
+                   "--to=BUILDER", '--thread=🧪 "quoted" ', "--body-file",
+                   r"C:\private root\message.txt"]
+
+        def units(argv):
+            return len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1
+
+        baseline = [*command, "--request-id="]
+        padding = "x" * (8192 - units(baseline))
+        exact = [*command, "--request-id=" + padding]
+        self.assertEqual(units(exact), 8192)
+        self.assertIsNone(self.contract.check_argv(exact))
+        self.assertIsNone(self.contract.check_argv([*command, exact[-1][:-1]]))
+        for over in (exact[-1] + "x", exact[-1][:-1] + "🧪"):
+            self.assertEqual(units([*command, over]), 8193)
+            with self.assertRaises(ValueError):
+                self.contract.check_argv([*command, over])
+
+    def test_page_limits_count_and_keep_original_order(self):
+        events = [delivery(dict(self.task, request_id=f"task-{i}"), i) for i in range(1, 202)]
+        self.assertEqual(self.contract.page_limit(), 50)
+        self.assertEqual(self.contract.page_prefix(events), events[:50])
+        self.assertEqual(self.contract.page_prefix([]), [])
+        for limit in (1, 200):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.contract.page_limit(limit), limit)
+                self.assertEqual(self.contract.page_prefix(events, limit=limit), events[:limit])
+        for bad in (0, 201, True, 1.0, "50", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    self.contract.page_limit(bad)
+                with self.assertRaises(ValueError):
+                    self.contract.page_prefix(events, limit=bad)
+
+    def test_page_limit_includes_framing_and_stops_before_first_excluded_event(self):
+        # The last entry crosses a digit boundary for both its position and cursor.
+        after = 96
+        prefix = [delivery(self.sized_task(ENVELOPE_MAX, f"page-{n}"), n)
+                  for n in range(97, 100)]
+        large = delivery(self.sized_task(ENVELOPE_MAX, "page-100"), 100)
+        excess = len(wire(frame([*prefix, large], after=after))) - PAGE_MAX
+        self.assertGreater(excess, 0)
+        last = delivery(self.sized_task(ENVELOPE_MAX - excess, "page-100"), 100)
+        exact = [*prefix, last]
+        expected_wire = wire(frame(exact, after=after))
+        self.assertEqual(len(expected_wire), PAGE_MAX)
+        self.assertEqual(self.contract.page_bytes(exact, after=after), expected_wire)
+        self.assertEqual(self.contract.page_prefix(exact, after=after), exact)
+
+        over = dict(last, payload=dict(last["payload"], thread=last["payload"]["thread"] + "x"))
+        small = delivery(self.task, 101)
+        events = [*prefix, over, small]
+        self.assertEqual(len(wire(frame(events[:4], after=after))), PAGE_MAX + 1)
+        self.assertLess(len(wire(frame([*prefix, small], after=after))), PAGE_MAX)
+        first = self.contract.page_prefix(events, after=after)
+        self.assertEqual(first, prefix)
+        following = self.contract.page_prefix(events[len(first):], after=first[-1]["position"])
+        self.assertEqual(first + following, events)
+
+    def test_full_empty_and_left_receipt_pages_match_independent_frame(self):
+        for name, vector in self.fixture["pages"].items():
+            with self.subTest(vector=name):
+                entries, after, scope = (vector[key] for key in ("entries", "after", "scope"))
+                self.assertEqual(vector, frame(entries, after=after, scope=scope))
+                self.assertEqual(self.contract.page_bytes(entries, after=after, scope=scope),
+                                 wire(vector))
+                self.assertEqual(self.contract.page_prefix(entries, after=after, scope=scope),
+                                 entries)
+        empty = self.fixture["pages"]["empty"]
+        self.assertEqual((empty["after"], empty["entries"]), (99, []))
+        receipt = self.fixture["pages"]["receipt"]
+        self.assertEqual(receipt["scope"]["device"], "left")
+        self.assertEqual(receipt["entries"][0]["kind"], "receipt")
+        self.assertEqual(receipt["entries"][0]["payload"], self.fixture["receipts"]["seen"])
+
+    def test_mixed_page_and_maximum_scope_entry_have_exact_canonical_bytes(self):
+        left = dict(RIGHT_SCOPE, device="left")
+        mixed = [delivery(self.fixture["answer"], 7),
+                 delivery(self.fixture["receipts"]["done"], 8, kind="receipt")]
+        self.assertEqual(self.contract.page_prefix(mixed, after=6, scope=left), mixed)
+        self.assertEqual(self.contract.page_bytes(mixed, after=6, scope=left),
+                         wire(frame(mixed, after=6, scope=left)))
+        scope = {"relay_id": "🧪" * 32, "project": "P" * 64,
+                 "device": "é" * 64, "generation": MAX_POSITION}
+        task = self.sized_task(ENVELOPE_MAX, "R" * 128, project=scope["project"])
+        self.assertEqual(len(wire(task)), ENVELOPE_MAX)
+        entry = dict(delivery(task, MAX_POSITION), delivery_id="D" * 128, event_id="E" * 128)
+        after = MAX_POSITION - 1
+        expected = frame([entry], after=after, scope=scope)
+        response = wire(expected)
+        self.assertLessEqual(len(response), PAGE_MAX)
+        self.assertLessEqual(len(expected["cursor"]), 1024)
+        self.assertEqual(self.contract.page_prefix([entry], after=after, scope=scope), [entry])
+        self.assertEqual(self.contract.page_bytes([entry], after=after, scope=scope), response)
+        self.assertEqual(self.contract.cursor_position(expected["cursor"], scope=scope),
+                         MAX_POSITION)
+        self.assertEqual(self.contract.page_prefix([], after=MAX_POSITION, scope=scope), [])
+        for invalid_after, invalid_scope, invalid_entry in (
+            (MAX_POSITION, scope, dict(entry, position=MAX_POSITION + 1)),
+            (MAX_POSITION + 1, scope, entry),
+            (-1, scope, entry), (False, scope, entry), (float(after), scope, entry),
+            (after, dict(scope, generation=0), entry),
+            (after, dict(scope, generation=MAX_POSITION + 1), entry),
+            (after, dict(scope, device=scope["device"] + "x"), entry),
+            (after, dict(scope, relay_id=scope["relay_id"] + "x"), entry),
+            (after, scope, dict(entry, event_id=entry["event_id"] + "x")),
+            (after, scope, dict(entry, delivery_id=entry["delivery_id"] + "x")),
+        ):
+            with self.assertRaises(ValueError):
+                self.contract.page_prefix([invalid_entry], after=invalid_after, scope=invalid_scope)
+        with self.assertRaises(ValueError):
+            self.contract.cursor_position("A" * 1025)
+
+    def test_invalid_page_entries_reject_a_gap_duplicate_or_wrong_payload(self):
+        first = delivery(self.task, 1)
+        next_entry = delivery(self.task, 2)
+        receipt = self.fixture["receipts"]["seen"]
+        for label, entries in {
+            "wrong payload type": [dict(first, payload=dict(self.task, v=True)), next_entry],
+            "oversize first": [delivery(self.sized_task(ENVELOPE_MAX + 1, "oversize"), 1)],
+            "foreign project": [dict(first, payload=dict(self.task, project="B"))],
+            "wrong first position": [next_entry],
+            "boolean position": [dict(first, position=True)],
+            "missing second position": [first, delivery(self.task, 3)],
+            "duplicate delivery": [first, dict(next_entry, delivery_id=first["delivery_id"])],
+            "duplicate event": [first, dict(next_entry, event_id=first["event_id"])],
+            "bad receipt": [delivery(dict(receipt, action="OPEN"), 1, kind="receipt")],
+            "message tagged receipt": [delivery(self.task, 1, kind="receipt")],
+        }.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    self.contract.page_prefix(entries)
+        for scope in (dict(RIGHT_SCOPE, generation=True), dict(RIGHT_SCOPE, extra="field")):
+            with self.subTest(scope=scope):
+                with self.assertRaises(ValueError):
+                    self.contract.page_prefix([first], scope=scope)
+
+    def test_cursor_binds_scope_and_reset_keeps_unconfirmed_delivery_identity(self):
+        run = self.new_run()
+        for event in ("task", "next_task"):
+            self.assertEqual(run.queue("LEAD", event), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        self.assertEqual(run.confirm("BUILDER", "next_task", 11), "gap")
+        scope, after, entries = run.page("BUILDER")
+        self.assertEqual((after, [event["event_id"] for event in entries]), (1, ["next_task"]))
+        cursor = frame(entries, after=after, scope=scope)["cursor"]
+        self.assertEqual(self.contract.cursor_position(cursor, scope=scope), 2)
+        for change in ({"relay_id": "r2"}, {"project": "B"}, {"device": "left"},
+                       {"generation": 2}):
+            with self.subTest(change=change):
+                with self.assertRaises(ValueError):
+                    self.contract.cursor_position(cursor, scope=dict(scope, **change))
+        self.assertEqual(run.save_cursor("BUILDER"), "saved")
+        self.assertEqual(run.restart(), "restored")
+        self.assertEqual(run.reset_generation("BUILDER"), "reset")
+        self.assertEqual(run.check_saved_cursor("BUILDER"), "stale_cursor")
+        reset_scope, safe_after, resumed = run.page("BUILDER")
+        self.assertEqual(reset_scope["generation"], scope["generation"] + 1)
+        self.assertEqual((safe_after, resumed), (after, entries))
+        self.assertEqual(run.deliver("BUILDER", "next_task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "next_task", 12), "confirmed")
+        self.assertEqual(run.page("BUILDER")[1:], (2, []))
+
+    def new_run(self):
+        from tests.deployment.scenario import FixtureRun
+
+        messages = {name: self.fixture[name] for name in
+                    ("task", "next_task", "multi_task", "answer")}
+        return FixtureRun(messages, self.fixture["receipts"], self.fixture["routing"])
+
+    def test_page_denies_inactive_assignment_or_different_principal_without_leaking(self):
+        run = self.new_run()
+        for event in ("task", "next_task"):
+            self.assertEqual(run.queue("LEAD", event), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.confirm("BUILDER", "task", 10), "confirmed")
+        normal_page = run.page("BUILDER")
+        self.assertEqual(normal_page[1], 1)
+        self.assertEqual([entry["payload"] for entry in normal_page[2]],
+                         [self.fixture["next_task"]])
+
+        registrations = run.state["registrations"]
+        devices = run.routes["devices"]
+        devices["A"]["PEER"] = ["right"]
+        devices["B"]["BUILDER"] = ["right"]
+        for label, registration in (
+            ("revoked", None),
+            ("reassigned", ["A", "replacement", "BUILDER"]),
+            ("different actor on original device", ["A", "right", "PEER"]),
+            ("different project on original device", ["B", "right", "BUILDER"]),
+        ):
+            with self.subTest(case=label):
+                devices["A"]["BUILDER"] = ["replacement" if label == "reassigned" else "right"]
+                if registration is None:
+                    registrations.pop("BUILDER")
+                else:
+                    registrations["BUILDER"] = registration
+                    self.assertEqual(self.contract.registered_principal(registration, run.routes),
+                                     (registration[0], registration[2]))
+                before = wire(run.state)
+                try:
+                    with self.assertRaises(PermissionError) as denial:
+                        run.page("BUILDER")
+                    self.assertIn(str(denial.exception), ("", "forbidden"))
+                finally:
+                    self.assertEqual(run.state["confirmed"]["BUILDER"], 1)
+                    self.assertEqual(wire(run.state), before)
+                    registrations["BUILDER"] = ["A", "right", "BUILDER"]
+
+        self.assertEqual(run.page("BUILDER"), normal_page)
+
+    def test_queue_and_receipts_use_the_registered_principal(self):
+        run = self.new_run()
+        # B has identical labels and a valid edge, but the submitting device is from A.
+        run.messages["foreign"] = dict(self.task, project="B", request_id="foreign")
+        self.assertEqual(run.queue("LEAD", "foreign"), "forbidden")
+        registrations = run.state["registrations"]
+        registrations["LEAD"] = ["A", "right", "LEAD"]
+        self.assertEqual(run.queue("LEAD", "multi_task"), "forbidden")
+        self.assertEqual(run.page("BUILDER")[1:], (0, []))
+        registrations["LEAD"] = ["A", "left", "LEAD"]
+        self.assertEqual(run.queue("LEAD", "multi_task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "multi_task"), "inserted")
+        registrations["BUILDER"] = ["A", "left", "BUILDER"]
+        self.assertEqual(run.receipt("BUILDER", "done"), "forbidden")
+        self.assertEqual(run.page("LEAD")[1:], (0, []))
+        registrations["BUILDER"] = ["A", "right", "BUILDER"]
+        self.assertEqual(run.receipt("BUILDER", "done"), "recorded")
+        self.assertEqual(run.receipt("BUILDER", "done"), "replay")
+        _, _, entries = run.page("LEAD")
+        self.assertEqual([(entry["kind"], entry["payload"]) for entry in entries],
+                         [("receipt", self.fixture["receipts"]["done"])])
+
+    def test_only_final_confirmation_starts_retention_and_replay_cannot_extend_it(self):
+        run = self.new_run()
+        event = "multi_task"
+        self.assertEqual(run.queue("LEAD", event), "queued")
+        self.assertEqual(run.deliver("BUILDER", event), "inserted")
+        self.assertEqual(run.confirm("BUILDER", event, 10), "confirmed")
+        final = 10 + RETENTION_SECONDS + 1
+        self.assertEqual(run.retention(event, final), "replay")
+        self.assertEqual(run.deliver("PEER", event), "inserted")
+        self.assertEqual(run.confirm("PEER", event, final), "confirmed")
+        self.assertEqual(run.restart(), "restored")
+        self.assertEqual(run.confirm("PEER", event, final + RETENTION_SECONDS), "replay")
+        self.assertEqual(run.retention(event, final + RETENTION_SECONDS), "replay")
+        self.assertEqual(run.retention(event, final + RETENTION_SECONDS + 1), "stale")
+
+    def test_confirmation_is_scoped_cumulative_and_denial_precedes_scope(self):
+        record = {"v": 1, "scope": RIGHT_SCOPE, "through": 5}
+        self.assertEqual(self.contract.canonical(record), wire(record))
+        stale = dict(record, scope=dict(RIGHT_SCOPE, generation=2))
+        for value, confirmed, applied, active, expected in (
+            (record, 3, 5, True, "confirmed"),
+            (record, 5, 6, True, "replay"),
+            (record, 6, 6, True, "replay"),
+            (record, 3, 4, True, "gap"),
+            (stale, 5, 6, True, "stale"),
+            (stale, 5, 6, False, "forbidden"),
+            (record, 3, 5, False, "forbidden"),
+            (dict(record, through=MAX_POSITION), 0, MAX_POSITION, True, "confirmed"),
+        ):
+            with self.subTest(value=value, confirmed=confirmed, active=active):
+                self.assertEqual(
+                    self.contract.confirm_result(value, scope=RIGHT_SCOPE, confirmed=confirmed,
+                                                 applied=applied, active=active), expected,
+                )
+        for changes in ({"v": True}, {"through": True}, {"through": 0}, {"through": 5.0},
+                        {"through": MAX_POSITION + 1}, {"cursor": "fake-authority"}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ValueError):
+                    self.contract.confirm_result(dict(record, **changes), scope=RIGHT_SCOPE,
+                                                 confirmed=3, applied=5)
+
+    def test_public_errors_cannot_include_payload_or_details(self):
+        for error in ("forbidden", "stale", "gap", "conflict", "invalid", "reconcile"):
+            record = {"v": 1, "error": error}
+            self.assertEqual(self.contract.decode_error(wire(record)), record)
+        for extra in ({"details": "private"}, {"payload": self.task}, {"error": "private"}):
+            with self.assertRaises(ValueError):
+                self.contract.decode_error(wire({"v": 1, "error": "forbidden", **extra}))
+
+    def test_partial_fanout_denial_and_missing_parent_preserve_the_safe_position(self):
+        run = self.new_run()
+        run.messages["unroutable"] = dict(self.task, to=["BUILDER", "UNKNOWN"])
+        self.assertEqual(run.queue("LEAD", "unroutable"), "unknown_route")
+        self.assertEqual(run.page("BUILDER")[1:], (0, []))
+        self.assertEqual(run.queue("BUILDER", "answer"), "forbidden")
+        self.assertEqual(run.queue("LEAD", "task"), "queued")
+        self.assertEqual(run.deliver("BUILDER", "task"), "inserted")
+        self.assertEqual(run.queue("BUILDER", "answer"), "queued")
+        # A restored client lacking its original local mapping must hold the reply.
+        del run.state["local"]["LEAD"]["task"]
+        self.assertEqual(run.restart(), "restored")
+        self.assertEqual(run.deliver("LEAD", "answer"), "missing_parent")
+        self.assertEqual(run.confirm("LEAD", "answer", 10), "gap")
+        _, after, waiting = run.page("LEAD")
+        self.assertEqual(after, 0)
+        self.assertEqual([entry["event_id"] for entry in waiting], ["answer"])
+
+    def test_retry_uses_project_sender_and_request_key_before_expiry(self):
+        changed = dict(self.task, thread="changed")
+        confirmed_at = 1_700_000_000
+        for key, value in (("project", "B"), ("sender", "OTHER"), ("request_id", "task-2")):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    self.contract.retry_result(self.task, dict(changed, **{key: value}),
+                                               confirmed_at=confirmed_at, now=confirmed_at),
+                    "new",
+                )
+        for confirmation, now in (
+            (None, confirmed_at + 2 * RETENTION_SECONDS),
+            (confirmed_at, confirmed_at + RETENTION_SECONDS - 1),
+            (confirmed_at, confirmed_at + RETENTION_SECONDS),
+            (confirmed_at, confirmed_at + RETENTION_SECONDS + 1),
+        ):
+            stale = confirmation is not None and now - confirmation > RETENTION_SECONDS
+            with self.subTest(confirmed_at=confirmation, now=now):
+                for candidate, expected in (
+                    (self.task, "stale" if stale else "replay"),
+                    (changed, "stale" if stale else "conflict"),
+                ):
+                    self.assertEqual(
+                        self.contract.retry_result(self.task, candidate,
+                                                   confirmed_at=confirmation, now=now),
+                        expected,
+                    )
+
+
+if __name__ == "__main__":
+    unittest.main()
