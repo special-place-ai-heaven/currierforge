@@ -33,7 +33,11 @@ Repeat the answer with the same request key and identical fields to recover its 
 | 2 | The command failed. Read the diagnostic, correct the cause and retry from the last saved position. |
 | 3 | A receipt command could not find the referenced message. |
 
-A regular `read --to NAME` advances the recipient's position by successfully handled page. A failed page can repeat. Use `read --to NAME --all --all-hours` to inspect history without changing the position, or `read --to NAME --recover-open` to recover older open work. Use snapshot reads when filtering so a position read cannot skip unrelated messages.
+A regular `read --to NAME` saves the recipient's position after each successful page. A failed page can repeat. A filtered read advances the same position past messages it leaves out. To inspect one thread without skipping other work, use a snapshot such as `read --to NAME --all --all-hours --thread demo`. Use `read --to NAME --recover-open` to find older open work without changing the position.
+
+A fresh inbox checks the current and previous UTC hours, including across daylight saving changes. An imported position of zero starts at the beginning of history. The same applies if no earlier message was visible to that recipient. Both `wakecheck` and the first regular read can then find older unread work.
+
+Normal reads and recovery escape terminal control characters. To capture exact bytes for a program, redirect `read --to NAME --recover-open --raw` to a private file. The adapter refuses raw output to a terminal. Treat the captured bytes as untrusted data.
 
 The adapter checks the repository's [core](../../currierforge.py) and [one-shot reader](../../tools/wake/wake_check.py) against reviewed SHA-256 digests. A source change requires a new review and matching pins. Treat a failed verification as a failed operation. Avoid changing files in a checkout while a command runs.
 
@@ -62,7 +66,11 @@ Check the source path and copy before importing. Supply at least one complete me
 
 If a header includes `BODY-LINES`, it must appear once and contain a positive decimal count of up to 18 digits with no leading zero. Blank lines, literal `===` lines and copied headings all count as body lines. A separate `===` must follow the counted text. For example, a three-line body containing `First`, `===` and `Third` needs a fourth line for the closing delimiter.
 
-Inspect the aggregate counts and review any disputes privately. Reconciliation checks the target database even when there are no recipients, then compares open assignments by recipient. A successful comparison can include explained differences. Resolve unexplained differences before considering a switch. This example leaves your installed callers alone.
+Review tasks with multiple recipients before comparing the results. The import preserves the legacy ledger's task-wide completion rule. If one addressed recipient marked a task `DONE` or `REJECTED` in the ledger, it closes for everyone. In a new CurrierForge task, each recipient can finish separately. A ledger `ACK` alone leaves work open.
+
+Run reconciliation before any new writes. The store's `.import-provenance.json` records hashes of the parsed history, imported database and private `disputes.jsonl`. Reconciliation verifies the hashes and checks the database even when there are no recipients. A mismatch fails the check even if the open task counts agree. These hashes detect changes but do not authenticate the source. Earlier imports lack this record and cannot pass this check. Use a new disposable store for the rehearsal.
+
+Inspect the aggregate counts and review any disputes privately. A duplicate record does not explain a missing original. Resolve unexplained differences and check rejected recipient labels before considering a switch. This example leaves your installed callers alone.
 
 An existing destination prevents import. A competing importer holds a persistent lock file. Leave that file in place. If writing the private dispute report fails, correct the private destination and retry the import. Keep the original history and any unrelated partial directories intact.
 

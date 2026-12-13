@@ -4,13 +4,12 @@
   import    --legacy DIR --store DIR --private-dir DIR [--source FILE] [--source-sha256 HEX]
   reconcile --legacy DIR --store DIR --private-dir DIR [--source FILE] [--source-sha256 HEX] [--wake-check FILE]
 
-The legacy directory is only read. The store is built as STORE.partial-PID and renamed into place only
-after integrity and count checks pass. A failed import removes its own unpublished partial;
-a later run can prune an interrupted import's abandoned partial.
+The legacy directory is only read. The store is built in a unique sibling directory and renamed into
+place after integrity and count checks pass. An import cleans up only its own unpublished stage.
 Output is aggregate counts only; disputed rows go to PRIVATE_DIR/disputes.jsonl (mode 600).
 """
-import argparse, collections, fcntl, glob, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time
-from datetime import datetime, timedelta, timezone
+import argparse, collections, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, sys, tempfile, time
+from datetime import datetime
 from pathlib import Path
 
 CORE_SHA = "ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493"
@@ -22,13 +21,9 @@ HOUR_FILE = re.compile(r"BUS-([0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{2})\.md")
 # H2/H5: legacy ID shape: MSG-<ISO ts>-<FROM, spaces kept or hyphenated>-<hex or legacy [0-9a-z] suffix>
 ID_SHAPE = re.compile(r"MSG-\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d-([A-Za-z0-9_-]+(?: [A-Za-z0-9_-]+)*)-([0-9a-z]+)")
 BODY_COUNT = re.compile(r"[1-9][0-9]{0,17}")
-# The legacy writer counts any new record marker inside a body. Without a count,
-# a second complete header could also be a new record after a missing delimiter.
-EMBEDDED_HEADER = re.compile(
-    rf"### {ID_SHAPE.pattern}\r?\nFROM: (?P<header_sender>[^\r\n]+)\r?\nTO: [^\r\n]+\r?\n"
-    r"(?:[A-Z-]+:[^\r\n]*\r?\n)*TYPE: [^\r\n]+\r?\n"
-    r"(?:[A-Z-]+:[^\r\n]*\r?\n)*---(?:\r?\n|$)"
-)
+REQUIRED_HEADERS = {"FROM", "TO", "TYPE"}
+START_OF_HISTORY = "start-of-history"  # Adapter-only position, never passed to the core.
+PROVENANCE = ".import-provenance.json"
 PILOT_OLD = "pilot = run_path(sys.argv.pop(1))\n"
 PILOT_NEW = ("import hashlib\n_pp = sys.argv.pop(1)\nwith open(_pp, 'rb') as _pf:\n    _pb = _pf.read()\n"
              "if hashlib.sha256(_pb).hexdigest() != %r:\n    raise SystemExit('pinned wake_check hash mismatch')\n"
@@ -122,6 +117,44 @@ def parse_history_file(root, path, tag, base_offset, posts, reads):
     return len(raw), parse_history_records(raw, location, tag, base_offset, posts, reads)
 
 
+def add_header(hdr, line):
+    if ":" not in line:
+        if line.strip():
+            raise ValueError("invalid legacy header line")
+        return
+    key, value = line.split(":", 1)
+    if key.strip().upper() == "BODY-LINES":
+        if "BODY-LINES" in hdr:
+            raise ValueError("duplicate BODY-LINES")
+        if key != "BODY-LINES" or not value.startswith(" ") or not BODY_COUNT.fullmatch(value[1:]):
+            raise ValueError("invalid BODY-LINES")
+        hdr[key] = int(value[1:])
+    else:
+        hdr[key] = value.removeprefix(" ").rstrip()
+
+
+def has_embedded_header(body):
+    """Detect any complete header in an uncounted body using the top-level grammar."""
+    hdr = None
+    # Scan backward from each header delimiter so adjacent quotes cannot share fields.
+    for line in reversed(body):
+        line = line.removesuffix("\r")
+        if line == "---":
+            hdr = {}
+        elif hdr is not None:
+            # A writer can append the next marker to a final torn physical line.
+            if "### MSG-" in line and REQUIRED_HEADERS <= hdr.keys():
+                return True
+            if line.startswith("### MSG-"):
+                hdr = None
+            else:
+                try:
+                    add_header(hdr, line)
+                except ValueError:
+                    hdr = None
+    return False
+
+
 def parse_history_records(raw, location, tag, base_offset, posts, reads):
     state = None
     other = 0
@@ -145,13 +178,9 @@ def parse_history_records(raw, location, tag, base_offset, posts, reads):
                 body.append(ln if crlf else decoded)
                 remaining -= 1
             elif ln == "===":
-                content = "\n".join(body)
-                if count is None and any(
-                    match[1] in (match["header_sender"], match["header_sender"].replace(" ", "-"))
-                    for match in EMBEDDED_HEADER.finditer(content)
-                ):
+                if count is None and has_embedded_header(body):
                     sys.exit(f"ambiguous uncounted legacy body at {frame_location!r}")
-                posts.append(dict(id=mid, hdr=hdr, body=content, tag=tag,
+                posts.append(dict(id=mid, hdr=hdr, body="\n".join(body), tag=tag,
                                   src="hour" if tag else "queue", start=frame_offset,
                                   order=len(posts)))
                 state = None
@@ -163,26 +192,19 @@ def parse_history_records(raw, location, tag, base_offset, posts, reads):
             if state == "header":
                 sys.exit(f"unfinished legacy header at {frame_location!r} before {where!r}")
             mid, hdr, body, state = ln[4:], {}, [], "header"
-            count = None
             frame_location, frame_offset = where, start
         elif state == "header":
             if ln == "---":
-                if not {"FROM", "TO", "TYPE"} <= hdr.keys():
+                if not REQUIRED_HEADERS <= hdr.keys():
                     sys.exit(f"incomplete legacy header at {frame_location!r}")
+                count = hdr.pop("BODY-LINES", None)
                 crlf = decoded.endswith("\r")
                 remaining, state = count or 0, "body"
-            elif ":" in ln:
-                key, value = ln.split(":", 1)
-                if key.strip().upper() == "BODY-LINES":
-                    if count is not None:
-                        sys.exit(f"duplicate BODY-LINES at {where!r}")
-                    if key != "BODY-LINES" or not value.startswith(" ") or not BODY_COUNT.fullmatch(value[1:]):
-                        sys.exit(f"invalid BODY-LINES at {where!r}")
-                    count = int(value[1:])
-                else:
-                    hdr[key] = value.removeprefix(" ").rstrip()
-            elif ln.strip():
-                sys.exit(f"invalid legacy header line at {where!r}")
+            else:
+                try:
+                    add_header(hdr, ln)
+                except ValueError as error:
+                    sys.exit(f"{error} at {where!r}")
         elif ln == "===":
             sys.exit(f"unmatched legacy frame delimiter at {where!r}")
         elif ln.strip():
@@ -290,23 +312,27 @@ def import_status(posts, ledger, core):
 
 
 def build(P, core):
-    """Return (events, disputes, stats) with events in final insertion order."""
+    """Return events in insertion order, disputes, omitted originals and stats."""
     st = collections.Counter()
     disputes = []
     eff = import_status(P["posts"], P["ledger"], core)
-    originals, posts_out, seen_ids = {}, [], {}
+    originals, posts_out, seen_ids, omitted = {}, [], set(), {}
     sender_value, audience_value, header_value = core["sender_value"], core["audience_value"], core["header_value"]
 
     def dispute(cat, raw):
         st["disputed:" + cat] += 1
         disputes.append(dict(category=cat, **raw))
 
+    def omit(post, category, detail):
+        omitted[post["id"]] = category
+        dispute(category, dict(id=post["id"][:200], **detail))
+
     for p in P["posts"]:
         h = p["hdr"]
         mm = ID_SHAPE.fullmatch(p["id"])
         frm = h.get("FROM", "").strip()
         if not mm or mm[1] not in (frm, frm.replace(" ", "-")):
-            dispute("bad-id-shape-or-sender", dict(id=p["id"][:200], reason="ID does not match legacy shape or FROM"))
+            omit(p, "bad-id-shape-or-sender", dict(reason="ID does not match legacy shape or FROM"))
             continue
         try:
             ts = id_ts(p["id"])
@@ -321,12 +347,12 @@ def build(P, core):
             if not p["body"]:
                 raise ValueError("empty body")
         except Exception as e:
-            dispute("bad-header-or-id", dict(id=p["id"], reason=str(e)))
+            omit(p, "bad-header-or-id", dict(reason=str(e)))
             continue
         if p["id"] in seen_ids:
             dispute("duplicate-id", dict(id=p["id"]))
             continue
-        seen_ids[p["id"]] = 1
+        seen_ids.add(p["id"])
         status = eff[p["id"]]
         row = dict(message_id=p["id"], operation="post", ts=ts, sender=sender, audience=aud, thread=thread, kind=kind,
                    priority=prio, status=status, reference=ref, parent=None, body=p["body"], tag=p["tag"])
@@ -335,10 +361,10 @@ def build(P, core):
             if m:
                 tgt = originals.get(ref if ref != "-" else m[3]) or originals.get(m[3])
                 if tgt is None:
-                    dispute("stub-target-missing", dict(id=p["id"], target=m[3]))
+                    omit(p, "stub-target-missing", dict(target=m[3]))
                     continue
                 if core["addressed_receipt_sender"](sender, core["audience_names"](tgt["audience"])) is None:
-                    dispute("stub-sender-not-recipient", dict(id=p["id"], target=tgt["message_id"]))
+                    omit(p, "stub-sender-not-recipient", dict(target=tgt["message_id"]))
                     continue
                 if thread != "-":
                     st["normalized:stub_thread_set_to_dash"] += 1
@@ -347,7 +373,7 @@ def build(P, core):
                 posts_out.append(row)
                 continue
             if thread == "-" and ref != "-":
-                dispute("cf-shape-collision-hidden-by-core", dict(id=p["id"]))
+                omit(p, "cf-shape-collision-hidden-by-core", {})
                 continue
             st["status_stub_shape_kept_as_original"] += 1
         row["order"] = p["order"]
@@ -412,7 +438,7 @@ def build(P, core):
     flush(None)
     if pending:
         st["receipts_unplaced"] = len(pending)
-    return events, disputes, st
+    return events, disputes, {mid: reason for mid, reason in omitted.items() if mid not in originals}, st
 
 
 def write_store(events, core, store_tmp):
@@ -438,7 +464,7 @@ def write_store(events, core, store_tmp):
     return total
 
 
-def seed_positions(P, events, core, store_dir, names, now):
+def seed_positions(P, events, core, store_dir, names):
     """Replace each legacy byte cursor by an inbox position: the last event visible to the recipient at or before it.
     Legacy rule: unread = blocks starting at or after the saved byte offset of the saved hour (or after the saved ID)."""
     posts = P["posts"]
@@ -448,7 +474,6 @@ def seed_positions(P, events, core, store_dir, names, now):
     for i, e in enumerate(events, 1):
         if e.get("order") is not None:
             seq_by_order[e["order"]] = i
-    floor = sorted({(now - timedelta(hours=1)).strftime("%Y-%m-%d-%H"), now.strftime("%Y-%m-%d-%H")})[0]
 
     def cut_for(last_order):
         if last_order is None:
@@ -466,26 +491,27 @@ def seed_positions(P, events, core, store_dir, names, now):
         db.row_factory = sqlite3.Row
         rows = db.execute(core["INBOX_PAGE"], (0,)).fetchall()
         for name in names:
-            vis = [r for r in rows if core["visible_audience"](r, name) is not None]
             cur = P["cursors"].get(name)
-            if cur and len(cur) >= 3 and cur[2] in order_of:
+            if cur is None:
+                stats["no_cursor_recent_hours_window"] += 1
+                continue
+            if len(cur) >= 3 and cur[2] in order_of:
                 last = order_of[cur[2]]; stats["cursor_mapped_by_id"] += 1
-            elif cur and len(cur) >= 2 and cur[1].isdigit():
+            elif (len(cur) >= 2 and HOUR_FILE.fullmatch(f"BUS-{cur[0]}.md")
+                  and re.fullmatch(r"[0-9]{1,20}", cur[1])):
                 key = (cur[0], int(cur[1]))
                 before = [o for o, k in keyed if k < key]
                 last = before[-1] if before else None; stats["cursor_mapped_by_hour_offset"] += 1
-            elif cur:
+            else:
                 last = None; stats["cursor_unparseable_start_of_history"] += 1
-            else:
-                before = [o for o, k in keyed if k[0] < floor]
-                last = before[-1] if before else None; stats["no_cursor_recent_hours_window"] += 1
             cut = cut_for(last)
-            earlier = [r for r in vis if r["sequence"] <= cut]
-            if earlier:
-                (posdir / pos_name(name)).write_text(core["encode_position"](name, earlier[-1]["message_id"]) + "\n")
-                stats["positions_written"] += 1
-            else:
-                stats["positions_none_start_of_history"] += 1
+            earlier = next((r for r in reversed(rows)
+                            if r["sequence"] <= cut and core["visible_audience"](r, name) is not None), None)
+            token = core["encode_position"](name, earlier["message_id"]) if earlier else START_OF_HISTORY
+            (posdir / pos_name(name)).write_text(token + "\n", encoding="ascii")
+            stats["positions_written"] += 1
+            if earlier is None:
+                stats["positions_explicit_start_of_history"] += 1
     return stats
 
 
@@ -499,7 +525,11 @@ def private_dir(path):
     return priv
 
 
-def write_disputes(priv, disputes):
+def disputes_bytes(disputes):
+    return "".join(json.dumps(d, default=str) + "\n" for d in disputes).encode("ascii")
+
+
+def write_disputes(priv, report):
     dfd = os.open(priv, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         try:
@@ -515,24 +545,35 @@ def write_disputes(priv, disputes):
             sys.exit("refusing unsafe disputes file: not a regular file owned by this user")
         os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
-        with os.fdopen(fd, "w", closefd=False) as f:
-            for d in disputes:
-                f.write(json.dumps(d, default=str) + "\n")
+        with os.fdopen(fd, "wb", closefd=False) as f:
+            f.write(report)
     finally:
         os.close(fd)
 
 
-def pid_alive(pid):
-    """Return None outside the Linux PID range, where liveness is unknown."""
-    if not isinstance(pid, int) or not 0 < pid < (1 << 22):
-        return None
+def file_digest(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise OSError("expected a regular file")
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def import_provenance(P, database, report):
+    """Bind the reconciliation inputs to this offline import without exposing their contents."""
+    source = json.dumps(P, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return json.dumps(dict(version=1, legacy=hashlib.sha256(source).hexdigest(),
+                           database=file_digest(database), disputes=hashlib.sha256(report).hexdigest()),
+                      sort_keys=True).encode("ascii") + b"\n"
+
+
+def matches_import(P, database, private, report):
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+        expected = import_provenance(P, database, report)
+        return (file_digest(database.parent / PROVENANCE) == hashlib.sha256(expected).hexdigest()
+                and file_digest(private / "disputes.jsonl") == hashlib.sha256(report).hexdigest())
+    except OSError:
         return False
-    except PermissionError:
-        return True
-    return True
 
 
 def cmd_import(a):
@@ -547,28 +588,21 @@ def cmd_import(a):
             sys.exit("another import holds the store lock; retry later")
         if os.path.lexists(store):
             sys.exit("target store exists: refusing to overwrite")
-        for old in glob.glob(glob.escape(str(store)) + ".partial-*"):
-            suffix = old.rsplit(".partial-", 1)[1]
-            if not re.fullmatch(r"[1-9][0-9]{0,6}", suffix) or pid_alive(int(suffix)) is not False:
-                continue
-            st = os.lstat(old)
-            if stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid():
-                shutil.rmtree(old)
-
         P = legacy_snapshot(a.legacy)
         priv = private_dir(a.private_dir)
-        events, disputes, st = build(P, core)
-        tmp = Path(str(store) + f".partial-{os.getpid()}")
-        tmp.mkdir(mode=0o700)
+        events, disputes, _, st = build(P, core)
+        tmp = Path(tempfile.mkdtemp(prefix=store.name + ".partial-", dir=store.parent))
         created = tmp.lstat()
         try:
             total = write_store(events, core, tmp)
             names = recipients_of(P["posts"], P["cursors"])
-            pst = seed_positions(P, events, core, tmp, names, datetime.now().astimezone())
+            pst = seed_positions(P, events, core, tmp, names)
             wl = Path(a.legacy) / "wakes.log"
             if wl.is_file():
                 shutil.copyfile(wl, tmp / "wakes.log")
-            write_disputes(priv, disputes)
+            report = disputes_bytes(disputes)
+            (tmp / PROVENANCE).write_bytes(import_provenance(P, tmp / "currierforge.sqlite3", report))
+            write_disputes(priv, report)
             digest = hashlib.sha256()
             for e in events:
                 body_sha = hashlib.sha256(e["body"].encode()).hexdigest()
@@ -592,6 +626,7 @@ def cmd_reconcile(a):
     core = load_core(a.source, a.source_sha256)
     wk = load_wake(a.wake_check)
     P = legacy_snapshot(a.legacy)
+    events, disputes, omitted, _ = build(P, core)
     store = Path(a.store).resolve()
     database = store / wk["STORE_NAME"]
     try:
@@ -600,19 +635,17 @@ def cmd_reconcile(a):
             db.execute("SELECT sender, request_id, message_id FROM post_requests LIMIT 0")
             if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
                 sys.exit("reconciliation target database failed its integrity check")
+            linked = matches_import(P, database, Path(a.private_dir), disputes_bytes(disputes))
     except (OSError, sqlite3.Error, wk["CheckError"]) as error:
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
     eff = effective_status(P["posts"], P["ledger"])
-    imp = import_status(P["posts"], P["ledger"], core)
-    names = recipients_of(P["posts"], P["cursors"])
-    dis = {}
-    dp = Path(a.private_dir) / "disputes.jsonl"
-    if dp.is_file():
-        for ln in dp.read_text().splitlines():
-            d = json.loads(ln)
-            if "id" in d:
-                dis[d["id"]] = d["category"]
+    names, rejected_labels = [], 0
+    for name in recipients_of(P["posts"], P["cursors"]):
+        try:
+            names.append(wk["recipient_label"](name))
+        except argparse.ArgumentTypeError:
+            rejected_labels += 1
     before = {n: set() for n in names}
     for p in P["posts"]:
         h = p["hdr"]
@@ -623,22 +656,18 @@ def cmd_reconcile(a):
             if "@ALL" in to or n in to:
                 before[n].add(p["id"])
     done_by = collections.defaultdict(set)
-    for e in P["ledger"]:
-        if e["st"] in ("DONE", "REJECTED"):
-            done_by[e["ref"]].add(e["by"].strip())
-    for p in P["posts"]:
-        h = p["hdr"]
-        mm = STUB.fullmatch(p["body"])
-        if h.get("TYPE", "").strip() == "STATUS" and h.get("TO", "").strip() == "@ALL" and mm and mm[2] == "DONE":
-            done_by[mm[3]].add(h.get("FROM", "").strip())
-    audience_of = {p["id"]: [x.strip() for x in p["hdr"].get("TO", "").split(",")] for p in P["posts"]}
+    originals = {event["message_id"]: event for event in events
+                 if event["operation"] == "post" and event["parent"] is None}
+    for event in events:
+        if event["parent"] and event["status"] in ("DONE", "REJECTED"):
+            done_by[event["parent"]].add(event["sender"])
     exact = tot_before = tot_after = 0
     cats = collections.Counter()
     unexplained = 0
     for n in names:
         try:
             out = wk["read_once"](argparse.Namespace(
-                store=store, to=wk["recipient_label"](n), source=a.source,
+                store=store, to=n, source=a.source,
                 source_sha256=a.source_sha256, position_file=None, recover_open=True, fetch=None,
             ))
         except Exception as e:
@@ -657,17 +686,19 @@ def cmd_reconcile(a):
             exact += 1
             continue
         for mid in before[n] - after:
-            aud, dn = audience_of[mid], done_by.get(mid, set())
-            if n in dn or ("@ALL" not in aud and set(aud) <= dn):
-                c = "legacy_status_OPEN_but_DONE_by_receipt_or_pre_v8_stub"
-            else:
-                c = dis.get(mid)
+            c = omitted.get(mid) if linked else None
+            if linked and mid in originals:
+                aud = core["audience_names"](originals[mid]["audience"])
+                dn = done_by[mid]
+                if n in dn or ("@ALL" not in aud and aud <= dn):
+                    c = "legacy_status_OPEN_but_DONE_by_receipt_or_pre_v8_stub"
             cats["missing_after:" + (c or "UNEXPLAINED")] += 1
             unexplained += c is None
         for mid in after - before[n]:
-            if eff.get(mid) == "ACK" and imp.get(mid) == "OPEN":
+            reopened = linked and mid in originals and originals[mid]["status"] == "OPEN"
+            if eff.get(mid) == "ACK" and reopened:
                 cats["extra_after:imported_ACK_keeps_open_like_core_ack"] += 1
-            elif eff.get(mid) in ("DONE", "REJECTED") and imp.get(mid) == "OPEN":
+            elif eff.get(mid) in ("DONE", "REJECTED") and reopened:
                 cats["extra_after:disputed_nonrecipient_done_not_applied"] += 1
             else:
                 cats["extra_after:UNEXPLAINED"] += 1
@@ -680,8 +711,9 @@ def cmd_reconcile(a):
 
     print(json.dumps(dict(recipients_checked=len(names), exact_matches=exact, open_assignments_before=tot_before,
                           open_assignments_after=tot_after, differing_recipients=len(names) - exact,
+                          rejected_recipient_labels=rejected_labels, provenance_matches=linked,
                           difference_categories=cats, unexplained_differences=unexplained), indent=1, sort_keys=True))
-    return 0 if unexplained == 0 else 1
+    return 0 if linked and unexplained == 0 else 1
 
 
 def main():

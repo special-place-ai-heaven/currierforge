@@ -8,7 +8,7 @@ Exit codes: 0 ok; 1 ONLY "wakecheck: nothing new" after a successful check; 2 us
 or any failure (visible, retryable, reader position untouched); 3 unknown MSGID on ack/done/seen.
 """
 import argparse, collections, fcntl, hashlib, os, random, re, sqlite3, subprocess, sys, tempfile, time, unicodedata
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +26,7 @@ MSGID = re.compile(r"MSG-\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}-[A-Z
 ACKONLY = {"ack", "acked", "acknowledged", "ok", "okay", "k", "thanks", "thank you", "thx", "ty",
            "received", "noted", "got it", "roger", "seen", "will do", "on it"}
 TIMEOUT = 30
+START_OF_HISTORY = "start-of-history"  # Adapter-only position, never passed to the core.
 
 
 class Fail(Exception):
@@ -65,10 +66,13 @@ PILOT_OLD = "pilot = run_path(sys.argv.pop(1))\n"
 PILOT_NEW = ("import hashlib\n_pp = sys.argv.pop(1)\nwith open(_pp, 'rb') as _pf:\n    _pb = _pf.read()\n"
              "if hashlib.sha256(_pb).hexdigest() != %r:\n    raise SystemExit('pinned wake_check hash mismatch')\n"
              "pilot = {'__name__': 'cf_wake_check', '__file__': _pp}\nexec(compile(_pb, _pp, 'exec'), pilot)\n") % PINS["wake"]
+PILOT_MAIN = 'raise SystemExit(core["main"]())'
+SAFE_READ_FLAGS = ("if sys.argv[1] in ('read', 'fetch'):\n"
+                   "    sys.argv.remove('--raw')\n")
 TRANSIENT = ("changed during the check", "changed before the check", "store busy; retry", "does not match its page count")
 RETRIES = 12
 LB = set("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
-_WAKE = None
+_WAKE = {}
 
 
 def core(args):
@@ -81,25 +85,29 @@ def core(args):
     return r.returncode, r.stdout.decode("utf-8", "replace"), r.stderr.decode("utf-8", "replace").strip()
 
 
-def wake_ns():
+def wake_ns(raw=False):
     """Load the pinned wake_check in-process from verified bytes (H4)."""
-    global _WAKE
-    if _WAKE is None:
+    if raw not in _WAKE:
         data = pinned_bytes("wake")
         real = str(WAKE.resolve())
         ns = {"__name__": "cf_wake_check", "__file__": real}
         exec(compile(data, real, "exec"), ns)
-        if ns["READ_ONLY_CLI"].count(PILOT_OLD) != 1:
+        cli = ns["READ_ONLY_CLI"]
+        if cli.count(PILOT_OLD) != 1 or cli.count(PILOT_MAIN) != 1:
             die("pinned wake_check layout unexpected; refusing")
-        ns["READ_ONLY_CLI"] = ns["READ_ONLY_CLI"].replace(PILOT_OLD, PILOT_NEW)
-        _WAKE = ns
-    return _WAKE
+        cli = cli.replace(PILOT_OLD, PILOT_NEW)
+        if not raw:
+            # Use normal core rendering on the same identity-bound read-only path.
+            cli = cli.replace(PILOT_MAIN, SAFE_READ_FLAGS + PILOT_MAIN)
+        ns["READ_ONLY_CLI"] = cli
+        _WAKE[raw] = ns
+    return _WAKE[raw]
 
 
-def wake_check(to, mode, value=None):
+def wake_check(to, mode, value=None, *, raw=False):
     """mode: position(file|None) | recover | fetch(id). Returns bytes; raises Fail on any error.
     F4: bounded retry (jittered backoff, ~10 s max) when a concurrent writer invalidated the read-only check."""
-    ns = wake_ns()
+    ns = wake_ns(raw)
     try:
         label = ns["recipient_label"](to)
     except Exception:
@@ -245,7 +253,7 @@ def save_pos(path, token):
 
 def pages(me, start):
     """Yield (events, next_token) pages after start token, read-only; raises Fail on any error."""
-    token = start
+    token = None if start == START_OF_HISTORY else start
     for _ in range(100000):
         POSDIR.mkdir(mode=0o700, exist_ok=True)
         tmp = None
@@ -278,12 +286,18 @@ def actionable(ev, me):
             and not (ev["type"] == "STATUS" and ev["status"] in ("ACK", "DONE")))
 
 
-def in_window(ev, start):
-    """Legacy parity: a recipient with no saved position only sees the previous and current hour."""
-    if start is not None:
+def fresh_hours(start):
+    """Only a genuinely fresh inbox uses the core's previous/current UTC hour window."""
+    if start is None:
+        current = datetime.now(timezone.utc)
+        return tuple(stamp.strftime("%Y-%m-%d-%H") for stamp in (current - timedelta(hours=1), current))
+
+
+def in_window(ev, hours):
+    if hours is None:
         return True
-    floor = (datetime.now().astimezone() - timedelta(hours=1)).strftime("%Y-%m-%dT%H")
-    return ev["id"][4:17] >= floor
+    stamp = datetime.fromisoformat(ev["id"][4:29]).astimezone(timezone.utc)
+    return stamp.strftime("%Y-%m-%d-%H") in hours
 
 
 def require_store():
@@ -313,7 +327,8 @@ def cmd_wakecheck(argv):
     require_store()
     pos, _l = pos_paths(to)
     start = read_pos(pos)
-    n = sum(1 for evs, _t in pages(to, start) for ev in evs if actionable(ev, to) and in_window(ev, start))
+    hours = fresh_hours(start)
+    n = sum(1 for evs, _t in pages(to, start) for ev in evs if actionable(ev, to) and in_window(ev, hours))
     if n > 0:
         print(n)
         return 0
@@ -322,16 +337,22 @@ def cmd_wakecheck(argv):
 
 
 def cmd_read(argv):
-    to, rest = parse_to(argv, ("--all", "--open", "--all-hours", "--recover-open"))
+    to, rest = parse_to(argv, ("--all", "--open", "--all-hours", "--recover-open", "--raw"))
     if to is not None and not name_ok(to):
         die("bad --to entry")
     if to is None and "--all" not in rest:
         die("read needs --to BOT (or --all)")
+    raw = "--raw" in rest
+    if raw and "--recover-open" not in rest:
+        die("--raw requires read --recover-open")
+    if raw and sys.stdout.isatty():
+        die("capture raw output as bytes instead of displaying it in a terminal")
     require_store()
     if "--recover-open" in rest:
         if to is None:
             die("--recover-open needs --to BOT")
-        sys.stdout.buffer.write(wake_check(to, "recover"))
+        sys.stdout.buffer.write(wake_check(to, "recover", raw=raw))
+        sys.stdout.buffer.flush()
         return 0
     if "--all" in rest:
         a = ["read"] + ([f"--to={to}"] if to else []) + (["--open"] if "--open" in rest else []) \
@@ -355,9 +376,10 @@ def cmd_read(argv):
             die("another read for this recipient is running; retry")
         shown = 0
         start = read_pos(pos)
+        hours = fresh_hours(start)
         for evs, token in pages(to, start):
             out = []
-            hits = [ev for ev in evs if actionable(ev, to) and in_window(ev, start)
+            hits = [ev for ev in evs if actionable(ev, to) and in_window(ev, hours)
                     and rest.get("--thread") in (None, ev["thread"]) and rest.get("--type") in (None, ev["type"])]
             rcpts = [ev for ev in evs if ev["op"] != "post" and ev["from"] != to and "parent" in ev]
             want_open = "--open" in rest
@@ -370,7 +392,7 @@ def cmd_read(argv):
                         # F2: same rule as the core's read --open: DONE/REJECTED by me, or by every named recipient.
                         if ev["status"] != "OPEN" or to in d or ("@ALL" not in a and a and a <= d):
                             continue
-                    out.append(wake_check(to, "fetch", ev["id"]).decode("utf-8", "replace")); shown += 1
+                    out.append(wake_check(to, "fetch", ev["id"]).decode("utf-8")); shown += 1
                 elif ev in rcpts and sender.get(ev["parent"]) == to:
                     out.append(f"RECEIPT {esc(ev['op'])} {esc(ev['parent'])} BY {esc(ev['from'])}\n")
             sys.stdout.write("".join(out)); sys.stdout.flush()
@@ -598,7 +620,7 @@ USAGE = """bus.sh (CurrierForge Debian adapter) - same commands as the legacy bu
   post --from BOT --to "A,B|@ALL" --wake "A,B|none" [--thread ID] [--type T] [--prio P] [--status S] [--re MSGID] [--request-id KEY] (--body TXT | --body-file F)
   read --to BOT [--thread ID] [--type T] [--open]        # position read (advances after each fully handled page)
   read [--to BOT] --all [--thread ID] [--type T] [--since ISO] [--open] [--all-hours]   # snapshot, no position
-  read --to BOT --recover-open                           # raw older-open-work output, no position
+  read --to BOT --recover-open [--raw]                   # older open work, no position; raw only redirected
   wakecheck --to BOT      # exit 0 + count | exit 1 "nothing new" (only after a successful check) | exit 2 failure
   ack|done|seen MSGID --from BOT
   audit [--since ISO] | archive

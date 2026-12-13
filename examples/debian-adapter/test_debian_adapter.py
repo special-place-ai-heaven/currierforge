@@ -1,5 +1,6 @@
 """Offline tests for the Debian adapter and importer."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -59,13 +60,13 @@ class DebianAdapterTests(unittest.TestCase):
         self.private.mkdir(mode=0o700)
         (self.legacy / HOUR).write_bytes(task_frame())
 
-    def launch(self, argv, *, wake=None, core=None):
+    def launch(self, argv, *, wake=None, core=None, store=None, tz="UTC", stdout=subprocess.PIPE):
         env = {
             "PATH": os.defpath,
             "HOME": str(self.root),
             "LANG": "C.UTF-8",
-            "TZ": "UTC",
-            "BUS_DIR": str(self.store),
+            "TZ": tz,
+            "BUS_DIR": str(store or self.store),
         }
         if core is not None or RUNTIME != ADAPTER:
             env["CF_CORE"] = str(core or CORE)
@@ -73,14 +74,14 @@ class DebianAdapterTests(unittest.TestCase):
             env["CF_WAKE_CHECK"] = str(wake or WAKE)
         return subprocess.run(
             [str(part) for part in argv], cwd=self.root, env=env,
-            capture_output=True, timeout=30, check=False,
+            stdout=stdout, stderr=subprocess.PIPE, timeout=30, check=False,
         )
 
-    def import_store(self, operation="import", *, core=CORE, wake=WAKE, legacy=None, store=None):
+    def import_store(self, operation="import", *, core=CORE, wake=WAKE, legacy=None, store=None, private=None):
         return self.launch([
             sys.executable, "-I", "-B", RUNTIME / "cf_import_debian.py", operation,
             "--legacy", legacy or self.legacy, "--store", store or self.store,
-            "--private-dir", self.private,
+            "--private-dir", private or self.private,
             "--source", core, "--source-sha256", hashlib.sha256(CORE.read_bytes()).hexdigest(),
             "--wake-check", wake,
         ])
@@ -111,6 +112,198 @@ class DebianAdapterTests(unittest.TestCase):
         return self.bus("post", "--type", "ANSWER", "--from", sender, "--to", recipient,
                         "--wake", wake or recipient, "--re", original, "--request-id", "qareply",
                         "--body", "Synthetic answer")
+
+    def test_import_never_removes_unowned_dead_pid_stage(self):
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        os.waitpid(pid, 0)
+        sibling = self.root / f"store.partial-{pid}"
+        for valid in (False, True):
+            with self.subTest(valid_source=valid):
+                sibling.mkdir(exist_ok=True)
+                marker = sibling / "owner"
+                marker.write_bytes(b"synthetic independent owner")
+                original_inode = sibling.stat().st_ino
+                if valid:
+                    self.result(self.import_store())
+                    self.assertTrue((self.store / DB_NAME).is_file())
+                else:
+                    failed = self.import_store(legacy=self.root / "missing-history")
+                    self.assert_rejected(failed, "missing-history")
+                    self.assertFalse(self.store.exists())
+                self.assertTrue(sibling.is_dir(), "import deleted an unrelated directory")
+                self.assertEqual(sibling.stat().st_ino, original_inode)
+                self.assertEqual(marker.read_bytes(), b"synthetic independent owner")
+
+    def test_torn_uncounted_body_cannot_absorb_reordered_task(self):
+        hour = self.legacy / HOUR
+        for fields in (
+            f"TO: {READER}\nFROM: {SOURCE}\nTYPE: TASK\n",
+            f"TYPE:TASK\nTHREAD: alternate\nTO:{READER}\nFROM:{SOURCE}\n",
+        ):
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                target = Path(scratch) / "control-store"
+                alternate = f"### {NEXT}\n{fields}---\nSecond real task\n===\n"
+                hour.write_bytes(alternate.encode())
+                imported = json.loads(self.result(self.import_store(store=target)))
+                self.assertEqual(imported["events_imported"], 1)
+                self.assertEqual(json.loads(self.result(self.import_store("reconcile", store=target)))[
+                    "open_assignments_after"
+                ], 1)
+
+                quote = "Quoted verbatim\n" + alternate.removesuffix("\n")
+                hour.write_bytes(task_frame(ORIGINAL, quote, f"BODY-LINES: {quote.count(chr(10)) + 1}\n"))
+                quoted_store = Path(scratch) / "counted-store"
+                imported = json.loads(self.result(self.import_store(store=quoted_store)))
+                self.assertEqual(imported["events_imported"], 1)
+                self.assertEqual(json.loads(self.result(self.import_store("reconcile", store=quoted_store)))[
+                    "open_assignments_after"
+                ], 1)
+
+                torn = task_frame(ORIGINAL, BODY_MARKER).removesuffix(b"===\n")
+                hour.write_bytes(torn + alternate.encode())
+                self.check_rejected_source(self.legacy, HOUR, target)
+
+    def test_duplicate_dispute_cannot_excuse_missing_retained_task(self):
+        archive = self.legacy / "archive"
+        archive.mkdir()
+        (archive / HOUR).write_bytes(task_frame())
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual((imported["events_imported"], imported["disputed"]), (1, 1))
+        self.assertEqual(self.stored_posts(), {ORIGINAL: "Fixture: café"})
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual((report["open_assignments_after"], report["unexplained_differences"]), (1, 0))
+
+        separate_history = self.root / "independent-legacy"
+        separate_history.mkdir()
+        (separate_history / HOUR).write_text(
+            f"READ {ORIGINAL} BY {READER} @ 2026-01-03T11:00:15+00:00\n", encoding="ascii",
+        )
+        separate_private = self.root / "independent-private"
+        separate_private.mkdir(mode=0o700)
+        swapped = self.root / "swapped-store"
+        empty = json.loads(self.result(self.import_store(
+            legacy=separate_history, store=swapped, private=separate_private,
+        )))
+        self.assertEqual(empty["events_imported"], 0)
+
+        with closing(sqlite3.connect(self.store / DB_NAME)) as db, db:
+            db.execute("DELETE FROM events WHERE message_id = ?", (ORIGINAL,))
+        for target in (self.store, swapped):
+            with self.subTest(target=target.name):
+                before = snapshot(target), snapshot(self.private)
+                result = self.import_store("reconcile", store=target)
+                self.assertEqual(snapshot(target), before[0])
+                self.assertEqual(snapshot(self.private), before[1])
+                self.assertNotEqual(result.returncode, 0, result)
+                if result.stdout:
+                    report = json.loads(result.stdout)
+                    self.assertGreater(report["unexplained_differences"], 0)
+                else:
+                    self.assertTrue(result.stderr)
+
+    def test_migrated_cursor_with_no_visible_anchor_preserves_older_work(self):
+        cursors = self.legacy / ".cursor"
+        cursors.mkdir()
+        hour = self.legacy / HOUR
+        invisible = task_frame().replace(f"TO: {READER}".encode(), f"TO: {OTHER}".encode())
+        for earlier in (b"", invisible, task_frame()):
+            with self.subTest(earlier=bool(earlier), visible=earlier == task_frame()), \
+                    tempfile.TemporaryDirectory(dir=self.root) as scratch:
+                store = Path(scratch) / "store"
+                hour.write_bytes(earlier + task_frame(NEXT, "Unread older work"))
+                (cursors / READER).write_text(f"2026-01-03-11 {len(earlier)}\n", encoding="ascii")
+                self.result(self.import_store(store=store))
+                with self.subTest(command="wakecheck"):
+                    self.assertEqual(self.result(self.bus("wakecheck", "--to", READER, store=store)), b"1\n")
+                with self.subTest(command="read"):
+                    read = self.result(self.bus("read", "--to", READER, store=store))
+                    self.assertIn(b"### " + NEXT.encode(), read)
+                    self.assertNotIn(b"### " + ORIGINAL.encode(), read)
+                    self.result(self.bus("wakecheck", "--to", READER, store=store), 1)
+
+    def test_fresh_window_follows_utc_hours_across_spring_forward(self):
+        old = "MSG-2026-03-08T00:50:00-05:00-QA_SOURCE-111"
+        recent = "MSG-2026-03-08T01:50:00-05:00-QA_SOURCE-222"
+        (self.legacy / HOUR).unlink()
+        (self.legacy / "BUS-2026-03-08-00.md").write_bytes(task_frame(old, "Before window"))
+        (self.legacy / "BUS-2026-03-08-01.md").write_bytes(task_frame(recent, "Previous UTC hour"))
+        self.result(self.import_store())
+        # A fresh adapter reader has no saved position or migrated cursor.
+        for saved in (self.store / ".positions").glob("*.pos"):
+            saved.unlink()
+
+        with self.subTest(command="wakecheck"):
+            self.assertEqual(self.result(self.bus_with_clock("wakecheck", "--to", READER)), b"1\n")
+        with self.subTest(command="read"):
+            page = self.result(self.bus_with_clock("read", "--to", READER))
+            self.assertIn(b"### " + recent.encode(), page)
+            self.assertNotIn(b"### " + old.encode(), page)
+
+    def bus_with_clock(self, *args):
+        return self.launch([
+            sys.executable, "-I", "-B", "-c",
+            "import runpy, sys; from datetime import datetime; "
+            "module = runpy.run_path(sys.argv[1]); "
+            "instant = datetime.fromisoformat('2026-03-08T07:10:00+00:00'); "
+            "clock = type('Clock', (datetime,), {'now': classmethod("
+            "lambda cls, tz=None: instant.astimezone(tz) if tz else instant.astimezone().replace(tzinfo=None))}); "
+            "module['in_window'].__globals__['datetime'] = clock; "
+            "raise SystemExit(module['main'](sys.argv[2:]))",
+            RUNTIME / "cf_bus.py", *args,
+        ], tz="America/New_York")
+
+    def test_normal_reads_escape_controls_and_raw_recovery_requires_redirect(self):
+        from errno import EIO
+        import tty
+
+        body = "Before\rAfter"
+        anchor = task_frame(ORIGINAL, "Already closed").replace(b"STATUS: OPEN", b"STATUS: DONE")
+        (self.legacy / HOUR).write_bytes(anchor + task_frame(NEXT, body))
+        cursors = self.legacy / ".cursor"
+        cursors.mkdir()
+        (cursors / READER).write_text(f"2026-01-03-11 {len(anchor)}\n", encoding="ascii")
+        imported = json.loads(self.result(self.import_store()))
+        self.assertEqual(imported["stats"]["pos:cursor_mapped_by_hour_offset"], 1)
+        self.assertEqual(self.stored_posts(), {ORIGINAL: "Already closed", NEXT: body})
+        read_args = ("read", "--to", READER)
+        ordinary = self.result(self.bus(*read_args, "--all", "--open", "--all-hours"))
+        self.assertIn(b"### " + NEXT.encode(), ordinary)
+        self.assertNotIn(body.encode(), ordinary)
+        for options in ((), ("--recover-open",)):
+            with self.subTest(options=options):
+                displayed = self.result(self.bus(*read_args, *options))
+                self.assertIn(b"### " + NEXT.encode(), displayed)
+                self.assertEqual(displayed, ordinary)
+        with self.subTest(mode="redirected exact recovery"):
+            raw = self.result(self.bus(*read_args, "--recover-open", "--raw"))
+            self.assertIn(b"\n" + body.encode() + b"\n", raw)
+        with self.subTest(mode="ordinary --raw is rejected"):
+            failure = self.bus(*read_args, "--raw")
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertNotIn(body.encode(), failure.stdout)
+        with self.subTest(mode="terminal raw recovery is rejected"):
+            master, slave = os.openpty()
+            try:
+                tty.setraw(slave)
+                try:
+                    denied = self.bus(*read_args, "--recover-open", "--raw", stdout=slave)
+                finally:
+                    os.close(slave)
+                try:
+                    displayed = os.read(master, 8192)
+                except OSError as error:
+                    if error.errno != EIO:
+                        raise
+                    displayed = b""
+            finally:
+                os.close(master)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertEqual(displayed, b"")
+        report = json.loads(self.result(self.import_store("reconcile")))
+        self.assertEqual(report["open_assignments_after"], 1)
+        self.assertEqual(report["unexplained_differences"], 0)
 
     def test_bad_pid_suffixes_are_neither_probed_nor_deleted(self):
         for suffix in ("99999999999999999999", "4194304", "0", "000001", "-1", "other"):
