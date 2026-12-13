@@ -283,39 +283,33 @@ def effective_status(posts, ledger):
     return out
 
 
-def import_status(posts, ledger, core):
-    """F6: imported status. Only DONE/REJECTED by an addressed recipient closes a row; a ledger ACK (and its
-    in-place 'STATUS: ACK' rewrite) keeps it OPEN like a post-cutover ack; an in-place DONE written by a
-    disputed non-recipient is undone."""
-    aud = {p["id"]: core["audience_names"](p["hdr"].get("TO", "")) for p in posts}
-    closed, led_close, led_ack = {}, set(), set()
-    for e in ledger:
-        if e["st"] == "ACK":
-            led_ack.add(e["ref"])
-        elif e["st"] in ("DONE", "REJECTED"):
-            led_close.add(e["ref"])
-            if e["ref"] in aud and core["addressed_receipt_sender"](e["by"], aud[e["ref"]]) is not None:
-                closed[e["ref"]] = e["st"]
-    out = {}
-    for p in posts:
-        h, i = p["hdr"].get("STATUS", "OPEN").strip(), p["id"]
-        if i in closed:
-            st = closed[i]
-        elif h in ("DONE", "REJECTED") and i in led_close:
-            st = "OPEN"          # rewritten in place by a non-recipient only
-        elif h == "ACK" and (i in led_ack or i in led_close):
-            st = "OPEN"          # in-place ack rewrite: core ack never closes
-        else:
-            st = h
-        out[i] = st
-    return out
+def imported_status(header, audience, ledger, core):
+    """Apply the legacy ledger to the selected frame using its validated audience."""
+    closed = None
+    has_close = has_ack = False
+    for entry in ledger:
+        if entry["st"] == "ACK":
+            has_ack = True
+        elif entry["st"] in ("DONE", "REJECTED"):
+            has_close = True
+            if core["addressed_receipt_sender"](entry["by"], audience) is not None:
+                closed = entry["st"]
+    if closed is not None:
+        return closed
+    if header in ("DONE", "REJECTED") and has_close:
+        return "OPEN"  # Rewritten in place only by a non-recipient.
+    if header == "ACK" and (has_ack or has_close):
+        return "OPEN"  # An in-place ACK does not close work in the core.
+    return header
 
 
 def build(P, core):
     """Return events in insertion order, disputes, omitted originals and stats."""
     st = collections.Counter()
     disputes = []
-    eff = import_status(P["posts"], P["ledger"], core)
+    ledger_by_id = collections.defaultdict(list)
+    for entry in P["ledger"]:
+        ledger_by_id[entry["ref"]].append(entry)
     originals, posts_out, seen_ids, omitted = {}, [], set(), {}
     sender_value, audience_value, header_value = core["sender_value"], core["audience_value"], core["header_value"]
 
@@ -353,7 +347,8 @@ def build(P, core):
             dispute("duplicate-id", dict(id=p["id"]))
             continue
         seen_ids.add(p["id"])
-        status = eff[p["id"]]
+        status = imported_status(h.get("STATUS", "OPEN").strip(), core["audience_names"](aud),
+                                 ledger_by_id.get(p["id"], ()), core)
         row = dict(message_id=p["id"], operation="post", ts=ts, sender=sender, audience=aud, thread=thread, kind=kind,
                    priority=prio, status=status, reference=ref, parent=None, body=p["body"], tag=p["tag"])
         if kind == "STATUS" and aud == "@ALL" and status in ("ACK", "DONE"):
@@ -627,6 +622,8 @@ def cmd_reconcile(a):
     wk = load_wake(a.wake_check)
     P = legacy_snapshot(a.legacy)
     events, disputes, omitted, _ = build(P, core)
+    originals = {event["message_id"]: event for event in events
+                 if event["operation"] == "post" and event["parent"] is None}
     store = Path(a.store).resolve()
     database = store / wk["STORE_NAME"]
     try:
@@ -636,10 +633,19 @@ def cmd_reconcile(a):
             if [row[0] for row in db.execute("PRAGMA quick_check")] != ["ok"]:
                 sys.exit("reconciliation target database failed its integrity check")
             linked = matches_import(P, database, Path(a.private_dir), disputes_bytes(disputes))
+            stored = {row["message_id"]: (row["status"], row["audience"]) for row in db.execute(
+                "SELECT message_id, status, audience FROM events WHERE operation = 'post' AND parent IS NULL"
+            )}
+            retained_mismatches = sum(stored.get(mid) != (event["status"], event["audience"])
+                                      for mid, event in originals.items())
     except (OSError, sqlite3.Error, wk["CheckError"]) as error:
         sys.exit(f"invalid reconciliation target at {str(database)!r}: {error}")
 
-    eff = effective_status(P["posts"], P["ledger"])
+    # Compare against the retained source frame's own header and the legacy ledger rules.
+    # Keep omitted IDs on the legacy side so their absence still needs an explanation.
+    before_posts = [post for post in P["posts"] if post["id"] not in originals
+                    or post["order"] == originals[post["id"]]["order"]]
+    eff = effective_status(before_posts, P["ledger"])
     names, rejected_labels = [], 0
     for name in recipients_of(P["posts"], P["cursors"]):
         try:
@@ -647,7 +653,7 @@ def cmd_reconcile(a):
         except argparse.ArgumentTypeError:
             rejected_labels += 1
     before = {n: set() for n in names}
-    for p in P["posts"]:
+    for p in before_posts:
         h = p["hdr"]
         if eff[p["id"]] != "OPEN":
             continue
@@ -656,8 +662,6 @@ def cmd_reconcile(a):
             if "@ALL" in to or n in to:
                 before[n].add(p["id"])
     done_by = collections.defaultdict(set)
-    originals = {event["message_id"]: event for event in events
-                 if event["operation"] == "post" and event["parent"] is None}
     for event in events:
         if event["parent"] and event["status"] in ("DONE", "REJECTED"):
             done_by[event["parent"]].add(event["sender"])
@@ -712,8 +716,9 @@ def cmd_reconcile(a):
     print(json.dumps(dict(recipients_checked=len(names), exact_matches=exact, open_assignments_before=tot_before,
                           open_assignments_after=tot_after, differing_recipients=len(names) - exact,
                           rejected_recipient_labels=rejected_labels, provenance_matches=linked,
+                          retained_state_mismatches=retained_mismatches,
                           difference_categories=cats, unexplained_differences=unexplained), indent=1, sort_keys=True))
-    return 0 if linked and unexplained == 0 else 1
+    return 0 if linked and unexplained == 0 and retained_mismatches == 0 else 1
 
 
 def main():

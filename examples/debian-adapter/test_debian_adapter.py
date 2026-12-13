@@ -165,6 +165,123 @@ class DebianAdapterTests(unittest.TestCase):
                 hour.write_bytes(torn + alternate.encode())
                 self.check_rejected_source(self.legacy, HOUR, target)
 
+    def test_retained_copy_controls_status_before_and_after_reconciliation(self):
+        original = task_frame(body="Authoritative open café")
+        invalid_done = task_frame(body="Rejected sender's closed copy").replace(
+            f"FROM: {SOURCE}".encode(), f"FROM: {OTHER}".encode(),
+        ).replace(b"STATUS: OPEN", b"STATUS: DONE")
+        duplicate_done = task_frame(body="Second valid-looking closed copy").replace(
+            b"STATUS: OPEN", b"STATUS: DONE",
+        )
+        invalid = "bad-id-shape-or-sender"
+        duplicate = "duplicate-id"
+        for label, frames, status, body, dispute in (
+            ("invalid sender last", (original, invalid_done), "OPEN", "Authoritative open café", invalid),
+            ("invalid sender first", (invalid_done, original), "OPEN", "Authoritative open café", invalid),
+            ("valid duplicate last", (original, duplicate_done), "OPEN", "Authoritative open café", duplicate),
+            ("valid closed copy first", (duplicate_done, original), "DONE", "Second valid-looking closed copy", duplicate),
+            ("identical copies", (original, original), "OPEN", "Authoritative open café", duplicate),
+        ):
+            with self.subTest(case=label):
+                self.check_retained_task(
+                    frames, (READER,), status, body, {dispute},
+                    legacy_open=int(status == "OPEN"),
+                )
+
+    def test_retained_audience_controls_ledger_completion_for_all_actual_recipients(self):
+        second = "QA_SECOND"
+        recipients = (READER, second)
+        body = "Original for two recipients"
+        original = task_frame(body=body).replace(
+            f"TO: {READER}".encode(), f"TO: {','.join(recipients)}".encode(),
+        )
+        rejected = task_frame(body="Rejected copy addressed elsewhere").replace(
+            f"FROM: {SOURCE}".encode(), f"FROM: {OTHER}".encode(),
+        ).replace(f"TO: {READER}".encode(), f"TO: {OTHER}".encode())
+        invalid = "bad-id-shape-or-sender"
+        duplicate = task_frame(body="Duplicate addressed elsewhere").replace(
+            f"TO: {READER}".encode(), f"TO: {OTHER}".encode(),
+        )
+        ledger_path = self.legacy / "status.log"
+        for label, frames, disputes in (
+            ("no ledger, invalid audience last", (original, rejected), {invalid}),
+            ("no ledger, invalid audience first", (rejected, original), {invalid}),
+            ("no ledger, duplicate audience last", (original, duplicate), {"duplicate-id"}),
+        ):
+            with self.subTest(case=label):
+                self.assertFalse(ledger_path.exists())
+                self.check_retained_task(frames, recipients, "OPEN", body, disputes, legacy_open=len(recipients))
+                self.assertFalse(ledger_path.exists())
+
+        rejected_receipt = "receipt-sender-not-recipient"
+        for label, frames, actor, verb, status, disputes in (
+            ("actual recipient with no duplicate", (original,), second, "DONE", "DONE", set()),
+            ("out of audience with no duplicate", (original,), OTHER, "DONE", "OPEN", {rejected_receipt}),
+            ("ack with no duplicate", (original,), READER, "ACK", "OPEN", set()),
+            ("invalid audience last, actual recipient", (original, rejected), second, "DONE", "DONE", {invalid}),
+            ("invalid audience first, actual recipient", (rejected, original), second, "DONE", "DONE", {invalid}),
+            ("invalid audience last, outside recipient", (original, rejected), OTHER, "DONE", "OPEN",
+             {invalid, rejected_receipt}),
+            ("invalid audience first, outside recipient", (rejected, original), OTHER, "DONE", "OPEN",
+             {invalid, rejected_receipt}),
+        ):
+            with self.subTest(case=label):
+                self.check_retained_task(
+                    frames, recipients, status, body, disputes, legacy_open=0, ledger=(actor, verb),
+                )
+
+    def check_retained_task(self, frames, recipients, status, body, disputes, *, legacy_open, ledger=None):
+        archive = self.legacy / "archive"
+        archive.mkdir(exist_ok=True)
+        archived_hour = archive / HOUR
+        if len(frames) == 2:
+            archived_hour.write_bytes(frames[0])
+        else:
+            archived_hour.unlink(missing_ok=True)
+        (self.legacy / HOUR).write_bytes(frames[-1])
+        if ledger:
+            actor, verb = ledger
+            (self.legacy / "status.log").write_text(
+                f"{ORIGINAL} | {verb} | {actor} | 2026-01-03T11:00:30+00:00\n", encoding="ascii",
+            )
+        legacy_before = self.legacy_digest()
+        with tempfile.TemporaryDirectory(dir=self.root) as scratch:
+            store = Path(scratch) / "store"
+            result = json.loads(self.result(self.import_store(store=store)))
+            with self.subTest(observation="disputes"):
+                report = [
+                    json.loads(line) for line in (self.private / "disputes.jsonl").read_text().splitlines()
+                ]
+                self.assertEqual(result["disputed"], len(disputes))
+                self.assertEqual({row["category"] for row in report}, disputes)
+                self.assertTrue(all(row.get("id", row.get("ref")) == ORIGINAL for row in report))
+            with self.subTest(observation="stored task"):
+                uri = (store / DB_NAME).as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    rows = db.execute(
+                        "SELECT message_id, sender, audience, status, body FROM events "
+                        "WHERE operation = 'post' AND parent IS NULL"
+                    ).fetchall()
+                self.assertEqual(rows, [(ORIGINAL, SOURCE, ",".join(recipients), status, body)])
+            for reader in (*recipients, OTHER):
+                with self.subTest(observation="open recovery", reader=reader):
+                    recovered = self.result(self.bus("read", "--to", reader, "--recover-open", store=store))
+                    expected = status == "OPEN" and reader in recipients
+                    self.assertEqual(b"### " + ORIGINAL.encode() in recovered, expected)
+                    if expected:
+                        self.assertIn(body.encode(), recovered)
+            with self.subTest(observation="reconciliation"):
+                target_before = snapshot(store)
+                compared = json.loads(self.result(self.import_store("reconcile", store=store)))
+                self.assertEqual(
+                    (compared["open_assignments_before"], compared["open_assignments_after"]),
+                    (legacy_open, len(recipients) if status == "OPEN" else 0),
+                )
+                self.assertEqual(compared["unexplained_differences"], 0)
+                self.assertIs(compared["provenance_matches"], True)
+                self.assertEqual(snapshot(store), target_before)
+        self.assertEqual(self.legacy_digest(), legacy_before)
+
     def test_duplicate_dispute_cannot_excuse_missing_retained_task(self):
         archive = self.legacy / "archive"
         archive.mkdir()
