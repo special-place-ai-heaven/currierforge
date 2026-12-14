@@ -2423,6 +2423,39 @@ if __name__ == "__main__":
 V2_FIXTURE = Path(__file__).with_name("fixtures") / "v2.json"
 V1_DIGEST = "80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb"
 V2_DIGEST = "6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def stored_fixture(path):
+    """Bytes the pin compares.
+
+    A checkout hashes the blob at HEAD when the working file is unmodified.
+    An archive, or a file the enclosing repository does not track, hashes
+    the file on disk.
+    """
+    resolved = path.resolve()
+    repo = next((parent for parent in (resolved.parent, *resolved.parents)
+                 if (parent / ".git").exists()), None)
+    if repo is None:
+        return path.read_bytes()
+    relative = resolved.relative_to(repo).as_posix()
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(repo), "-c", "core.autocrlf=false", *args],
+            capture_output=True,
+            creationflags=_NO_WINDOW,
+        )
+
+    if git("ls-files", "--error-unmatch", "--", relative).returncode != 0:
+        return path.read_bytes()
+    if git("diff", "--quiet", "HEAD", "--", relative).returncode != 0:
+        raise RuntimeError("fixture differs from HEAD: " + relative)
+    shown = git("show", f"HEAD:{relative}")
+    if shown.returncode != 0:
+        detail = shown.stderr.decode("utf-8", "replace")[-200:]
+        raise RuntimeError("git show failed for " + relative + ": " + detail)
+    return shown.stdout
 
 
 class VersionTwoTests(unittest.TestCase):
@@ -2446,12 +2479,68 @@ class VersionTwoTests(unittest.TestCase):
         return found[0] if len(found) == 1 else found
 
     def test_v1_fixture_matches_the_published_digest(self):
-        raw = FIXTURE.read_bytes()
+        raw = stored_fixture(FIXTURE)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), V1_DIGEST)
 
     def test_v2_fixture_matches_the_published_digest(self):
-        raw = V2_FIXTURE.read_bytes()
+        raw = stored_fixture(V2_FIXTURE)
         self.assertEqual(hashlib.sha256(raw).hexdigest(), V2_DIGEST)
+
+    def test_a_checkout_hashes_the_stored_blob_and_an_archive_hashes_the_file(self):
+        payload = b'{"v":1}\n'
+        crlf = payload.replace(b"\n", b"\r\n")
+        changed = b'{"v":2}\n'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            repo = root / "repo"
+            repo.mkdir()
+            def git(*args):
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), "-c", "core.autocrlf=false",
+                     "-c", "commit.gpgsign=false",
+                     "-c", "user.email=digest@example.com",
+                     "-c", "user.name=digest", *args],
+                    capture_output=True,
+                    creationflags=_NO_WINDOW,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace")[-300:])
+            git("init")
+            (repo / ".gitattributes").write_bytes(b"* text=auto eol=lf\n")
+            target = repo / "fixture.json"
+            target.write_bytes(payload)
+            git("add", ".gitattributes", "fixture.json")
+            git("commit", "-m", "pin")
+            target.write_bytes(crlf)
+            self.assertNotEqual(hashlib.sha256(target.read_bytes()).hexdigest(),
+                                hashlib.sha256(payload).hexdigest())
+            self.assertEqual(stored_fixture(target), payload)
+            target.write_bytes(changed)
+            with self.assertRaises(RuntimeError):
+                stored_fixture(target)
+            git("add", "fixture.json")
+            with self.assertRaises(RuntimeError):
+                stored_fixture(target)
+            git("checkout", "HEAD", "--", "fixture.json")
+            loose = root / "archive" / "fixture.json"
+            loose.parent.mkdir()
+            loose.write_bytes(crlf)
+            self.assertEqual(stored_fixture(loose), crlf)
+            nested = repo / "extracted" / "fixture.json"
+            nested.parent.mkdir()
+            nested.write_bytes(crlf)
+            self.assertEqual(stored_fixture(nested), crlf)
+            target.write_bytes(crlf)
+            original = subprocess.run
+            def show_fails(argv, *args, **kwargs):
+                if isinstance(argv, list) and "show" in argv:
+                    return subprocess.CompletedProcess(argv, 1, b"", b"fatal: missing")
+                return original(argv, *args, **kwargs)
+            subprocess.run = show_fails
+            try:
+                with self.assertRaises(RuntimeError):
+                    stored_fixture(target)
+            finally:
+                subprocess.run = original
 
     def test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session(self):
         self.assertEqual(self.v2["readings"]["missing_commit"], "reconcile")
@@ -2677,6 +2766,19 @@ class VersionTwoTests(unittest.TestCase):
                     decide(raw, on_branch=False),
                     {"error": "reconcile", "changed": False},
                 )
+
+    def test_a_branch_containing_at_brace_is_invalid(self):
+        decode, decide = self.need("decode_handover", "handover_result")
+        for branch in ("@{-1}", "main@{1}", "@{u}"):
+            bad = dict(self.v2["handover"]["valid"])
+            bad["branch"] = branch
+            raw = wire(bad)
+            for on_branch in (True, False):
+                with self.subTest(branch=branch, on_branch=on_branch):
+                    self.assertEqual(decide(raw, on_branch=on_branch),
+                                     {"error": "invalid", "changed": False})
+                    with self.assertRaises(ValueError):
+                        decode(raw)
 
     def test_an_accept_everything_branch_check_fails_the_vector(self):
         bad = dict(self.v2["handover"]["valid"])

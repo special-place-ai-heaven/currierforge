@@ -2,7 +2,7 @@
 
 This packet prepares the review that the [offline contract](offline-contract.md#independent-review-before-integration) requires before any relay or sync development. Where the contract is silent, the packet records the owner's decision or says that the point is open.
 
-The review has not started. No reviewer has accepted anything.
+The review ran on 2026-12-14. A first round on an earlier candidate returned findings, which were fixed. On the next candidate, commit `0bcae7e474df97881ace8d8884c09bec3e644182`, five of five reviewers accepted. That commit carries the blob IDs, digests and expected results below. This packet stays as the record of what was reviewed and as the procedure for a later review: a change to a file under review needs a new candidate and a new review of the affected cases.
 
 ## What the contract requires
 
@@ -67,7 +67,7 @@ The recorded runs that state these results are in the pull request that added th
 
 Each reviewer works alone and sends one record. The record leaves out message text, local paths and generated IDs, as the contract requires.
 
-1. Start from a disposable installation: Windows, and Debian 13. A Debian 13 container counts as the Debian 13 platform for this gate, by the owner's decision below. A Linux subsystem on Windows running another distribution does not.
+1. Start from a disposable installation: Windows, and Debian 13. A Debian 13 container counts as the Debian 13 platform for this gate, by the owner's decision above. A Linux subsystem on Windows running another distribution does not.
 2. Clone, check out the candidate, and record the commit ID, the tree ID, the blob IDs and both fixture digests.
 3. Run the four commands above on each system. Record the interpreter version, each command, each exit code, the status field and every skipped case.
 4. Review the subjects below against the contract text and the fixtures, not against the test results alone.
@@ -103,6 +103,20 @@ Subjects the version 2 vectors add. They belong to the same seven subjects and a
 - Both platforms are covered. A missing check or a skipped platform leaves G0 open.
 - A disagreement is resolved, and the affected cases are rerun against the same candidate. A change to the candidate starts the review again on the new commit for the affected cases.
 - Passing G0 allows relay and sync development to start. It enables no pairing, changes no installed command and authorizes no deployment.
+
+## Evidence files
+
+The files in `tests/deployment/evidence/` are records of earlier runs. Each covers one commit and none describes the current tree. The accepted candidate `0bcae7e4` differs from `de63fadc` only in this packet and two evidence files.
+
+| File | Commit it ran on | What it records |
+| --- | --- | --- |
+| `fixture-v2-red.txt` | `05d7a714` plus the first test files | Before the version 2 checker existed |
+| `fixture-v2-green.txt` | `48973780` | First candidate, 94 tests |
+| `fixture-v2-review-red.txt` | `59550824` | Findings of the first pull request review |
+| `fixture-v2-review-green.txt` | `4e9c4305` | After that review, 98 tests |
+| `fixture-v2-g0-red.txt` | `53d5ae0c` | Findings of G0 round one |
+| `fixture-v2-g0-green.txt` | `de63fadc` | The code and tests of the accepted candidate `0bcae7e4`, 103 tests |
+| `fixture-v2-notes.txt` | `fd089225` | After the review: the digest tests hash the stored blob, 105 tests. `tests/deployment/test_offline.py` then has blob `38b98e8fae3834565544bd8d73b8172df52a37a2`, which differs from the reviewed one in the table above |
 
 ## What stays open
 
