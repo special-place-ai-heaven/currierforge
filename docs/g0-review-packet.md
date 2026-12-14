@@ -116,6 +116,7 @@ The files in `tests/deployment/evidence/` are records of earlier runs. Each cove
 | `fixture-v2-review-green.txt` | `4e9c4305` | After that review, 98 tests |
 | `fixture-v2-g0-red.txt` | `53d5ae0c` | Findings of G0 round one |
 | `fixture-v2-g0-green.txt` | `de63fadc` | The code and tests of the accepted candidate `0bcae7e4`, 103 tests |
+| `fixture-v2-notes.txt` | `fd089225` | After the review: the digest tests hash the stored blob, 105 tests. `tests/deployment/test_offline.py` then has blob `38b98e8fae3834565544bd8d73b8172df52a37a2`, which differs from the reviewed one in the table above |
 
 ## What stays open
 

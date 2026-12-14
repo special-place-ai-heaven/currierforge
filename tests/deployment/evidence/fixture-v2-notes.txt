@@ -1,0 +1,55 @@
+candidate fd089225ffcaa59fbdcf9ab062e16bb88b3c62ab
+tree 5d5dbf8b4c78967757f0734d5537f2b99baf3e6c
+parent eda57a627d42a62ba0763b4bee4acd2c52a8ba61
+subject: test: pin fixture digests to the stored blob and fix G0 packet notes
+Local only, not pushed. Not a ship verdict.
+
+Committed bytes, from git show and from both archive extracts, 0 CR:
+test_offline.py 2303c94cde34001d09c6c53d928f6ccd116d375a235dda6361074feeaf26920a length 167604
+v1.json 80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb length 19903
+v2.json 6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954 length 27794
+
+CRLF red on eda57a62, using the tests committed in that parent. Temp checkout only. Both fixtures were converted to CRLF. git diff --quiet HEAD exited 0 for both, so line endings alone are not a modification. The real fixtures were not converted.
+disk v1 af4ac43e30493bff7545a14112961758ff975bc97a5e07e7bb7623e09af39462, 343 CR. Stored blob still 80fa939f, 0 CR.
+disk v2 569e9933aa0f21100c1e87408eaa122366ea0caa08a7a04b3f3567918b00dc10, 1429 CR. Stored blob still 6ffa0fd6, 0 CR.
+The two old digest tests: ran 2, failed 2, errors 0.
+The test file this commit stores, placed on that same CRLF checkout before the commit existed: offline ran 105, pass 105, and scenarios A0, A1, and V2 each exited 0 with status pass. Those bytes match this commit's test blob.
+
+Green on fd089225. pass = ran - fail - error - skip. A skip is not a pass.
+Checkout means a git checkout of this commit. Archive means git archive of this commit with no object database.
+Scenarios, relay, and currierforge ran once per system, on the checkout. Offline ran on the checkout and on the archive, on each system.
+
+Windows Python 3.12.10, clean checkout.
+offline: ran 105, pass 105, fail 0, error 0, skip 0
+scenario A0 exit 0 pass, A1 exit 0 pass, V2 exit 0 pass
+relay: ran 30, pass 29, fail 0, error 0, skip 1
+skip test_c1_database_and_wal_sidecars_are_private_under_permissive_umask: POSIX file modes
+currierforge: ran 47, pass 38, fail 0, error 0, skip 9
+skip test_closed_stdout_rejects_post_before_creating_store: requires closing POSIX stdout before exec
+skip test_receipt_with_closed_stdout_leaves_no_rows: requires closing POSIX stdout before exec
+skip test_post_with_full_output_device_reports_storage_outcome: requires /dev/full
+skip test_receipt_full_device_reports_commit_and_retry_keeps_one_row: requires /dev/full
+skip test_request_id_recovers_post_when_output_was_lost: requires /dev/full
+skip test_windows_and_wsl_share_updates_and_receipts: requires a Windows NTFS scratch root
+skip test_concurrent_windows_and_wsl_posts_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+skip test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+skip test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+archive offline: ran 105, pass 105, fail 0, error 0, skip 0. No git directory.
+
+Ubuntu 24.04 ext4, Python 3.14.4. The checkout objects were on ext4, with no alternates. The archive extract was on ext4.
+offline: ran 105, pass 105, fail 0, error 0, skip 0
+scenario A0 exit 0 pass, A1 exit 0 pass, V2 exit 0 pass
+relay: ran 30, pass 29, fail 0, error 0, skip 1
+skip test_windows_store_and_live_sidecars_inherit_an_owner_only_directory: Windows access rules
+currierforge: ran 47, pass 43, fail 0, error 0, skip 4
+skip test_windows_and_wsl_share_updates_and_receipts: requires a Windows NTFS scratch root
+skip test_concurrent_windows_and_wsl_posts_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+skip test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+skip test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+archive offline: ran 105, pass 105, fail 0, error 0, skip 0. No git directory.
+
+test_currierforge is the top-level module. tests.deployment.test_currierforge does not exist.
+
+Covered: the stored-blob digest on a checkout, the on-disk digest on an archive, scenarios A0, A1, and V2, relay, and the currierforge command tests that start on each system.
+Not covered: network, authentication, pairing, the relay store, native Debian, and the claim, wait, wake, debian-adapter, and local-migration suites. The opt-in mixed-runtime NTFS probes were not executed. The packet notes in this commit were not run as a test.
+Not a ship verdict.
