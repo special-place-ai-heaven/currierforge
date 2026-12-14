@@ -292,6 +292,8 @@ Copied from the research brief's "not found" list. They are still unread:
 
 ## Follow-up pull requests
 
+**Superseded order.** The owner decided on 2026-12-14 that the order in the [deployment proposal](../deployment-plan.md#decided-direction-and-build-order) stands: the G0 review, the installer, mutual TLS and the memory gateway come before relay work, and pairing is once per seat. Where the table below differs, the deployment proposal wins. The table is kept as the record of the earlier draft.
+
 Rough sizes. They are estimates, not a quote. Cost means turns and wake-ups. Each step below keeps the cheap path from Boundaries.
 
 | Order | Pull request | Depends on | Rough size | Turns and wake-ups |

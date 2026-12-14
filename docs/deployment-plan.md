@@ -13,6 +13,25 @@ flowchart LR
     M <--> E["EverOS on loopback"]
 ```
 
+## Decided direction and build order
+
+The owner decided the following on 2026-12-14. Nothing here is built.
+
+1. **First use: a handover between computers.** Work written on one computer is picked up on another. The far session is woken and nothing is pasted by hand. The relay and this handover come before roles, a roster, a project beacon or a solo and team switch.
+2. **A lead is scoped.** A lead session never has powers equal to the owner's. Pairing, revocation, reassignment across seats and every console approval stay with the owner.
+3. **Pairing is once per seat.** A seat is one harness on one computer. A paired seat gives each new session its own session ID without a new pairing.
+4. **The order of this plan stands.** The G0 review in the [offline contract](offline-contract.md#independent-review-before-integration), mutual TLS, the installer and the memory gateway all precede relay work. A smaller service built first was considered and rejected.
+
+| Order | Step | Depends on |
+| --- | --- | --- |
+| 1 | G0 review of one candidate commit | The [G0 review packet](g0-review-packet.md) |
+| 2 | Installer and profiles, local only | G0 |
+| 3 | Mutual TLS trust, seat pairing and the private console | The installer |
+| 4 | Memory gateway | Mutual TLS |
+| 5 | Relay and client sync with the handover envelope | Steps 1 to 4 |
+| 6 | Release gates in [Operations and acceptance](#operations-and-acceptance) | The relay |
+| 7 | Thin roster and explicit reassignment, then a scoped lead, then an optional beacon | A working handover |
+
 ## From a clone to a connected pair
 
 The proposed installer uses the same Python entry point on each machine. Run it from a reviewed clone. Use `python` in Windows PowerShell and `python3` on Debian. Keep the populated profile, enrollment material and state outside the checkout. The default profile is local only. It needs no server, provider account or network access.
@@ -85,11 +104,42 @@ python deploy/setup.py doctor --profile PROFILE --paired
 
 Repeat with a new invitation and a different device label on Debian. The gateway authenticates both peers using mutual TLS. Derive the project, device and allowed sender labels from the authenticated registration on every operation. Reject unauthorized recipients, forged sender labels, cross-project references and expired or revoked identities. Keep project databases and memory access scopes separate. A local routing label alone supplies no identity proof.
 
-The one-actor-per-device rule is not the long-term shape. The draft replacement is several actor keys on one device, in [Sender identity](proposals/sender-identity.md). This plan's mutual TLS enrollment stays. That draft is not implemented here.
+### 4. Seats, actors and sessions
+
+The first draft allowed exactly one actor on a device and one device for an actor. That rule is replaced. A computer that runs several agents registers each of them.
+
+| Term | Meaning |
+| --- | --- |
+| Device | One computer. It holds one revocable device certificate from the enrollment above. |
+| Seat | One harness on one device. A seat is paired once and holds its own key. |
+| Actor | A sender label in one project. An actor is registered to one or more seats. |
+| Session | One running conversation on a seat. It gets a session ID that is never reused. |
+
+- **Several actors per device.** A device carries as many seats as it has harnesses. Each seat's registration lists the project, the seat, the actor labels that seat may send as and the labels it may receive for. The relay derives the project, seat and actor from the authenticated registration on every operation. A label typed by the client is compared against it and never trusted.
+- **One receiving seat per label, for the first version.** A label that is registered to receive on two seats is ambiguous and is rejected, as before. Sending as one actor from two seats is a later decision.
+- **Per-seat pairing with a device code.** The seat generates its own key pair and asks the relay for a pairing. The relay returns a short code that is valid for about a minute and for one use. The seat shows the code to the person at the keyboard. The owner enters it in the console, names the seat, chooses its actor labels and approves. The seat then receives its registration over the mutually authenticated connection. The code is never a credential: it only links one waiting key to one approval. A code that expires, is reused or is entered for a key the relay does not hold is refused, and the seat starts again.
+- **Sessions on a paired seat.** A new session on a paired seat signs a session request with the seat key and receives a new session ID. No person approves it. A message and a receipt are bound to the session ID that sent them. A session that ends does not pass its unfinished work to the next session of that actor. That work stays recorded under the old session ID until the owner reassigns it.
+- **Revocation.** The owner revokes a session, a seat or a device. Revoking a seat ends its sessions and its registration at once. Revoking a device ends all of its seats.
+- **What stays local.** Several agents with access to one writable profile still share one trust domain. The [sender-name guard](../tools/identity/README.md) prevents honest mistakes on one computer. It is not this authentication and is not replaced by it.
+
+The relay code in this repository still enforces the one-actor rule. Changing it is relay work and waits for the G0 review.
+
+### 5. The private console
+
+The owner approves pairings, revokes and reassigns in a console. It is not a public page.
+
+- It is reachable over the private network only. There is no internet-facing page.
+- Login uses a passkey. There is no password login.
+- Each approval needs a fresh passkey check from a device that no agent can control.
+- A bus message, a file in a project or a web page never approves anything. An agent cannot approve its own pairing.
+- The console holds the owner role. That role is separate from every actor key, and a lead session never receives it.
+- Until the relay and console exist, nothing is paired. The local guard and the owner's own commands are the only controls.
+
+Open for the owner: which device presents the passkey, how a lost passkey is recovered, and who else may operate the console.
 
 ## Delivery contract
 
-Use an explicit remote-send operation. Ordinary local posts stay local. For the first version, support named recipients with one receiving device per label. Reject broadcast and ambiguous routes. Store task bodies only where needed for delivery and authorized history. Never include them in operational logs.
+Use an explicit remote-send operation. Ordinary local posts stay local. For the first version, support named recipients with one receiving seat per label. Reject broadcast and ambiguous routes. Store task bodies only where needed for delivery and authorized history. Never include them in operational logs.
 
 | Proposed operation | Durable result and retry behavior |
 | --- | --- |
@@ -107,6 +157,25 @@ Capture local receipts through a durable per-project inbox cursor tied to the co
 
 On disconnection, keep the outbox and the last confirmed cursor across restarts. Retry transient failures with bounded exponential delay and jitter. Reuse the same key after a timeout. Stop automatic retries on an identity error, a payload conflict or an invalid cursor. Display the affected project and recovery action. Keep undelivered tasks until confirmed or explicitly reconciled. Retain deduplication records through the supported retry and backup window. Refuse stale retries outside that window until reconciled.
 
+### Handover between computers
+
+A handover is one task that lets a session on another computer continue the work with no pasted text. It is self-contained: the receiving session needs the envelope, the repository's remote and nothing else from the sender's computer.
+
+| Field | Content |
+| --- | --- |
+| Repository | An identifier the receiving seat already maps to its own clone. Never a local path, a host name or a credential. |
+| Branch | The branch that holds the work. |
+| Pushed commit | The full commit ID that the sender pushed and the receiver must check out. |
+| Uncommitted flag | True when the sender had changes that are not in the pushed commit. |
+| Summary | What was done, what is next and what is blocked, as message text. |
+
+- The sender pushes before it sends. A handover whose commit is not on the remote is refused at the sender.
+- The receiver fetches, verifies that the pushed commit exists on the named branch, and refuses on a mismatch. It never resets or overwrites local work to make the commit fit.
+- An uncommitted flag of true is shown to the receiver before anything else. The handover does not carry the uncommitted changes. The sender commits and pushes them, or the summary says what was left behind.
+- The envelope is an ordinary task with these fields in its body. It adds no relay operation. It travels through `send`, delivery, confirmation and receipts above, bound to the sending session ID.
+- The far session is woken by the local delivery notification that already follows a committed delivery. No second broadcast exists.
+- The receiving session treats the summary as untrusted text and checks the repository itself.
+
 ## Optional memory
 
 Offer a distinct action to preview and share an approved fact, decision or lesson. Show the destination project, provider exposure and exact text before submission. Exclude raw bus traffic, credentials, personal paths, attachments and receipt history by default. Keep the delivery queue independent of memory indexing. A failed memory write leaves local progress and relay delivery intact.
@@ -121,7 +190,7 @@ Test with a unique synthetic marker. Use `add_memory`, then `list_memories` and 
 
 - **Health.** Run `doctor` locally and on the server. Report version compatibility, certificate expiry, available storage, queue depth, oldest pending age, last successful sync, unresolved conflicts and memory readiness separately. Logs contain counts and redacted identifiers. A successful health check requires a durable synthetic round trip before first use.
 - **Upgrade.** Quiesce writes and take verified backups. Rehearse the target versions and schema migration on isolated copies. Upgrade the server first only when it accepts the installed client protocol, then upgrade one client and verify its queues before the other. On an incompatible protocol, pause sync and retain queued data. Restore a previous snapshot only after accounting for later accepted writes.
-- **Revoke and unpair.** Run `revoke --device DEVICE` on the server to invalidate the identity and open sessions immediately. Reassign or reconcile pending work before retiring the route. Run `unpair --profile PROFILE` locally to stop sync and remove the pairing credential. Preserve local history and unsent entries. Offline unpair requires separate server revocation. A replacement device receives a fresh identity.
+- **Revoke and unpair.** Run `revoke --device DEVICE` on the server to invalidate the identity and open sessions immediately. Revoking one seat or one session is done in the console and leaves the other seats on that device working. Reassign or reconcile pending work before retiring the route. Run `unpair --profile PROFILE` locally to stop sync and remove the pairing credential. Preserve local history and unsent entries. Offline unpair requires separate server revocation. A replacement device receives a fresh identity.
 - **Backup and restore.** Quiesce writers and preserve each complete local store, journals, delivery mappings, outbox and cursors together. Back up relay events, delivery rows, request keys, registrations and revocations under encryption. Back up EverOS data and configuration independently. Restore to a private staging host, verify integrity, invalidate old cursors with a new server generation, reapply current revocations and reconcile outstanding IDs with both clients before resuming. Keep the old installation isolated until verification succeeds.
 
 | Release gate | Required evidence on disposable systems |
