@@ -62,6 +62,8 @@ The workaround uses no core change. `--from` is the role, which the core already
 
 ## Relay: several actor keys on one device
 
+**Superseded.** The [deployment proposal](../deployment-plan.md#4-seats-actors-and-sessions) now decides this: one certificate per device, one key per paired seat, and sessions on a paired seat without a new approval. Where this section differs, the deployment proposal wins. The text is kept as the record of the earlier draft.
+
 Today `relay.py` binds one device credential to exactly one actor (`authenticate`, `_device_principal`) and requires that actor to have exactly one device (`_registered_device`).
 
 Draft replacement, not built:
@@ -165,6 +167,8 @@ Offline, the roster is the local store and is marked local only. At the relay, o
 Machine alias: the owner chooses it. It lives in the private config, outside any repository. It is never a real host name.
 
 ## Console approval
+
+**Superseded.** The [deployment proposal](../deployment-plan.md#4-seats-actors-and-sessions) and its [console section](../deployment-plan.md#5-the-private-console) now decide pairing: the relay issues the code, pairing is once per seat, and the owner approves only on a matching device label and seat key fingerprint. Where this section differs, the deployment proposal wins. The text is kept as the record of the earlier draft.
 
 Not built. The deployment plan already keeps the server path on a private network route and publishes only the authenticated gateway on the private interface (`docs/deployment-plan.md`). This draft follows that baseline.
 

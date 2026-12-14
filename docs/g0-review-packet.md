@@ -17,7 +17,7 @@ Quoted from the offline contract:
 One commit is reviewed. Every reviewer checks out that commit and nothing else.
 
 - **Commit and tree.** The candidate is the commit that the review request names by its full ID, together with the tree ID that `git rev-parse COMMIT^{tree}` prints for it. A document cannot contain the ID of the commit that holds it, so the request carries both IDs and each reviewer records them.
-- **Files under review.** The candidate differs from its parent only in documents. These files decide the results and are unchanged by this packet:
+- **Files under review.** The candidate differs from its parent only in documents. These files decide the results and are unchanged by this packet. The blob IDs and the digest below belong to the version 1 fixture as it is today. If vectors are added before the review, they change and this packet is updated with them:
 
 | File | Git blob ID |
 | --- | --- |
@@ -27,10 +27,10 @@ One commit is reviewed. Every reviewer checks out that commit and nothing else.
 | `tests/deployment/test_offline.py` | `acfab8e553fe9303a0572169757054acd90a62c0` |
 | `currierforge.py` | `f015b3a551d9245e812583c78d4a937d24d901a6` |
 
-- **Fixture digest.** The contract names a fixture digest and gives no procedure. This packet proposes one that gives the same value on every system: the SHA-256 of the bytes that Git stores for the fixture at the candidate. Hash the stored bytes, not the checked-out file, because a checkout may change line endings.
+- **Fixture digest.** The contract names a fixture digest and gives no procedure. This packet proposes one that gives the same value on every system: the SHA-256 of the bytes that Git stores for the fixture at the candidate. Hash the stored bytes, not the checked-out file, because a checkout may change line endings. Use the Python command below on every system, with `python3` on Debian. A shell pipe is not safe: Windows PowerShell re-encodes piped output and gives a different value.
 
 ```text
-git show COMMIT:tests/deployment/fixtures/v1.json | sha256sum
+python -c "import hashlib, subprocess; print(hashlib.sha256(subprocess.check_output(['git', 'show', 'COMMIT:tests/deployment/fixtures/v1.json'])).hexdigest())"
 ```
 
 Expected digest: `80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb`.
@@ -39,8 +39,8 @@ Expected digest: `80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9
 
 | Command (`python3` on Debian) | Expected |
 | --- | --- |
-| `python -B -m tests.deployment.scenario A0` | Exit 0 and `"case":"A0","status":"pass"` |
-| `python -B -m tests.deployment.scenario A1` | Exit 0 and `"case":"A1","status":"pass"` |
+| `python -B -m tests.deployment.scenario A0` | Exit 0, and JSON fields `"case":"A0"` and `"status":"pass"` |
+| `python -B -m tests.deployment.scenario A1` | Exit 0, and JSON fields `"case":"A1"` and `"status":"pass"` |
 | `python -B -m unittest -v tests.deployment.test_offline` | Exit 0, 87 tests, no failure and no error |
 
 One run on Windows with Python 3.12 gave these results while this packet was written. That run is not a review. Skips are platform dependent: each reviewer records every skipped case by name, and a skip is never counted as a pass.
