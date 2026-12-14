@@ -1,0 +1,13 @@
+Base 05d7a714b78e6e41d6400e26a19a35e97775922c plus the candidate test files.
+The red is missing behaviour, not a defect in the shipped base.
+
+Windows Python 3.12.10 and Ubuntu 24.04 ext4 Python 3.14.4.
+VersionTwoTests exit 1, ran 7, pass 2, fail 5, error 0, skip 0.
+Passed on the base: test_v1_fixture_matches_the_published_digest; test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session.
+Failed:
+test_each_seat_routes_and_receives_only_its_own_labels: seat_route, seat_inbox missing.
+test_a_cursor_or_confirmation_from_another_seat_moves_nothing: decode_seat_page, seat_confirm missing.
+test_sessions_bind_ack_and_do_not_reuse_an_id: issue_session, session_result missing. This includes the new-session rule.
+test_handover_body_round_trips_and_a_missing_commit_changes_nothing: decode_handover, handover_result missing.
+test_scenario_v2_reports_the_seat_session_and_handover_checks: scenario V2 exit 2.
+Direct scenario V2 exits 2, case null, status invalid, error case_required.

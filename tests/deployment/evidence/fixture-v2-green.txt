@@ -1,0 +1,51 @@
+Candidate 489737809306d0ae0ce7de0b5fc752d92bf9e479
+Tree f67a64cb5fdf02533f5e8e40ee59410f678611ac
+Parent 05d7a714b78e6e41d6400e26a19a35e97775922c. Local archive only. Not a ship verdict.
+
+The run is a git archive of that commit. An uncommitted edit to docs/g0-review-packet.md was not in the archive.
+
+Fixture digests, SHA-256 of the bytes git stores, from the packet Python command on Windows, where git is available:
+v1.json 80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb
+v2.json f7089e8857f98537b101956cc36751dcce5b45eba4bc5de3c05627b2ec71856b
+Those hashes match the files in the Windows archive and in the Ubuntu 24.04 ext4 archive. Lengths 19903 and 16751. No CR.
+
+Windows Python 3.12.10. Every requested command exited 0.
+scenario A0 exit 0, case A0, status pass.
+scenario A1 exit 0, case A1, status pass.
+scenario V2 exit 0, case V2, status pass.
+test_offline ran 94, pass 94, fail 0, error 0, skip 0.
+test_relay ran 30, pass 29, fail 0, error 0, skip 1: test_c1_database_and_wal_sidecars_are_private_under_permissive_umask (POSIX file modes).
+test_currierforge ran 47, pass 38, fail 0, error 0, skip 9:
+test_closed_stdout_rejects_post_before_creating_store (requires closing POSIX stdout before exec)
+test_receipt_with_closed_stdout_leaves_no_rows (requires closing POSIX stdout before exec)
+test_post_with_full_output_device_reports_storage_outcome (requires /dev/full)
+test_receipt_full_device_reports_commit_and_retry_keeps_one_row (requires /dev/full)
+test_request_id_recovers_post_when_output_was_lost (requires /dev/full)
+test_windows_and_wsl_share_updates_and_receipts (requires a Windows NTFS scratch root)
+test_concurrent_windows_and_wsl_posts_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+test_windows_write_lock_excludes_wsl_post_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+test_wsl_write_lock_excludes_windows_post_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+A skip is not a pass.
+
+Ubuntu 24.04 ext4, Python 3.14.4. Every requested command exited 0.
+scenario A0 exit 0, case A0, status pass.
+scenario A1 exit 0, case A1, status pass.
+scenario V2 exit 0, case V2, status pass.
+test_offline ran 94, pass 94, fail 0, error 0, skip 0.
+test_relay ran 30, pass 29, fail 0, error 0, skip 1: test_windows_store_and_live_sidecars_inherit_an_owner_only_directory (Windows access rules).
+test_currierforge ran 47, pass 43, fail 0, error 0, skip 4:
+test_windows_and_wsl_share_updates_and_receipts (requires a Windows NTFS scratch root)
+test_concurrent_windows_and_wsl_posts_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+test_windows_write_lock_excludes_wsl_post_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+test_wsl_write_lock_excludes_windows_post_on_shared_ntfs (requires the opt-in mixed-runtime NTFS probe)
+
+Red on 05d7a714 plus these test files, and green on the candidate. That red was missing behaviour.
+Seats: test_each_seat_routes_and_receives_only_its_own_labels. seat_route and seat_inbox were missing.
+Seat scope: test_a_cursor_or_confirmation_from_another_seat_moves_nothing. decode_seat_page and seat_confirm were missing.
+Sessions, including the new-session rule: test_sessions_bind_ack_and_do_not_reuse_an_id. issue_session and session_result were missing.
+Handover body: test_handover_body_round_trips_and_a_missing_commit_changes_nothing. decode_handover and handover_result were missing.
+Scenario V2: test_scenario_v2_reports_the_seat_session_and_handover_checks. The base scenario exits 2.
+Version 1 byte identity: test_v1_fixture_matches_the_published_digest passed on the base and on the candidate. It was not red.
+Envelopes stay on version 1: test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session passed on the base and on the candidate.
+
+The vectors cover seat routing, a seat-scoped page and confirmation, issuing a session and refusing a client-chosen id, the handover body, scenario V2, and the version 1 fixture digest. They do not cover a network, authentication, pairing, or relay.py. Native Debian was not run.

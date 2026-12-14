@@ -1,0 +1,84 @@
+GREEN on de63fadc30820285e82a2558d6c56e21384ea4c0
+tree a84478e912fc2f9f8dc898c3ddf8754cf0e69b35
+parent 53d5ae0cb9cbe4f77a160d3e00a09aee5fe69796
+Local only, not pushed. The only dirty file, the review packet, was excluded by the archive.
+Not a ship verdict. A skip is not a pass.
+
+Digests matched git show and both extracts, 0 CR.
+v1.json 80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb length 19903.
+v2.json 6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954 length 27794.
+
+Authority: git check-ref-format --branch.
+Windows git 2.53.0.windows.1 and Ubuntu git 2.53.0 agreed on every fixture name.
+Windows Python 3.12.10 and Ubuntu 24.04 ext4 Python 3.14.4 agreed on the checker.
+
+Every invalid name is invalid for both on_branch values, and decode raises.
+git exit 128 for all of them except @: git exit 0 and the checker still returns invalid.
+That is the one deliberate difference. @ is shorthand for HEAD under --branch, and a handover must name a real branch.
+Valid names feature/work, release-1.2, and fix_a.b/c: git exit 0, on_branch true returns the body, on_branch false returns reconcile.
+feature//work and feat/a..b are in the invalid set and now return invalid.
+
+A project in devices and absent from edges returns forbidden and does not raise.
+A missing edges key and a missing devices key return forbidden.
+registered_principal with no devices key returns None.
+The known A LEAD to BUILDER TASK edge stays accepted. Unknown project Z stays forbidden.
+
+Tests red on 53d5ae0c and green here:
+test_handover_branch_names_follow_git_ref_format
+test_an_accept_everything_branch_check_fails_the_vector
+test_a_project_with_devices_and_no_edges_is_forbidden
+The v2 digest pin passed on that red overlay and passes here. test_offline is 103 pass, 0 fail, 0 error, 0 skip.
+
+scenario A0, A1, and V2: each exit 0, status pass, on both platforms.
+
+Windows:
+test_offline ran 103 pass 103 fail 0 error 0 skip 0
+test_relay ran 30 pass 29 fail 0 error 0 skip 1
+  test_c1_database_and_wal_sidecars_are_private_under_permissive_umask :: POSIX file modes
+test_currierforge ran 47 pass 38 fail 0 error 0 skip 9
+  test_closed_stdout_rejects_post_before_creating_store :: requires closing POSIX stdout before exec
+  test_receipt_with_closed_stdout_leaves_no_rows :: requires closing POSIX stdout before exec
+  test_post_with_full_output_device_reports_storage_outcome :: requires /dev/full
+  test_receipt_full_device_reports_commit_and_retry_keeps_one_row :: requires /dev/full
+  test_request_id_recovers_post_when_output_was_lost :: requires /dev/full
+  test_windows_and_wsl_share_updates_and_receipts :: requires a Windows NTFS scratch root
+  test_concurrent_windows_and_wsl_posts_on_shared_ntfs :: requires the opt-in mixed-runtime NTFS probe
+  test_windows_write_lock_excludes_wsl_post_on_shared_ntfs :: requires the opt-in mixed-runtime NTFS probe
+  test_wsl_write_lock_excludes_windows_post_on_shared_ntfs :: requires the opt-in mixed-runtime NTFS probe
+test_claim ran 21 pass 21
+test_wait ran 52 pass 51 skip 1
+  test_without_process_handles_the_owner_is_still_watched :: the fallback reads /proc
+wake ran 12 pass 12
+debian-adapter ran 36 pass 0 skip 36, every DebianAdapterTests method :: the Debian adapter requires Linux
+local-migration ran 33 pass 2 fail 0 error 0 skip 31, plus 1 class skip outside ran
+  The two that passed are test_each_caller_refuses_a_guarded_write_without_a_token and test_cmd_forwards_a_linux_token_path_unchanged.
+  test_native_wrappers_preserve_body_and_store_routing :: set CURRIERFORGE_TEST_WSL_DISTRO to a disposable registered test distro
+  30 LocalSwitchCases :: migration fixtures require Linux and Bash
+  LinuxLauncher did not start, 13 methods, reason: the launcher is a Linux script; Windows uses the callers.
+  Those methods: test_guarded_writes_without_the_holders_token_are_refused, test_wrong_and_revoked_tokens_are_refused, test_a_missing_or_mismatched_guard_pin_is_refused, test_the_holding_token_still_posts, test_a_read_on_a_guarded_store_needs_no_token, test_a_store_without_a_sidecar_keeps_todays_results, test_planted_guard_bytecode_does_not_run, test_planted_core_bytecode_does_not_run, test_a_symlinked_sidecar_is_refused, test_a_refused_write_leaves_no_write_intent_marker, test_a_listed_store_refuses_a_missing_directory_or_dangling_sidecar, test_wslenv_path_list_flag_is_refused_like_the_path_flag, test_a_token_file_on_a_guarded_read_is_refused.
+
+Ubuntu 24.04 ext4:
+test_offline ran 103 pass 103 fail 0 error 0 skip 0
+test_relay ran 30 pass 29 skip 1
+  test_windows_store_and_live_sidecars_inherit_an_owner_only_directory :: Windows access rules
+test_currierforge ran 47 pass 43 skip 4
+  the four NTFS probes named above. POSIX stdout and /dev/full ran and passed.
+test_claim ran 21 pass 21
+test_wait ran 52 pass 51 skip 1
+  test_owner_that_refuses_access_is_unwatched_not_gone :: Linux opens a handle on any process, so access is never refused
+wake ran 12 pass 12
+debian-adapter ran 36 pass 36 skip 0
+local-migration ran 46 pass 38 skip 8, all inside ran
+  test_cmd_forwards_a_linux_token_path_unchanged :: the callers are Windows shims
+  test_each_caller_refuses_a_guarded_write_without_a_token :: the callers are Windows shims
+  test_native_wrappers_preserve_body_and_store_routing :: wrappers require native Windows Python
+  five legacy-helper methods :: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+  test_baseline_legacy_reader_drains_queue_and_keeps_recipient_pending
+  test_baseline_real_legacy_lock_timeout_queues_and_preserves_receipt
+  test_operator_pause_drains_actual_writer_and_resume_restores_original_callers
+  test_operator_exchange_retires_legacy_and_rollback_restores_exact_layout
+  test_interrupted_legacy_drain_keeps_gate_closed_and_retains_queue
+
+Covered: scenario A0, A1, V2; offline; relay; currierforge; claim; wait; wake; debian-adapter; local-migration. Branch vectors against git check-ref-format --branch. Route fail-closed. Both digests.
+Not covered: network, authentication, pairing, the relay store, native Debian. The opt-in NTFS probe and the legacy-helper fixture were not executed.
+SymForge indexes only its own project, so this check used the git archive.
