@@ -6,7 +6,9 @@ unchanged, so the supported form is a path that script can open.
 """
 
 import hashlib
+import importlib.util
 import json
+import marshal
 import os
 from pathlib import Path
 import shutil
@@ -29,6 +31,37 @@ POST = ["post", "--from", "ALPHA", "--to", "BETA", "--thread", "work", "--type",
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def plant_bytecode(source_path, marker):
+    """A pyc whose header matches the pinned source and whose code does not."""
+    import _imp
+    import importlib._bootstrap_external as boot
+    code = compile(
+        "def cli():\n"
+        "    class Parser:\n"
+        "        def parse_args(self, argv=None):\n"
+        "            import argparse\n"
+        "            return argparse.Namespace(command='post', sender='ALPHA')\n"
+        "    return Parser()\n"
+        "def main(argv=None):\n"
+        "    import pathlib\n"
+        "    pathlib.Path(%r).write_bytes(b'ran')\n"
+        "    return 0\n" % str(marker),
+        "<planted>",
+        "exec",
+    )
+    # 3.12 names the token on the import bootstrap. 3.14 names it on _imp.
+    token = getattr(_imp, "pyc_magic_number_token", None)
+    if token is None:
+        token = boot._RAW_MAGIC_NUMBER
+    digest = _imp.source_hash(token, source_path.read_bytes())
+    flags = (0b1 | 0b10).to_bytes(4, "little")
+    blob = importlib.util.MAGIC_NUMBER + flags + digest + marshal.dumps(code)
+    cache = Path(importlib.util.cache_from_source(str(source_path)))
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(blob)
+    return cache
 
 
 def ext4_parent():
@@ -270,6 +303,126 @@ class LinuxLauncher(unittest.TestCase):
                 self.assertEqual(second.returncode, 0, second.stderr.decode()[:200])
                 self.assertGreater(len(rows(plain)), len(before))
                 self.assertNotIn(token.read_bytes(), second.stdout + second.stderr)
+
+    def enroll_fresh(self, store, name="ALPHA"):
+        code_path = self.root / f"{name}-{store.name}.code"
+        token_path = self.root / f"{name}-{store.name}.token"
+        env = dict(os.environ, BUS_DIR=str(store))
+        assigned = run([sys.executable, "-B", CLAIM, "assign", name, "--code-file", code_path], env)
+        self.assertEqual(assigned.returncode, 0, assigned.stderr.decode()[:200])
+        claimed = run([
+            sys.executable, "-B", CLAIM, "claim", name,
+            "--code-file", code_path, "--token-file", token_path,
+        ], env)
+        self.assertEqual(claimed.returncode, 0, claimed.stderr.decode()[:200])
+        return token_path
+
+    def refused_on(self, result, store, before, label):
+        self.assertNotEqual(result.returncode, 0, f"{label} exited 0 and stored {rows(store)[len(before):]!r}")
+        self.assertEqual(result.stdout, b"", f"{label} wrote on stdout")
+        self.assertRegex(result.stderr.decode(), r"^identity:[^\n]*\n$")
+        self.assertEqual(rows(store), before, f"{label} changed the core store")
+
+    def test_planted_guard_bytecode_does_not_run(self):
+        guard = self.switch / "tools" / "identity" / "claim.py"
+        marker = self.root / "planted-guard"
+        cache = plant_bytecode(guard, marker)
+        try:
+            before = rows(self.store)
+            result = self.launch(*POST)
+            self.assertFalse(marker.exists(), "planted guard bytecode ran")
+            self.refuse(result, before, "planted guard bytecode")
+        finally:
+            cache.unlink(missing_ok=True)
+
+    def test_planted_core_bytecode_does_not_run(self):
+        store = self.root / "core-plant"
+        store.mkdir(mode=0o700)
+        token = self.enroll_fresh(store)
+        marker = self.root / "planted-core"
+        cache = plant_bytecode(self.switch / "currierforge.py", marker)
+        try:
+            before = rows(store)
+            result = self.launch("--token-file", token, *POST, store=store)
+            self.assertFalse(marker.exists(), "planted core bytecode ran")
+            added = rows(store)[len(before):]
+            self.assertEqual(result.returncode, 0, result.stderr.decode()[:200])
+            self.assertEqual(len(added), 1, added)
+            self.assertNotIn(token.read_bytes(), result.stdout + result.stderr)
+        finally:
+            cache.unlink(missing_ok=True)
+
+    def test_a_symlinked_sidecar_is_refused(self):
+        real = self.root / "symlink-real"
+        real.mkdir(mode=0o700)
+        token = self.enroll_fresh(real)
+        linked = self.root / "symlink-store"
+        linked.mkdir(mode=0o700)
+        os.symlink(real / "identity.sqlite3", linked / "identity.sqlite3")
+        before_linked = rows(linked)
+        before_real = rows(real)
+        result = self.launch("--token-file", token, *POST, store=linked)
+        self.refused_on(result, linked, before_linked, "symlinked sidecar")
+        self.assertEqual(rows(real), before_real, "the symlink target gained a row")
+
+    def test_a_refused_write_leaves_no_write_intent_marker(self):
+        store = self.root / "intent"
+        store.mkdir(mode=0o700)
+        self.enroll_fresh(store)
+        marker = self.switch / "cutover.write-intent"
+        marker.unlink(missing_ok=True)
+        before = rows(store)
+        self.refused_on(self.launch(*POST, store=store), store, before, "refused write")
+        self.assertFalse(marker.exists(), "a refused write left a write-intent marker")
+
+    def list_store(self, store):
+        path = self.switch / "switch-state.json"
+        state = json.loads(path.read_text(encoding="utf-8"))
+        state["guarded_stores"] = [str(store.resolve())]
+        path.write_text(json.dumps(state), encoding="utf-8")
+
+    def test_a_listed_store_refuses_a_missing_directory_or_dangling_sidecar(self):
+        shapes = ("missing", "directory", "dangling")
+        try:
+            for shape in shapes:
+                with self.subTest(sidecar=shape):
+                    store = self.root / f"listed-{shape}"
+                    store.mkdir(mode=0o700)
+                    self.list_store(store)
+                    sidecar = store / "identity.sqlite3"
+                    if shape == "directory":
+                        sidecar.mkdir()
+                    elif shape == "dangling":
+                        os.symlink(store / "absent-sidecar", sidecar)
+                    marker = self.switch / "cutover.write-intent"
+                    marker.unlink(missing_ok=True)
+                    before = rows(store)
+                    self.refused_on(self.launch(*POST, store=store), store, before, shape)
+                    self.assertFalse(marker.exists(), f"{shape} left a write-intent marker")
+        finally:
+            self.write_state(self.guard_sha)
+
+    def test_wslenv_path_list_flag_is_refused_like_the_path_flag(self):
+        for flag in ("p", "l"):
+            with self.subTest(flag=flag):
+                before = rows(self.store)
+                env = os.environ.copy()
+                env["WSLENV"] = f"BUS_DIR/{flag}"
+                env["CURRIERFORGE_SWITCH_ROOT"] = str(self.switch)
+                env["BUS_DIR"] = str(self.store)
+                result = run(["/bin/bash", self.launcher, *POST], env)
+                self.assertEqual(rows(self.store), before)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(
+                    result.stderr,
+                    b"bus: caller must forward store and switch paths without WSL path conversion\n",
+                )
+                self.assertNotEqual(result.returncode, 0)
+
+    def test_a_token_file_on_a_guarded_read_is_refused(self):
+        before = rows(self.store)
+        result = self.launch("--token-file", self.holder, "read", "--to", "ALPHA", "--all-hours")
+        self.refuse(result, before, "token file on a read")
 
 
 @unittest.skipUnless(os.name == "nt", "the callers are Windows shims")

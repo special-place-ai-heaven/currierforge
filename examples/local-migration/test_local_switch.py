@@ -1091,6 +1091,34 @@ class LocalSwitchCases(unittest.TestCase):
                     b"switch: existing switch state belongs to another reviewed operation\n",
                 )
 
+    def test_a_command_without_maintenance_state_does_not_copy_the_guard(self):
+        self.prepare_operator_fixture()
+        claim = GUARD.resolve()
+        self.put_guard({"path": str(claim), "sha256": file_hash(claim)})
+        refused = self.run_operator("rollback")
+        copied = self.guard_copy()
+        self.assertFalse(copied.exists(), "a command with no maintenance state copied the guard")
+        detail = (refused.stderr or refused.stdout).decode("utf-8", "replace")[:400]
+        self.assertEqual(refused.returncode, 1, detail)
+        self.assertEqual(refused.stdout, b"")
+        self.assertEqual(refused.stderr, b"switch: no reviewed maintenance state exists\n")
+
+    def test_docs_say_how_an_existing_installation_adds_the_guard(self):
+        root = DRAFT.parents[1]
+        upgrade = (
+            "An existing installation adds the guard by rolling back and switching again "
+            "with a review that names the guard. The new review is not applied in place."
+        )
+        debian = "examples/debian-adapter/cf_bus.py is not wired to the guard."
+        integrations = (root / "docs" / "local-integrations.md").read_text(encoding="utf-8")
+        self.assertIn(upgrade, integrations)
+        identity = (root / "tools" / "identity" / "README.md").read_text(encoding="utf-8")
+        proposal = (root / "docs" / "proposals" / "sender-identity.md").read_text(encoding="utf-8")
+        self.assertTrue(
+            debian in identity or debian in proposal,
+            "neither identity document says the Debian adapter is not wired to the guard",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

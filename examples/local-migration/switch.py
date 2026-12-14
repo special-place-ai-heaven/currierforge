@@ -631,14 +631,16 @@ def main(argv=None):
             state = state_for(args)
             if state is not None and any(state.get(key) != review[key] for key in REVIEW_PINS):
                 raise MigrationError("persisted switch pins differ from the review")
-            align_guard(args, review, state)
             if args.command == "pause":
                 result = pause(args, review, state)
+                align_guard(args, review, state_for(args))
             elif state is None:
                 raise MigrationError("no reviewed maintenance state exists")
             elif args.command == "swap":
+                align_guard(args, review, state)
                 result = swap(args, review, new_launcher, state)
             else:
+                align_guard(args, review, state)
                 result = recover(args, review, state)
     except BlockingIOError:
         print("switch: active launcher or maintenance call; retry after it exits", file=sys.stderr)

@@ -6,6 +6,7 @@ and done under a label it does not hold. The failure is that assertion, not
 a missing import. When the guard is present, the same checks go through it.
 """
 
+import hashlib
 import importlib.util
 import io
 import os
@@ -854,6 +855,56 @@ class IdentityClaim(unittest.TestCase):
         invalid = ctypes.c_void_p(-1).value
         self.assertNotEqual(handle, invalid, 'could not hold the code file open')
         self.addCleanup(lambda: kernel.CloseHandle(handle))
+
+    def assert_unsupported_sidecar(self, argv, label, before):
+        try:
+            code, out, err = self.identity(argv)
+        except Exception as error:
+            self.fail('%s raised %s instead of an identity line' % (label, type(error).__name__))
+        self.assertNotEqual(code, 0, '%s was accepted' % label)
+        self.assertEqual(out, '')
+        self.assertRegex(err, r'^identity:[^\n]*\n$')
+        self.assertNotIn('Traceback', err)
+        self.assertIn('not a supported sidecar', err)
+        self.assertEqual(self.store_rows(), before, '%s changed the core store' % label)
+
+    def write_foreign_sidecar(self, token):
+        path = self.store / 'identity.sqlite3'
+        path.unlink()
+        digest = hashlib.sha256(token).digest()
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE sessions (session_id TEXT, name TEXT, token_hash BLOB, ended TEXT)')
+        db.execute(
+            'INSERT INTO sessions (session_id, name, token_hash, ended) VALUES (?, ?, ?, NULL)',
+            ('s-foreign', 'ALPHA', digest),
+        )
+        db.execute('PRAGMA application_id = 1')
+        db.execute('PRAGMA user_version = 9')
+        db.commit()
+        db.close()
+
+    def test_a_damaged_or_foreign_sidecar_is_refused_in_check_and_run(self):
+        holder = self.enroll('ALPHA')
+        before = self.store_rows()
+        path = self.store / 'identity.sqlite3'
+        real = path.read_bytes()
+        check = ['check', 'ALPHA', '--token-file', str(holder['token_path'])]
+        post = [
+            'run', '--token-file', str(holder['token_path']), '--',
+            'post', '--from', 'ALPHA', '--to', 'BETA', '--thread', 'work',
+            '--type', 'FYI', '--body', 'must not land',
+        ]
+        try:
+            path.write_bytes(b'not a database\n')
+            for label, argv in (('damaged check', check), ('damaged run', post)):
+                with self.subTest(case=label):
+                    self.assert_unsupported_sidecar(argv, label, before)
+            self.write_foreign_sidecar(holder['token'])
+            for label, argv in (('foreign check', check), ('foreign run', post)):
+                with self.subTest(case=label):
+                    self.assert_unsupported_sidecar(argv, label, before)
+        finally:
+            path.write_bytes(real)
 
 
 if __name__ == '__main__':

@@ -272,7 +272,7 @@ Five questions from the review. The review pack lists them and does not write a 
 
 | Question | Default the owner can overrule |
 |---|---|
-| How much of the review this pull request includes | This pull request wires the bus helpers and the waiter's confirm through the guard. The guard, this draft, and the identity test in both CI jobs are already on main |
+| How much of the review this pull request includes | This pull request wires the bus helpers and the waiter's confirm through the guard. examples/debian-adapter/cf_bus.py is not wired to the guard. The guard, this draft, and the identity test in both CI jobs are already on main |
 | Who may assign and revoke | The owner, because the owner said so. Nothing in the local tool enforces that. Revoke stays by name. It does not take a session id |
 | Resume for the local guard | Harness-proof resume is dropped here. The relay handles it later |
 | Role-addressed receipts | Pass `--from` as the role the core already accepts. No core change. The core store then shows the role, not the session |
@@ -312,4 +312,4 @@ Rough sizes. They are estimates, not a quote. Cost means turns and wake-ups. Eac
 
 Lead spawning is deferred. It is not a row above.
 
-The helper wiring is this pull request. The relay contract comes before the VPS, so cross-computer handovers are not built on the one-actor-per-device rule. Pairing is part of that VPS step, so a second computer is not approved by a pasted phrase.
+The local helpers and the waiter's confirm are wired in this pull request. examples/debian-adapter/cf_bus.py is not wired to the guard. The relay contract comes before the VPS, so cross-computer handovers are not built on the one-actor-per-device rule. Pairing is part of that VPS step, so a second computer is not approved by a pasted phrase.
