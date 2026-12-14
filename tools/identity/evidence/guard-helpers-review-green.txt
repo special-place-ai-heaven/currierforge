@@ -1,0 +1,87 @@
+PR 7 green, candidate 31458f639377c958db6f3a576851d130dea1c480
+Tree df3056c867257607bdab1f3e534e83316a6d1677. Parent e3893909. Local only, not pushed.
+The run used a git archive of that commit, not the work tree. Core hash ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493, 27047 bytes, no CR. Not a ship verdict.
+
+Archive checks, both extracts
+- tools/wake-waiter/SHA256SUMS: sha256sum -c passed. Every line OK, exit 0.
+- examples/debian-adapter matches main 05d7a714: 5 files, none only on one side, no hash difference.
+- pr7-red.txt still names e3893909. This file does not replace it.
+
+Counts are ran/pass/fail/error/skip. A skip is not a pass. Every command exited 0. No failures and no errors.
+
+Windows, Python 3.12.10
+- test_currierforge: 47/38/0/0/9. Skips are POSIX stdout, /dev/full, the mixed-runtime NTFS probe, and a Windows NTFS scratch.
+- debian-adapter: 36/0/0/0/36. The adapter requires Linux.
+- tools/wake: 12/12/0/0/0
+- test_offline: 87/87/0/0/0
+- test_relay: 30/29/0/0/1. Skip is POSIX file modes.
+- wake-waiter: 52/51/0/0/1. Skip is the proc fallback.
+- identity: 21/21/0/0/0
+- local-migration: ran 33, pass 2, fail 0, error 0, summary skipped 32. The 32 are 30 Linux switch methods, the native-wrapper method, and the Linux launcher class setup. The class setup is outside ran. W2, W3, W4, and W6 do not run here.
+
+Ubuntu 24.04, Python 3.14.4, private ext4
+- test_currierforge: 47/43/0/0/4. The four skips are the mixed-runtime NTFS probe and the Windows NTFS scratch.
+- debian-adapter: 36/36/0/0/0
+- tools/wake: 12/12/0/0/0
+- test_offline: 87/87/0/0/0
+- test_relay: 30/29/0/0/1. Skip is Windows access rules.
+- wake-waiter: 52/51/0/0/1. Skip is that Linux opens a handle on any process, so access is never refused.
+- identity: 21/21/0/0/0
+- local-migration: 46/38/0/0/8. The 8 skips are the 2 Windows caller methods, 5 legacy-helper methods, and the native-wrapper method.
+
+Red on e3893909, green on this candidate
+
+W1, both systems. A confirm with the store left out no longer records a delivery. Removing the sidecar after a guarded notice no longer records one either.
+- test_confirm_with_no_store_and_bus_dir_unset_records_nothing
+- test_confirm_with_no_store_and_an_empty_bus_dir_records_nothing
+- test_confirm_with_an_empty_store_records_nothing
+- test_confirm_with_a_missing_store_records_nothing
+- test_confirm_with_a_different_store_records_nothing
+- test_a_pending_notice_without_a_recorded_store_is_refused
+- test_the_announcement_records_the_store_and_the_holding_token_confirms
+- test_the_announcement_records_that_a_guarded_store_was_guarded
+- test_the_announcement_records_that_an_unguarded_store_was_not_guarded
+- test_confirm_refuses_a_guarded_notice_after_the_sidecar_is_removed
+- test_a_notice_with_a_store_but_no_guarded_field_is_refused
+- test_a_damaged_sidecar_is_an_identity_refusal_in_the_waiter
+- test_a_foreign_sidecar_is_an_identity_refusal_in_the_waiter
+
+W2, Ubuntu only. Planted hash-matched bytecode did not run.
+- test_planted_guard_bytecode_does_not_run
+- test_planted_core_bytecode_does_not_run
+
+W3, Ubuntu only. A symlink, a listed missing sidecar, a directory, and a dangling sidecar were refused, and the refused write left no write-intent marker.
+- test_a_symlinked_sidecar_is_refused
+- test_a_listed_store_refuses_a_missing_directory_or_dangling_sidecar
+- test_a_refused_write_leaves_no_write_intent_marker
+
+W4, Ubuntu only. Rollback with no maintenance state did not copy the guard. The upgrade sentence and the Debian unwired sentence are in the docs.
+- test_a_command_without_maintenance_state_does_not_copy_the_guard
+- test_docs_say_how_an_existing_installation_adds_the_guard
+
+W5, both systems. Damaged and foreign sidecars are an identity line, not a traceback.
+- test_a_damaged_or_foreign_sidecar_is_refused_in_check_and_run
+- the two waiter methods listed under W1
+
+W6, Ubuntu only. WSLENV /l is refused with the bus line, and a token file on a guarded read is refused.
+- test_wslenv_path_list_flag_is_refused_like_the_path_flag
+- test_a_token_file_on_a_guarded_read_is_refused
+
+Not a red-to-green
+- An unguarded confirm with no --store already passed on e3893909.
+- Foreign run already refused. Foreign check was the red half, and that method is green here.
+- WSLENV /p already refused. /l was the red half, and that method is green here.
+- The later-review refusal already passed.
+
+What cannot run where
+- The launcher is bash. Its methods ran only under Ubuntu 24.04. Native Windows skipped the class.
+- The callers ran only on Windows. Linux skipped them.
+- Switch operator tests need Linux and Bash. Windows skipped them, including the two W4 tests.
+- The Debian adapter ran only under Ubuntu 24.04. Native Debian was not used.
+- Live stores and installed helpers were not used.
+- The legacy-helper directory variable was unset, so five methods skipped on Ubuntu.
+- The disposable distro variable was unset, so the native-wrapper method skipped on Windows. On Ubuntu it skips because it needs native Windows Python.
+
+Covered: the seven requested commands on both systems, the waiter checksum on both extracts, the Debian adapter tree against 05d7a714, and W1 through W6 where each can run. The removed-sidecar case is in W1 and passed on both systems.
+
+Not covered: native Debian, live stores, installed helpers, and W2, W3, W4, and W6 on Windows. This green check is not a ship verdict.

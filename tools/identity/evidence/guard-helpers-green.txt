@@ -1,0 +1,77 @@
+Guard helpers green, candidate 0ec4561d5c17139aa969df8d22aca510b3f675a1
+Tree 32fa2a9c47287bd8aa0beef83d410145b52ab010. Base fa8b48c3. Local only, not pushed.
+The run used a git archive of that commit, not the work tree. Core hash ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493. Not a ship verdict.
+
+Archive checks
+- tools/wake-waiter/SHA256SUMS: sha256sum -c passed on the Ubuntu extract. Every line OK, exit 0.
+- examples/debian-adapter matches the base archive: 5 files, none only on one side, no hash difference.
+- The four test files in the archive match the hashes recorded in red.txt.
+
+Counts are ran/pass/fail/error/skip by test method. Every command exited 0. No failures and no errors.
+
+Windows, Python 3.12.10
+- test_currierforge: 47/38/0/0/9. Skips are POSIX stdout, /dev/full, the mixed-runtime NTFS probe, and a Windows NTFS scratch.
+- debian-adapter: 36/0/0/0/36. The adapter requires Linux.
+- tools/wake: 12/12/0/0/0
+- deployment test_offline and test_relay: 117/116/0/0/1. Skip is POSIX file modes.
+- wake-waiter: 38/37/0/0/1. Skip is the proc fallback.
+- identity: 20/20/0/0/0
+- local-migration: Ran 31, summary skipped=30 including the Linux class setup. 2 caller methods passed. 28 switch methods and 1 existing caller method skipped.
+
+Ubuntu 24.04, Python 3.14.4, private ext4
+- test_currierforge: 47/43/0/0/4. The four skips are the mixed-runtime NTFS probe and the Windows NTFS scratch.
+- debian-adapter: 36/36/0/0/0
+- tools/wake: 12/12/0/0/0
+- deployment: 117/116/0/0/1. Skip is Windows access rules.
+- wake-waiter: 38/37/0/0/1. Skip is that Linux opens a handle on any process, so access is never refused.
+- identity: 20/20/0/0/0
+- local-migration: 37/29/0/0/8. The 8 skips are the 2 Windows caller methods, 5 legacy-helper methods, and the native-wrapper method.
+
+Red on fa8b48c3, green on this candidate
+
+Launcher, Ubuntu only
+- test_guarded_writes_without_the_holders_token_are_refused
+- test_wrong_and_revoked_tokens_are_refused
+- test_a_missing_or_mismatched_guard_pin_is_refused
+- test_the_holding_token_still_posts
+- test_a_store_without_a_sidecar_keeps_todays_results. The no-token half already passed on the base. The token-file half failed there, so the method failed on the base and passed here.
+
+Callers, Windows only
+- test_each_caller_refuses_a_guarded_write_without_a_token
+- test_cmd_forwards_a_linux_token_path_unchanged. This method uses only a Linux absolute token-file path. It does not exercise the equals spelling or a Windows or UNC token path. The Linux holding-token method covers both spellings.
+
+Waiter, both systems
+- test_guarded_confirm_without_a_token_records_nothing
+- test_guarded_confirm_rejects_the_wrong_and_revoked_token
+- test_guarded_confirm_with_the_holding_token_records_delivery
+- test_confirm_without_store_still_checks_a_resolved_guarded_store
+
+Check, both systems
+- test_check_says_whether_the_live_session_holds_the_name
+
+Switch, Ubuntu only
+- test_a_reviewed_guard_is_copied_and_a_repeat_keeps_it
+- test_a_guard_whose_hash_differs_from_the_review_is_refused
+
+Not a red-to-green
+- test_a_review_without_a_guard_copies_nothing_and_stores_no_pin already passed on the base.
+- test_a_later_review_that_drops_the_guard_or_names_another_pin_is_refused matched the base refusal line after the wording change. It passed here. It does not show that the base lacked the line.
+
+Already passing on the base, and still passing
+- A guarded read with no token.
+- Watching a guarded store with no token.
+- Confirm on a store with no sidecar and no token.
+- A post with no sidecar and no token.
+
+What cannot run where
+- The launcher is bash. Its methods ran only under Ubuntu 24.04. Native Windows skipped the class.
+- The three callers ran only on Windows, through Ubuntu 24.04. Linux skipped them. bus.cmd does not run on Linux.
+- Switch operator tests need Linux, Bash, and an ext4 scratch. Windows skipped them.
+- The Debian adapter ran only under Ubuntu 24.04. Native Debian was not used.
+- Docs were not executed. Live stores were not used.
+- The legacy-helper directory variable was unset, so the five legacy-helper methods skipped on Ubuntu.
+- The disposable distro variable was unset, so the older native-wrapper method skipped on Windows. On Ubuntu that method skips because it needs native Windows Python.
+
+Covered: the seven requested commands on both systems, the waiter pin file on the Ubuntu extract, the Debian adapter tree against the base, and the named behaviours (launcher with no token, wrong and revoked token, missing or mismatched guard pin, callers, holding token, no sidecar, waiter confirm, check, switch guard install).
+
+Not covered: native Debian, live stores, docs as executed checks, a Windows or UNC token path and the equals spelling on the Windows caller test, and the legacy-helper and older native-wrapper opt-ins. This green check is not a ship verdict.

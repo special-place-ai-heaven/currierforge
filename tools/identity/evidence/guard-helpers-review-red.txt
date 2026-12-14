@@ -1,0 +1,39 @@
+PR 7 red on archive of e3893909600883c8d0490b7668383981151ead62.
+The product tree is that commit. The four test files below are overlaid. The work tree was not the red tree.
+Not a ship verdict. Green waits for the candidate commit. Native Debian was not run.
+
+Hashes (LF, no CR):
+tools/wake-waiter/test_wait.py 21be8823723ca3bc10bcd3e24163c60ef76e7a84f202c9c222eb736a92233669 29248
+tools/identity/test_claim.py 2efd72e722d4664576149eb0c1c4b60b09590cbd278b14f51353b96cc2af932e 41495
+examples/local-migration/test_guard_launcher.py c27da3ba251ba2302c8a8adb033ba39c0ce8be1ba99acbbe94ec3bc732fb46ec 27708
+examples/local-migration/test_local_switch.py 1ada0ebda88af116b457d60530d515ca0887f4ef7e30fcbf0e5bcdea7ded4144 57476
+currierforge.py still ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493
+
+Contract the tests call. Post a change before diverging.
+W1. announce records store as the resolved wait --store path in the pending JSON, and guarded as a boolean: true when identity.sqlite3 was a file at announce, false when it was not. confirm checks that recorded store, never the caller's --store or BUS_DIR. No recorded store is refused. A store with no guarded field is refused, even with a holding token. An explicit --store that differs is refused. A notice with guarded true is still refused with no token after the sidecar file is removed. Refusal: non-zero exit, one identity: line, pending file kept, nothing appended as delivered. The removal check writes guarded true into the notice itself, so the failure is the recorded delivery, not the missing key.
+W2. The launcher runs the pinned claim bytes and the pinned core bytes. A hash-matched pyc beside either file must not run. The planted module defines cli() and main(); main writes a marker and returns 0.
+W3. A symlinked identity.sqlite3 is refused. switch-state.json guarded_stores is a list of resolved store path strings. The tests pre-seed that list; they do not require the launcher to append it. On a listed store a missing, directory, or dangling sidecar refuses a write. A refused write leaves no cutover.write-intent marker. An unlisted store with no sidecar stays as today.
+W4. A command with no maintenance state must not copy the guard. rollback then exits 1 with stderr "switch: no reviewed maintenance state exists" and tools/identity/claim.py absent. docs/local-integrations.md must contain: "An existing installation adds the guard by rolling back and switching again with a review that names the guard. The new review is not applied in place." tools/identity/README.md or docs/proposals/sender-identity.md must contain: "examples/debian-adapter/cf_bus.py is not wired to the guard." An in-place review change stays refused.
+W5. check, run, and the waiter. Damaged sidecar bytes are one identity line containing "not a supported sidecar", not DatabaseError and not a traceback. A foreign sqlite file (application id 1, user version 9) with a matching token hash is refused the same way. Waiter confirm records nothing and keeps the pending notice.
+W6. WSLENV BUS_DIR/l is the same refusal as /p: stderr "bus: caller must forward store and switch paths without WSL path conversion". A --token-file on a guarded read is an identity refusal through the launcher.
+
+What already passes:
+Unguarded confirm with no --store and BUS_DIR unset still records delivery.
+The existing holding-token confirm, with --store pointing at the guarded store, still records delivery. The new test also requires the recorded store path, so that method fails now.
+Foreign run already refuses. Foreign check accepts.
+WSLENV /p already refuses. /l does not.
+The two Windows caller checks still pass. The six existing Linux launcher checks still pass.
+The 20 existing claim checks still pass. The 23 existing switch checks that ran on ext4 still pass. The later-review refusal is unchanged.
+One pre-existing waiter skip remains on each system (proc fallback on Windows, the access-refused owner check on Linux).
+
+Red, archive of e3893909. Python 3.12.10 on Windows, Python 3.14.4 on Ubuntu 24.04 ext4. A skip is not a pass.
+Windows test_wait: exit 1, ran 52, pass 38, fail 13, skip 1. Eleven failures record a delivery with no token, or after the sidecar was removed, or for a notice that has a store and no guarded field. The announcement records neither the store nor guarded (missing guarded is None, not true, and not false). A damaged sidecar prints Traceback instead of an identity line. The unguarded confirm with no --store still passes. Claim, launcher, and switch were not re-run: those three files did not change.
+Windows test_claim: exit 1, ran 21, pass 20, fail 1 method (damaged check and damaged run raise DatabaseError; foreign check is accepted).
+Windows test_guard_launcher: exit 0, ran 2, pass 2, skip 1 class. W2, W3, and W6 do not run here.
+Windows test_local_switch: exit 0, ran 30, skip 30. W4 does not run here.
+WSL test_wait: exit 1, ran 52, pass 38, fail 13, skip 1. Same thirteen failures. Re-run after the guarded-field tests were added.
+WSL test_claim: exit 1, ran 21, pass 20, fail 1 method. Same three subtests.
+WSL test_guard_launcher: exit 1, ran 15, pass 6, fail 7 methods (9 failure lines), skip 2. Planted guard bytecode ran. Planted core bytecode ran. Symlink, missing, directory, and dangling sidecar each stored a post. A refused write left the write-intent marker. BUS_DIR/l returned the token identity line. A token file on a read exited 0.
+WSL test_local_switch: exit 1, ran 30, pass 23, fail 2, skip 5. Rollback with no state copied the guard. The upgrade sentence is absent.
+
+Gaps: no live store, no installed helper, native Debian not run, debian-adapter not edited, not a ship verdict.

@@ -1,0 +1,85 @@
+Guard helpers red, base fa8b48c3
+
+The red ran on that commit plus the new tests only. Uncommitted product edits in the branch were not part of this run. Core hash ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493. Not a ship verdict. Green waits for the candidate commit.
+
+Tests touched
+- examples/local-migration/test_guard_launcher.py 92cb034c5acaca312d49499043f128c8822a43019662fdc70ca59eee41e9865b
+- examples/local-migration/test_local_switch.py fb11b9041bb848850c7dc017718838b26ff54e35176a9bb2fa6db600e32db5b3
+- tools/wake-waiter/test_wait.py 13ed8fa88dd82d1e3d5dcd5fca0b6c8b8e312dc2b583aabb55a4c7caae20e4ed
+- tools/identity/test_claim.py 644cffcbeac22f662bf42467feede3dcc6e6fd323072278f00c7c289a044cecc
+
+Defect shown: a guarded store still accepts the write
+- Launcher, no token: post, ack, done, and seen each stored a row and exited 0.
+- Launcher, sidecar present, guard pin missing or mismatched: the post stored a row and exited 0.
+- Windows callers local-bin/bus.cmd, local-bin/bus, and agent-bus/bus.sh: each stored post, ack, done, and seen with no token and exited 0.
+- Waiter confirm with no token recorded delivery and removed the pending notice.
+- Waiter confirm with the store flag omitted, after a watch, also recorded delivery.
+
+Not implemented yet, so these fail without storing the guarded write
+- A right token, both token-file forms: the core rejects the option, exit 2.
+- A wrong or revoked token: there is no identity line. The core prints usage.
+- No sidecar, with a token file: the core rejects the option, exit 2. The same post with no token already passes.
+- check with the holding token: exit 1, identity unknown command. Wrong, missing, and revoked already pass only because that unknown command looks like a refusal.
+- Waiter confirm with a token file: argparse exit 2. The notice stays.
+
+Already passing on this base
+- A guarded read with no token.
+- Watching a guarded store with no token.
+- Confirm on a store with no sidecar and no token.
+
+Platform
+- The launcher is a Linux script. It ran under Ubuntu 24.04 from a private ext4 directory. Native Windows cannot run it.
+- The three callers are Windows shims. They ran on Windows through Ubuntu 24.04. They do not run inside Linux, and bus.cmd does not run on Linux.
+- The callers forward a token path unchanged. The supported form is a path the launcher can open. Both token-file spellings are in the Linux tests. The Windows test uses a Linux absolute path. On this base that path is rejected as an unknown option, so path translation was not the failure.
+
+Focused red exits
+- Windows check exit 1. Waiter exit 1 (ran 6, pass 2, fail 4). Callers exit 1 (ran 2, 13 subtest failures).
+- Ubuntu launcher exit 1 (ran 6, pass 1, 17 subtest failures). Check exit 1. Waiter exit 1 (ran 6, pass 2, fail 4).
+
+Baseline, same commit, counts are ran/pass/fail/error/skip by test method
+Windows
+- test_currierforge exit 0: 47/38/0/0/9
+- debian-adapter exit 0: 36/0/0/0/36, skipped because the adapter requires Linux
+- tools/wake exit 0: 12/12/0/0/0
+- deployment exit 0: 117/116/0/0/1, skip POSIX file modes
+- wake-waiter exit 1: 38/33/4/0/1, skip is the proc fallback. The 4 failures are the new confirm tests.
+- identity exit 1: 20/19/1/0/0. The failure is the new check.
+- local-migration exit 1: 27 ran, 0 pass, 2 fail, 0 error, 25 skip. The 2 failures are the new caller tests (13 subtests). The summary counts one extra skip for the Linux class setup.
+
+Ubuntu 24.04, private ext4
+- test_currierforge exit 0: 47/43/0/0/4
+- debian-adapter exit 0: 36/36/0/0/0
+- tools/wake exit 0: 12/12/0/0/0
+- deployment exit 0: 117/116/0/0/1, skip Windows access rules
+- wake-waiter exit 1: 38/33/4/0/1
+- identity exit 1: 20/19/1/0/0
+- local-migration exit 1: 33 ran, 20 pass, 5 fail, 0 error, 8 skip. The 5 failures are the new launcher tests (17 subtests).
+
+No pre-existing failures. New-test failures are the red.
+
+Receipt retry, checked on this commit's core alone
+- A private store, one task. The first ack, done, and seen each exit 0, print ok, and store one row.
+- The same command again exits 0, prints ok, and does not add a row.
+- The holding-token test now gives each token-file spelling its own task. On this base those calls still fail because the option is unknown, exit 2. The no-token post, ack, done, and seen still store a row.
+
+Switch coverage, same base, private ext4
+- A review with no guard object pauses, copies nothing, and stores no guard pin. This already passes.
+- A review with the guard object still pauses and does not copy the guard file. The repeat is not reached.
+- A review whose guard hash does not match the file still pauses and writes switch state. The guard file is not created, and the stored state has no guard pin.
+- A later review that drops the object, or names another pin, exits 1 with an empty stdout. The stderr line is "existing switch state belongs to another reviewed operation". The copied file and the stored state are left as they were. On this base there was no copy and no pin to keep. The corrected assertion matches that line, so this one check passes on the base. It does not show the missing copy.
+- The base run before this wording change was 4 methods, 1 passed, 3 failed, suite exit 1. The later-review failure was only the old persisted-pins wording. The copy and the hash checks are the red that remains.
+
+Work tree check, not the base and not a candidate commit
+- The uncommitted switch copies the exact guard bytes, stores the pin, and a second pause keeps both. A mismatched guard hash is refused with "input hash did not match", and neither the file nor the state is written.
+- The later-review check now expects that other-operation line, an empty stdout, exit 1, and an unchanged copy and pin. All four switch checks passed on the work tree. Suite exit 0.
+- Not a ship verdict.
+
+Renamed refusal tests, same base, assertions unchanged
+- Linux launcher test_guarded_writes_without_the_holders_token_are_refused: post, ack, done, and seen each stored a row and exited 0. Suite exit 1.
+- Windows test_each_caller_refuses_a_guarded_write_without_a_token: all three callers stored post, ack, done, and seen with no token and exited 0. Ran 1, 12 subtest failures, suite exit 1.
+
+Gaps
+- Green has not started.
+- Nothing under the Debian adapter changed.
+- The waiter pin file was not edited by this run. On the commit it still names the old test file. The working tree pin was changed separately and now matches the new test file. This run did not execute the pin check.
+- Docs, native Debian, and live stores were not covered.

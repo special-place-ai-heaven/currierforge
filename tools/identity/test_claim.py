@@ -6,6 +6,7 @@ and done under a label it does not hold. The failure is that assertion, not
 a missing import. When the guard is present, the same checks go through it.
 """
 
+import hashlib
 import importlib.util
 import io
 import os
@@ -795,6 +796,49 @@ class IdentityClaim(unittest.TestCase):
         self.assertRegex(out, r'^\S+\n$')
         self.assertGreaterEqual(len(token), 16)
 
+    def test_check_says_whether_the_live_session_holds_the_name(self):
+        holder = self.enroll('ALPHA')
+        other = self.enroll('BETA')
+        sidecar = self.store / 'identity.sqlite3'
+        before = self.store_rows()
+        side = sidecar.read_bytes()
+
+        def check(name, token):
+            return self.identity(['check', name, '--token-file', str(token)])
+
+        def unchanged():
+            self.assertEqual(self.store_rows(), before)
+            self.assertEqual(sidecar.read_bytes(), side)
+
+        with self.subTest(token='right'):
+            code, out, err = check('ALPHA', holder['token_path'])
+            unchanged()
+            self.assertEqual(out, '')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+            self.assertEqual(code, 0, err)
+        with self.subTest(token='wrong'):
+            code, out, err = check('ALPHA', other['token_path'])
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+        with self.subTest(token='missing'):
+            code, out, err = check('ALPHA', self.root / 'missing.token')
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+        self.identity(['revoke', 'ALPHA', '--by', 'BETA'])
+        side = sidecar.read_bytes()
+        with self.subTest(token='revoked'):
+            code, out, err = check('ALPHA', holder['token_path'])
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+
     def hold_code_file(self, path):
         """Keep a Windows handle that allows reading but not deleting."""
         import ctypes
@@ -811,6 +855,56 @@ class IdentityClaim(unittest.TestCase):
         invalid = ctypes.c_void_p(-1).value
         self.assertNotEqual(handle, invalid, 'could not hold the code file open')
         self.addCleanup(lambda: kernel.CloseHandle(handle))
+
+    def assert_unsupported_sidecar(self, argv, label, before):
+        try:
+            code, out, err = self.identity(argv)
+        except Exception as error:
+            self.fail('%s raised %s instead of an identity line' % (label, type(error).__name__))
+        self.assertNotEqual(code, 0, '%s was accepted' % label)
+        self.assertEqual(out, '')
+        self.assertRegex(err, r'^identity:[^\n]*\n$')
+        self.assertNotIn('Traceback', err)
+        self.assertIn('not a supported sidecar', err)
+        self.assertEqual(self.store_rows(), before, '%s changed the core store' % label)
+
+    def write_foreign_sidecar(self, token):
+        path = self.store / 'identity.sqlite3'
+        path.unlink()
+        digest = hashlib.sha256(token).digest()
+        db = sqlite3.connect(path)
+        db.execute('CREATE TABLE sessions (session_id TEXT, name TEXT, token_hash BLOB, ended TEXT)')
+        db.execute(
+            'INSERT INTO sessions (session_id, name, token_hash, ended) VALUES (?, ?, ?, NULL)',
+            ('s-foreign', 'ALPHA', digest),
+        )
+        db.execute('PRAGMA application_id = 1')
+        db.execute('PRAGMA user_version = 9')
+        db.commit()
+        db.close()
+
+    def test_a_damaged_or_foreign_sidecar_is_refused_in_check_and_run(self):
+        holder = self.enroll('ALPHA')
+        before = self.store_rows()
+        path = self.store / 'identity.sqlite3'
+        real = path.read_bytes()
+        check = ['check', 'ALPHA', '--token-file', str(holder['token_path'])]
+        post = [
+            'run', '--token-file', str(holder['token_path']), '--',
+            'post', '--from', 'ALPHA', '--to', 'BETA', '--thread', 'work',
+            '--type', 'FYI', '--body', 'must not land',
+        ]
+        try:
+            path.write_bytes(b'not a database\n')
+            for label, argv in (('damaged check', check), ('damaged run', post)):
+                with self.subTest(case=label):
+                    self.assert_unsupported_sidecar(argv, label, before)
+            self.write_foreign_sidecar(holder['token'])
+            for label, argv in (('foreign check', check), ('foreign run', post)):
+                with self.subTest(case=label):
+                    self.assert_unsupported_sidecar(argv, label, before)
+        finally:
+            path.write_bytes(real)
 
 
 if __name__ == '__main__':

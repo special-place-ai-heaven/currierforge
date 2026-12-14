@@ -7,7 +7,10 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
+import types
 from pathlib import Path
 
 def native_path(value, *, argv_path=False):
@@ -47,6 +50,140 @@ def body_file_args(argv):
             yield value
 
 
+READ_COMMANDS = {"read", "inbox", "fetch", "archive", "help", "-h", "--help"}
+
+
+def take_token_file(argv):
+    # Leading option only. Callers forward the path unchanged.
+    if not argv:
+        return None, argv
+    if argv[0] == "--token-file":
+        if len(argv) < 2 or argv[1].startswith("--"):
+            raise ValueError("token file path is required")
+        return native_path(argv[1], argv_path=True), argv[2:]
+    if argv[0].startswith("--token-file="):
+        value = argv[0].partition("=")[2]
+        if value == "":
+            raise ValueError("token file path is required")
+        return native_path(value, argv_path=True), argv[1:]
+    return None, argv
+
+
+def identity_refusal(detail):
+    print(f"identity: {detail}", file=sys.stderr)
+    return 1
+
+
+def pinned_module(source, name):
+    module = types.ModuleType(name)
+    exec(compile(source, f"<{name}>", "exec"), module.__dict__)
+    return module
+
+
+def run_guard(root, state, token_file, argv, core_source):
+    guard_pin = state.get("guard_sha256")
+    path = root / "tools" / "identity" / "claim.py"
+    if not isinstance(guard_pin, str) or re.fullmatch(r"[0-9a-f]{64}", guard_pin) is None:
+        return identity_refusal("guarded store has no guard pin")
+    try:
+        guard_source = path.read_bytes()
+    except OSError:
+        return identity_refusal("guard pin did not match")
+    if hashlib.sha256(guard_source).hexdigest() != guard_pin:
+        return identity_refusal("guard pin did not match")
+    core = pinned_module(core_source, "pinned_currierforge")
+    namespace = {"__name__": "pinned_claim", "__file__": str(path)}
+    exec(compile(guard_source, "<pinned claim>", "exec"), namespace)
+    namespace["_CORE"] = core
+    namespace["_BEFORE_CORE"] = lambda: note_write_intent(root)
+    claim_argv = ["run", "--", *argv]
+    if token_file is not None:
+        claim_argv = ["run", "--token-file", token_file, "--", *argv]
+    return namespace["main"](claim_argv)
+
+
+def sidecar_kind(store):
+    path = Path(store) / "identity.sqlite3"
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "error"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    if stat.S_ISDIR(info.st_mode):
+        return "directory"
+    return "other"
+
+
+def store_keys(value):
+    keys = {os.path.normpath(value)}
+    try:
+        keys.add(os.path.normpath(str(Path(value).resolve())))
+    except OSError:
+        pass
+    return keys
+
+
+def store_is_listed(state, native):
+    stores = state.get("guarded_stores")
+    if not isinstance(stores, list):
+        return False
+    wanted = store_keys(native)
+    for item in stores:
+        if isinstance(item, str) and store_keys(item) & wanted:
+            return True
+    return False
+
+
+def remember_store(root, state, native):
+    lock_fd = os.open(root / "guarded-stores.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        path = root / "switch-state.json"
+        fresh = json.loads(path.read_bytes())
+        if not isinstance(fresh, dict):
+            raise ValueError("switch state could not record the guarded store")
+        stores = fresh.get("guarded_stores")
+        if not isinstance(stores, list):
+            stores = []
+        else:
+            stores = [item for item in stores if isinstance(item, str)]
+        if native in stores:
+            state["guarded_stores"] = stores
+            return
+        stores.append(native)
+        fresh["guarded_stores"] = stores
+        blob = (json.dumps(fresh, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        fd, name = tempfile.mkstemp(prefix=".currierforge-", dir=root)
+        try:
+            os.write(fd, blob)
+            os.fsync(fd)
+            os.fchmod(fd, 0o600)
+            os.close(fd)
+            fd = None
+            os.replace(name, path)
+            name = None
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if name is not None:
+                os.unlink(name)
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        state["guarded_stores"] = stores
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+
 def note_write_intent(root):
     # A writer can commit before reporting an error. Fence off blind rollback
     # even for an explicit isolated BUS_DIR that is outside the default store.
@@ -77,7 +214,9 @@ def run():
     root = root.resolve(strict=True)
     for entry in os.environ.get("WSLENV", "").split(":"):
         name, _, flags = entry.partition("/")
-        if name in {"BUS_DIR", "CURRIERFORGE_SWITCH_ROOT", "CURRIERFORGE_LEGACY_WINDOWS_ALIAS"} and "p" in flags:
+        if name in {"BUS_DIR", "CURRIERFORGE_SWITCH_ROOT", "CURRIERFORGE_LEGACY_WINDOWS_ALIAS"} and (
+            "p" in flags or "l" in flags
+        ):
             raise ValueError("caller must forward store and switch paths without WSL path conversion")
     explicit = os.environ.get("BUS_DIR", "").rstrip("\r")
     native = os.path.normpath(native_path(explicit)) if explicit else legacy
@@ -91,6 +230,7 @@ def run():
     if not Path(native).is_absolute():
         raise ValueError("BUS_DIR must name an absolute local path")
     argv = sys.argv[1:]
+    token_file, argv = take_token_file(argv)
     if argv and argv[0] == "post":
         argv = list(body_file_args(argv))
     with (root / "cutover.lock").open("rb") as gate:
@@ -114,12 +254,25 @@ def run():
         source = (root / "currierforge.py").read_bytes()
         if hashlib.sha256(source).hexdigest() != core_pin:
             raise ValueError("CurrierForge source pin did not match")
-        namespace = {"__name__": "pinned_currierforge"}
-        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
         os.environ["BUS_DIR"] = native
+        kind = sidecar_kind(native)
+        if kind in {"symlink", "error", "other"}:
+            return identity_refusal("identity file is not a supported sidecar")
+        if kind == "file":
+            remember_store(root, state, native)
+        guarded = kind == "file" or (store_is_listed(state, native) and kind in {"missing", "directory"})
+        is_read = (not argv) or argv[0] in READ_COMMANDS
+        if guarded and is_read and token_file is not None:
+            return identity_refusal("a read does not take a token")
+        if guarded and not is_read:
+            if kind != "file":
+                return identity_refusal("identity file is not a supported sidecar")
+            return run_guard(root, state, token_file, argv, source)
         if argv and (argv[0] in {"post", "ack", "done", "seen", "archive"}
                      or (argv[0] == "read" and not (Path(native) / "currierforge.sqlite3").exists())):
             note_write_intent(root)
+        namespace = {"__name__": "pinned_currierforge"}
+        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
         return namespace["main"](argv)
 
 

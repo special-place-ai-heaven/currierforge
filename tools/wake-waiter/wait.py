@@ -8,6 +8,8 @@ import os
 import pathlib
 import re
 import sqlite3
+import stat
+import subprocess
 import sys
 import select
 import time
@@ -172,6 +174,74 @@ def delivered_ids(state: pathlib.Path, me: str) -> set[str]:
     return set(record.read_text(encoding='utf-8').splitlines()) if record.exists() else set()
 
 
+def pending_notice(state: pathlib.Path, me: str) -> dict | None:
+    try:
+        notice = json.loads((state / (me + '.pending')).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return notice if isinstance(notice, dict) else None
+
+
+def sidecar_is_regular(store: pathlib.Path) -> bool:
+    try:
+        info = (store / 'identity.sqlite3').lstat()
+    except OSError:
+        return False
+    return not stat.S_ISLNK(info.st_mode) and stat.S_ISREG(info.st_mode)
+
+
+def confirm_guard(args: argparse.Namespace) -> int | None:
+    # The lock is already held. A wrong batch falls through so confirm() still exits 6.
+    notice = pending_notice(args.state, args.me)
+    if notice is None or notice.get('batch') != args.confirm:
+        return None
+    recorded = notice.get('store')
+    if not isinstance(recorded, str) or not recorded.strip() or not isinstance(notice.get('guarded'), bool):
+        print('identity: pending notice has no store', file=sys.stderr)
+        return 1
+    recorded_path = pathlib.Path(recorded)
+    if args.store is not None:
+        try:
+            same = args.store.resolve() == recorded_path.resolve()
+        except OSError:
+            same = False
+        if not same:
+            print('identity: confirm store does not match the notice', file=sys.stderr)
+            return 1
+    if notice['guarded'] is False:
+        return None
+    sidecar = recorded_path / 'identity.sqlite3'
+    try:
+        info = sidecar.lstat()
+    except OSError:
+        print('identity: identity file is not a supported sidecar', file=sys.stderr)
+        return 1
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        print('identity: identity file is not a supported sidecar', file=sys.stderr)
+        return 1
+    if args.token_file is None:
+        print('identity: confirm needs a token file', file=sys.stderr)
+        return 1
+    claim = pathlib.Path(__file__).resolve().parents[1] / 'identity' / 'claim.py'
+    env = os.environ.copy()
+    env['BUS_DIR'] = str(recorded_path)
+    command = [sys.executable, '-B', str(claim), 'check', args.me, '--token-file', str(args.token_file)]
+    flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
+    try:
+        result = subprocess.run(command, capture_output=True, env=env, timeout=30, **flags)
+    except OSError:
+        print('identity: guard cannot be loaded', file=sys.stderr)
+        return 1
+    if result.returncode == 0 and not result.stdout.strip():
+        return None
+    line = result.stderr.decode('utf-8', 'replace').splitlines()
+    if line and line[0].startswith('identity:'):
+        print(line[0], file=sys.stderr)
+    else:
+        print('identity: identity file is not a supported sidecar', file=sys.stderr)
+    return result.returncode or 1
+
+
 def confirm(state: pathlib.Path, me: str, batch: str) -> int:
     pending = state / (me + '.pending')
     try:
@@ -197,7 +267,12 @@ def report_unhandled(tasks: list[dict], delivered: set[str], senders: set[str]) 
 def announce(args: argparse.Namespace, new: list[dict]) -> None:
     batch = uuid.uuid4().hex[:12]
     pending = args.state / (args.me + '.pending')
-    pending.write_text(json.dumps({'batch': batch, 'ids': [task['id'] for task in new]}), encoding='utf-8')
+    pending.write_text(json.dumps({
+        'batch': batch,
+        'ids': [task['id'] for task in new],
+        'store': str(args.store.resolve()),
+        'guarded': sidecar_is_regular(args.store),
+    }), encoding='utf-8')
     for task in new:
         designated = task['from'] == args.expect_from and task['thread'] == args.expect_thread
         print('NEW TASK id=%s designated=%s' % (shown(task['id'], args.senders), 'yes' if designated else 'no'))
@@ -257,6 +332,7 @@ def arguments() -> argparse.ArgumentParser:
     parser.add_argument('--expect-from')
     parser.add_argument('--expect-thread')
     parser.add_argument('--confirm', metavar='BATCH')
+    parser.add_argument('--token-file', type=pathlib.Path)
     owner = parser.add_mutually_exclusive_group()
     owner.add_argument('--owner-pid', type=int)
     owner.add_argument('--owner-name')
@@ -285,6 +361,9 @@ def main() -> int:
             print('another wait is already running for %s, pid %s' % (args.me, pid))
             return 4
         if args.confirm:
+            refused = confirm_guard(args)
+            if refused:
+                return refused
             return confirm(args.state, args.me, args.confirm)
         owner, owner_gone = watch_owner(args.owner_pid, args.owner_name)
         if owner is None and (args.owner_pid is not None or args.owner_name):

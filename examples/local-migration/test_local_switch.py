@@ -124,6 +124,7 @@ def snapshot_layout(root):
 
 DRAFT = Path(__file__).resolve().parent
 CORE = DRAFT.parents[1] / "currierforge.py"
+GUARD = DRAFT.parents[1] / "tools" / "identity" / "claim.py"
 LAUNCHER = DRAFT / "bus.sh"
 SWITCH = DRAFT / "switch.py"
 WRAPPERS = tuple(Path("callers") / name for name in (
@@ -997,6 +998,126 @@ class LocalSwitchCases(unittest.TestCase):
         self.assertIn(b"possible CurrierForge write", rollback.stderr)
         self.assertEqual(snapshot_layout(self.switch_root), before_rollback)
         self.assertEqual(snapshot_layout(self.legacy_root), live)
+
+    def put_guard(self, guard):
+        document = json.loads(self.review.read_text(encoding="utf-8"))
+        if guard is None:
+            document.pop("guard", None)
+        else:
+            document["guard"] = guard
+        self.review.write_text(json.dumps(document), encoding="utf-8")
+
+    def guard_copy(self):
+        return self.switch_root / "tools" / "identity" / "claim.py"
+
+    def test_a_review_without_a_guard_copies_nothing_and_stores_no_pin(self):
+        self.prepare_operator_fixture()
+        paused = json.loads(self.success(self.run_operator("pause")))
+        self.assertEqual(paused["status"], "paused")
+        self.assertFalse(self.guard_copy().exists())
+        state = json.loads((self.switch_root / "switch-state.json").read_bytes())
+        self.assertNotIn("guard_sha256", state)
+
+    def test_a_reviewed_guard_is_copied_and_a_repeat_keeps_it(self):
+        self.prepare_operator_fixture()
+        claim = GUARD.resolve()
+        digest = file_hash(claim)
+        self.put_guard({"path": str(claim), "sha256": digest})
+        paused = json.loads(self.success(self.run_operator("pause")))
+        self.assertEqual(paused["status"], "paused")
+        copied = self.guard_copy()
+        state_path = self.switch_root / "switch-state.json"
+        pin = json.loads(state_path.read_bytes()).get("guard_sha256") if state_path.is_file() else None
+        self.assertEqual(file_hash(copied) if copied.is_file() else None, digest, "guard bytes were not copied")
+        self.assertEqual(pin, digest, "guard pin was not stored")
+        again = json.loads(self.success(self.run_operator("pause")))
+        self.assertEqual(again["status"], "paused")
+        self.assertEqual(file_hash(copied), digest)
+        self.assertEqual(json.loads(state_path.read_bytes()).get("guard_sha256"), digest)
+
+    def test_a_guard_whose_hash_differs_from_the_review_is_refused(self):
+        self.prepare_operator_fixture()
+        claim = GUARD.resolve()
+        self.put_guard({"path": str(claim), "sha256": "0" * 64})
+        refused = self.run_operator("pause")
+        copied = self.guard_copy()
+        state_path = self.switch_root / "switch-state.json"
+        self.assertFalse(copied.exists(), "guard file was copied")
+        self.assertFalse(
+            state_path.exists(),
+            state_path.read_text(encoding="utf-8")[:400] if state_path.exists() else "",
+        )
+        detail = (refused.stderr or refused.stdout).decode("utf-8", "replace")[:400]
+        self.assertEqual(refused.returncode, 1, detail)
+        self.assertEqual(refused.stdout, b"")
+        self.assertEqual(refused.stderr, b"switch: input hash did not match\n")
+
+    def test_a_later_review_that_drops_the_guard_or_names_another_pin_is_refused(self):
+        self.prepare_operator_fixture()
+        claim = GUARD.resolve()
+        digest = file_hash(claim)
+        self.put_guard({"path": str(claim), "sha256": digest})
+        held_review = self.review.read_bytes()
+        self.success(self.run_operator("pause"))
+        copied = self.guard_copy()
+        held_copy = copied.read_bytes() if copied.is_file() else None
+        state_path = self.switch_root / "switch-state.json"
+        held_state = state_path.read_bytes()
+        other = self.root / "other-guard.py"
+        other.write_bytes(claim.read_bytes() + b"\n")
+        cases = (
+            ("dropped", None),
+            ("different pin", {"path": str(other.resolve()), "sha256": file_hash(other)}),
+        )
+        for label, guard in cases:
+            with self.subTest(review=label):
+                self.review.write_bytes(held_review)
+                if held_copy is None:
+                    copied.unlink(missing_ok=True)
+                else:
+                    copied.parent.mkdir(parents=True, exist_ok=True)
+                    copied.write_bytes(held_copy)
+                state_path.write_bytes(held_state)
+                self.put_guard(guard)
+                result = self.run_operator("pause")
+                now = copied.read_bytes() if copied.is_file() else None
+                self.assertEqual(now, held_copy, "refused review changed the copied guard")
+                self.assertEqual(state_path.read_bytes(), held_state, "refused review changed the stored pin")
+                detail = (result.stderr or result.stdout).decode("utf-8", "replace")[:400]
+                self.assertEqual(result.returncode, 1, detail)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(
+                    result.stderr,
+                    b"switch: existing switch state belongs to another reviewed operation\n",
+                )
+
+    def test_a_command_without_maintenance_state_does_not_copy_the_guard(self):
+        self.prepare_operator_fixture()
+        claim = GUARD.resolve()
+        self.put_guard({"path": str(claim), "sha256": file_hash(claim)})
+        refused = self.run_operator("rollback")
+        copied = self.guard_copy()
+        self.assertFalse(copied.exists(), "a command with no maintenance state copied the guard")
+        detail = (refused.stderr or refused.stdout).decode("utf-8", "replace")[:400]
+        self.assertEqual(refused.returncode, 1, detail)
+        self.assertEqual(refused.stdout, b"")
+        self.assertEqual(refused.stderr, b"switch: no reviewed maintenance state exists\n")
+
+    def test_docs_say_how_an_existing_installation_adds_the_guard(self):
+        root = DRAFT.parents[1]
+        upgrade = (
+            "An existing installation adds the guard by rolling back and switching again "
+            "with a review that names the guard. The new review is not applied in place."
+        )
+        debian = "examples/debian-adapter/cf_bus.py is not wired to the guard."
+        integrations = (root / "docs" / "local-integrations.md").read_text(encoding="utf-8")
+        self.assertIn(upgrade, integrations)
+        identity = (root / "tools" / "identity" / "README.md").read_text(encoding="utf-8")
+        proposal = (root / "docs" / "proposals" / "sender-identity.md").read_text(encoding="utf-8")
+        self.assertTrue(
+            debian in identity or debian in proposal,
+            "neither identity document says the Debian adapter is not wired to the guard",
+        )
 
 
 if __name__ == "__main__":
