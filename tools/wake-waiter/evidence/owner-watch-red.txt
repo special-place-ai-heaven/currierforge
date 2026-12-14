@@ -1,0 +1,41 @@
+....E....F......usage: wait.py [-h] --me {CLAUDE} [--timeout TIMEOUT] [--interval INTERVAL] [--store STORE] [--state STATE]
+               [--expect-from EXPECT_FROM] [--expect-thread EXPECT_THREAD] [--confirm BATCH]
+wait.py: error: unrecognized arguments: --owner-pid 53824
+FC:\Python314\Lib\unittest\case.py:668: ResourceWarning: unclosed file <_io.BufferedReader name=3>
+  with outcome.testPartExecutor(self):
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+C:\Python314\Lib\subprocess.py:1139: ResourceWarning: subprocess 53824 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+..
+======================================================================
+ERROR: test_finds_the_nearest_claude_ancestor (__main__.WaitTests.test_finds_the_nearest_claude_ancestor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 201, in test_finds_the_nearest_claude_ancestor
+    self.assertEqual(module.owner_of(5, table), 3)
+                     ^^^^^^^^^^^^^^^
+AttributeError: module 'waiter' has no attribute 'owner_of'
+
+======================================================================
+FAIL: test_owner_that_is_already_gone_announces_nothing (__main__.WaitTests.test_owner_that_is_already_gone_announces_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 193, in test_owner_that_is_already_gone_announces_nothing
+    self.assertEqual(code, 7)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 7
+
+======================================================================
+FAIL: test_waiter_exits_when_its_owner_ends_and_frees_the_lock (__main__.WaitTests.test_waiter_exits_when_its_owner_ends_and_frees_the_lock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 173, in test_waiter_exits_when_its_owner_ends_and_frees_the_lock
+    self.assertIsNone(orphan.poll())
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+AssertionError: 2 is not None
+
+----------------------------------------------------------------------
+Ran 19 tests in 44.829s
+
+FAILED (failures=2, errors=1)

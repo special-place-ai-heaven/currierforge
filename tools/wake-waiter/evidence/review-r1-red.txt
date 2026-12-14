@@ -1,0 +1,28 @@
+New tests against wait.py 67de12af (the accepted-by-OMP version).
+Windows 11:
+FAIL: test_confirm_is_refused_while_a_wait_holds_the_label (__main__.WaitTests.test_confirm_is_refused_while_a_wait_holds_the_label)
+AssertionError: 0 != 4 : confirmed delivery of 1 task(s); they stay open until CurrierForge records them closed
+FAIL: test_keeps_waiting_when_no_owner_is_found (__main__.WaitTests.test_keeps_waiting_when_no_owner_is_found)
+AssertionError: 'no owner process to watch' not found in 'no new task for WORKER-1\r\n'
+FAIL: test_label_with_underscores_can_wait_and_be_shown (__main__.WaitTests.test_label_with_underscores_can_wait_and_be_shown)
+AssertionError: 2 != 0 : 
+FAIL: test_released_owner_watch_closes_its_handle (__main__.WaitTests.test_released_owner_watch_closes_its_handle)
+AssertionError: 100 not less than 20
+Ran 32 tests in 59.628s
+FAILED (failures=4, skipped=1)
+Ubuntu 24.04.3 (WSL2):
+67de12af72811024138640e5e8e3f61a9fc2977738f64dab452d32d7e2103468  wait.py
+1954ee1af1099cc43d560826df7e8916571b36bf246b7ae2b5ed26a97098ffac  test_wait.py
+FAIL: test_confirm_is_refused_while_a_wait_holds_the_label (__main__.WaitTests.test_confirm_is_refused_while_a_wait_holds_the_label)
+AssertionError: 0 != 4 : confirmed delivery of 1 task(s); they stay open until CurrierForge records them closed
+FAIL: test_keeps_waiting_when_no_owner_is_found (__main__.WaitTests.test_keeps_waiting_when_no_owner_is_found)
+AssertionError: 'no owner process to watch' not found in 'no new task for WORKER-1\n'
+FAIL: test_label_with_underscores_can_wait_and_be_shown (__main__.WaitTests.test_label_with_underscores_can_wait_and_be_shown)
+AssertionError: 2 != 0 : 
+FAIL: test_released_owner_watch_closes_its_handle (__main__.WaitTests.test_released_owner_watch_closes_its_handle)
+AssertionError: 100 not less than 20
+FAIL: test_without_process_handles_the_owner_is_still_watched (__main__.WaitTests.test_without_process_handles_the_owner_is_still_watched)
+AssertionError: None != 22532
+Ran 32 tests in 22.119s
+FAILED (failures=5, skipped=1)
+exit 1

@@ -1,0 +1,12 @@
+Ubuntu 24.04.3 (WSL2), Python 3.12.3, temporary store and stand-in owner process:
+67de12af72811024138640e5e8e3f61a9fc2977738f64dab452d32d7e2103468  wait.py
+962dfe061d4898f2630412330a8169274d5e0cd1ebd129693a6020aa3cf8bd6a  test_wait.py
+Ran 29 tests in 21.938s
+OK (skipped=1)
+exit 0
+Windows 11, same files:
+.............................
+----------------------------------------------------------------------
+Ran 29 tests in 59.901s
+
+OK

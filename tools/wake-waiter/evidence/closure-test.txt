@@ -1,0 +1,8 @@
+Real terminal closure, 2026-12-14, temporary store and state. Claude Code on Windows.
+The owner started the wait (--owner-name claude.exe --interval 60) in a second terminal and closed that terminal.
+holder file written 13:02:26: waiter pid 28300, owner claude.exe pid 58044.
+At 13:02:51 neither process existed. The waiter's next owner check was due at 13:03:26, so the waiter did not exit through the owner watch: closing the terminal ended it.
+A new wait on the same label and state then started normally:
+no new task for AGENT-CLOSE
+exit 3
+Not covered: claude.exe ending abnormally while its terminal stays open. The owner watch for that case is tested only with a stand-in process.

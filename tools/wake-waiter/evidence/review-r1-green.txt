@@ -1,0 +1,9 @@
+Windows 11:
+Ran 32 tests in 59.416s
+OK (skipped=1)
+Ubuntu 24.04.3 (WSL2):
+3339ba9fa606c57f723ace7ea3893f95fb25588ff6ebbea611cf1b0caedce1ec  wait.py
+1954ee1af1099cc43d560826df7e8916571b36bf246b7ae2b5ed26a97098ffac  test_wait.py
+Ran 32 tests in 23.180s
+OK (skipped=1)
+exit 0

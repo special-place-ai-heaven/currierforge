@@ -1,0 +1,241 @@
+FFFFEFFusage: wait.py [-h] --me {CLAUDE} [--timeout TIMEOUT] [--interval INTERVAL] [--store STORE] [--state STATE]
+               [--expect-from EXPECT_FROM] [--expect-thread EXPECT_THREAD] [--confirm BATCH] [--owner-pid OWNER_PID]
+wait.py: error: argument --me: invalid choice: 'WORKER-1' (choose from CLAUDE)
+FFFFFF.FFFFFFFusage: wait.py [-h] --me {CLAUDE} [--timeout TIMEOUT] [--interval INTERVAL] [--store STORE] [--state STATE]
+               [--expect-from EXPECT_FROM] [--expect-thread EXPECT_THREAD] [--confirm BATCH] [--owner-pid OWNER_PID]
+wait.py: error: argument --me: invalid choice: 'WORKER-1' (choose from CLAUDE)
+FC:\Python314\Lib\unittest\case.py:668: ResourceWarning: unclosed file <_io.BufferedReader name=3>
+  with outcome.testPartExecutor(self):
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+C:\Python314\Lib\subprocess.py:1139: ResourceWarning: subprocess 25976 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+usage: wait.py [-h] --me {CLAUDE} [--timeout TIMEOUT] [--interval INTERVAL] [--store STORE] [--state STATE]
+               [--expect-from EXPECT_FROM] [--expect-thread EXPECT_THREAD] [--confirm BATCH] [--owner-pid OWNER_PID]
+wait.py: error: argument --me: invalid choice: 'WORKER-1' (choose from CLAUDE)
+FC:\Python314\Lib\subprocess.py:1139: ResourceWarning: subprocess 57280 is still running
+  _warn("subprocess %s is still running" % self.pid,
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+F
+======================================================================
+ERROR: test_finds_the_nearest_named_ancestor (__main__.WaitTests.test_finds_the_nearest_named_ancestor)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 204, in test_finds_the_nearest_named_ancestor
+    self.assertEqual(module.owner_of(5, table, 'harness.exe'), 3)
+                     ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+TypeError: owner_of() takes 2 positional arguments but 3 were given
+
+======================================================================
+FAIL: test_announces_a_task_without_its_body (__main__.WaitTests.test_announces_a_task_without_its_body)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 61, in test_announces_a_task_without_its_body
+    self.assertEqual(code, 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 0
+
+======================================================================
+FAIL: test_confirmed_task_is_not_announced_again (__main__.WaitTests.test_confirmed_task_is_not_announced_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 74, in test_confirmed_task_is_not_announced_again
+    self.confirm(self.wait()[1])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "<CurrierForge>\wake\test_wait.py", line 49, in confirm
+    self.assertIsNotNone(found, 'notice carries no batch to confirm')
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None : notice carries no batch to confirm
+
+======================================================================
+FAIL: test_delivered_but_unhandled_task_stays_visible_until_the_core_closes_it (__main__.WaitTests.test_delivered_but_unhandled_task_stays_visible_until_the_core_closes_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 150, in test_delivered_but_unhandled_task_stays_visible_until_the_core_closes_it
+    self.confirm(self.wait()[1])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "<CurrierForge>\wake\test_wait.py", line 49, in confirm
+    self.assertIsNotNone(found, 'notice carries no batch to confirm')
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None : notice carries no batch to confirm
+
+======================================================================
+FAIL: test_failed_checkpoint_announces_nothing_and_loses_nothing (__main__.WaitTests.test_failed_checkpoint_announces_nothing_and_loses_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 165, in test_failed_checkpoint_announces_nothing_and_loses_nothing
+    self.assertIn('NEW TASK id=' + task, self.wait()[1])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'NEW TASK id=MSG-2026-12-14T12:26:37+01:00-SENDER-1cfd9b8588294849b035a18897f7ade9' not found in ''
+
+======================================================================
+FAIL: test_finished_task_is_not_announced (__main__.WaitTests.test_finished_task_is_not_announced)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 85, in test_finished_task_is_not_announced
+    self.assertEqual(self.wait()[0], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 3
+
+======================================================================
+FAIL: test_keeps_waiting_when_no_owner_is_found (__main__.WaitTests.test_keeps_waiting_when_no_owner_is_found)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 230, in test_keeps_waiting_when_no_owner_is_found
+    self.assertEqual(self.wait(1, '--owner-name', 'no-such-harness.exe')[0], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 3
+
+======================================================================
+FAIL: test_killed_waiter_loses_nothing_and_a_live_one_is_named (__main__.WaitTests.test_killed_waiter_loses_nothing_and_a_live_one_is_named)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 251, in test_killed_waiter_loses_nothing_and_a_live_one_is_named
+    self.assertEqual(code, 4)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 4
+
+======================================================================
+FAIL: test_marks_only_the_designated_sender_and_thread (__main__.WaitTests.test_marks_only_the_designated_sender_and_thread)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 101, in test_marks_only_the_designated_sender_and_thread
+    self.assertIn('id=%s designated=yes' % task, out)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'id=MSG-2026-12-14T12:26:43+01:00-SENDER-ffa7785ce1f146f685ba5102369be914 designated=yes' not found in ''
+
+======================================================================
+FAIL: test_open_tasks_match_the_core (__main__.WaitTests.test_open_tasks_match_the_core)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 130, in test_open_tasks_match_the_core
+    self.assertEqual(set(re.findall(r'id=(MSG-\S+)', self.wait()[1])), core)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Items in the second set but not the first:
+'MSG-2026-12-14T12:26:44+01:00-SENDER-d7921bb530244fb994be30cb1058a7ce'
+'MSG-2026-12-14T12:26:46+01:00-SENDER-a12d8fa2100b46dca4da0a0512db57d6'
+
+======================================================================
+FAIL: test_owner_that_is_already_gone_announces_nothing (__main__.WaitTests.test_owner_that_is_already_gone_announces_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 196, in test_owner_that_is_already_gone_announces_nothing
+    self.assertEqual(code, 7)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 7
+
+======================================================================
+FAIL: test_owner_that_refuses_access_is_unwatched_not_gone (__main__.WaitTests.test_owner_that_refuses_access_is_unwatched_not_gone)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 235, in test_owner_that_refuses_access_is_unwatched_not_gone
+    self.assertEqual(self.wait(1, '--owner-pid', '4')[0], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 3
+
+======================================================================
+FAIL: test_recovers_after_a_timeout (__main__.WaitTests.test_recovers_after_a_timeout)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 142, in test_recovers_after_a_timeout
+    self.assertEqual(self.wait()[0], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 3
+
+======================================================================
+FAIL: test_refuses_a_path_without_a_database (__main__.WaitTests.test_refuses_a_path_without_a_database)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 263, in test_refuses_a_path_without_a_database
+    self.assertEqual(code, 5)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 5
+
+======================================================================
+FAIL: test_sender_chosen_text_never_reaches_the_notice (__main__.WaitTests.test_sender_chosen_text_never_reaches_the_notice)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 110, in test_sender_chosen_text_never_reaches_the_notice
+    self.assertEqual(code, 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: 2 != 0
+
+======================================================================
+FAIL: test_session_labelled_sender_is_shown (__main__.WaitTests.test_session_labelled_sender_is_shown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 221, in test_session_labelled_sender_is_shown
+    self.assertIn('NEW TASK id=' + task, self.wait()[1])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'NEW TASK id=MSG-2026-12-14T12:26:55+01:00-HARNESS-API-0de5a18876c44336adf02feef3f88ccb' not found in ''
+
+======================================================================
+FAIL: test_task_arriving_between_waits_is_announced_with_the_unconfirmed_one (__main__.WaitTests.test_task_arriving_between_waits_is_announced_with_the_unconfirmed_one)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 137, in test_task_arriving_between_waits_is_announced_with_the_unconfirmed_one
+    self.assertIn(first, out)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^
+AssertionError: 'MSG-2026-12-14T12:26:56+01:00-SENDER-810e303ae79f49af9455343eac855852' not found in ''
+
+======================================================================
+FAIL: test_times_out_when_there_is_no_task (__main__.WaitTests.test_times_out_when_there_is_no_task)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 56, in test_times_out_when_there_is_no_task
+    self.assertEqual(self.wait()[0], 3)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 3
+
+======================================================================
+FAIL: test_two_sessions_of_one_harness_keep_separate_delivery (__main__.WaitTests.test_two_sessions_of_one_harness_keep_separate_delivery)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 213, in test_two_sessions_of_one_harness_keep_separate_delivery
+    self.confirm(self.run_waiter('--me', 'HARNESS-WEB')[1])
+    ~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<CurrierForge>\wake\test_wait.py", line 49, in confirm
+    self.assertIsNotNone(found, 'notice carries no batch to confirm')
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: unexpectedly None : notice carries no batch to confirm
+
+======================================================================
+FAIL: test_unconfirmed_notice_is_repeated_after_a_restart (__main__.WaitTests.test_unconfirmed_notice_is_repeated_after_a_restart)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 67, in test_unconfirmed_notice_is_repeated_after_a_restart
+    self.assertEqual(self.wait()[0], 0)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 0
+
+======================================================================
+FAIL: test_waiter_exits_when_its_owner_ends_and_frees_the_lock (__main__.WaitTests.test_waiter_exits_when_its_owner_ends_and_frees_the_lock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 176, in test_waiter_exits_when_its_owner_ends_and_frees_the_lock
+    self.assertIsNone(orphan.poll())
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+AssertionError: 2 is not None
+
+======================================================================
+FAIL: test_wakes_for_a_task_posted_while_waiting_and_refuses_a_second_waiter (__main__.WaitTests.test_wakes_for_a_task_posted_while_waiting_and_refuses_a_second_waiter)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 91, in test_wakes_for_a_task_posted_while_waiting_and_refuses_a_second_waiter
+    self.assertEqual(self.wait()[0], 4)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 4
+
+======================================================================
+FAIL: test_wrong_batch_confirms_nothing (__main__.WaitTests.test_wrong_batch_confirms_nothing)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<CurrierForge>\wake\test_wait.py", line 242, in test_wrong_batch_confirms_nothing
+    self.assertEqual(done.returncode, 6)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+AssertionError: 2 != 6
+
+----------------------------------------------------------------------
+Ran 24 tests in 31.457s
+
+FAILED (failures=22, errors=1)
