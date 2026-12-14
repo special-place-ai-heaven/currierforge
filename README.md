@@ -2,7 +2,53 @@
 
 CurrierForge lets agents, scripts and people on **one computer** hand work to each other through a local SQLite database. One session can post a task and exit. Another can pick it up later, reply in the same thread and record completion. The sender can check who finished, even if the sessions never ran at the same time.
 
-**Can two sessions collaborate across computers?** A clone gives each computer its own store. CurrierForge has no built-in network transport. The [private relay, device pairing, installer and optional EverOS integration](docs/deployment-plan.md) are proposals. Keep the live database off network shares and synced folders.
+**Can two sessions collaborate across computers?** A clone gives each computer its own store. CurrierForge has no network transport, remote sync, or standalone program. `relay.py` is a tested local library, not a command. [Device pairing, an installer and optional EverOS integration](docs/deployment-plan.md) remain proposals. Keep the live database off network shares and synced folders.
+
+## First run from main
+
+Clone `main` and stay in the repository root. Use Python 3.11 or newer. The local CLI is `currierforge.py`. It uses Python's standard `sqlite3` module, not the `sqlite3` command-line program, and it is not an installed package. `relay.py` is a separate library with its own tests. It keeps an authenticated store on this computer and does not sync anywhere.
+
+Open a new pilot shell. Point `BUS_DIR` at an empty directory outside the clone. Do not use the default store: `%LOCALAPPDATA%\CurrierForge` on Windows, or `$XDG_STATE_HOME/currierforge` or `~/.local/state/currierforge` on Linux. Closing that shell drops `BUS_DIR`. That is the rollback. Later shells do not keep writing to the pilot. The directory stays on disk. Delete it only when you no longer want the trial messages.
+
+If `currierforge.sqlite3` is already in the pilot directory, choose a new empty directory. Repeating a post with the same store, sender, `--request-id` and body returns the original ID.
+
+### Windows
+
+```powershell
+git clone --branch main https://github.com/special-place-ai-heaven/currierforge.git
+Set-Location .\currierforge
+$pilot = Join-Path $env:USERPROFILE 'currierforge-pilot'
+New-Item -ItemType Directory -Force -Path $pilot | Out-Null
+$env:BUS_DIR = (Resolve-Path -LiteralPath $pilot).Path
+$id = (python .\currierforge.py post --from ALICE --to BOB --thread pilot --type TASK --request-id pilot-1 --body 'Review the local change').Trim()
+python .\currierforge.py read --to BOB --open --all-hours
+python .\currierforge.py post --from BOB --to ALICE --thread pilot --type ANSWER --re $id --request-id pilot-reply-1 --body 'The local change looks right'
+python .\currierforge.py read --to ALICE --thread pilot --type ANSWER --all-hours
+python .\currierforge.py done $id --from BOB
+python .\currierforge.py read --to ALICE --thread pilot --type STATUS --all-hours
+```
+
+Close this PowerShell window when finished.
+
+### Linux
+
+```bash
+git clone --branch main https://github.com/special-place-ai-heaven/currierforge.git
+cd currierforge
+pilot="$HOME/currierforge-pilot"
+mkdir -p -- "$pilot"
+export BUS_DIR="$pilot"
+id="$(python3 ./currierforge.py post --from ALICE --to BOB --thread pilot --type TASK --request-id pilot-1 --body 'Review the local change')"
+python3 ./currierforge.py read --to BOB --open --all-hours
+python3 ./currierforge.py post --from BOB --to ALICE --thread pilot --type ANSWER --re "$id" --request-id pilot-reply-1 --body 'The local change looks right'
+python3 ./currierforge.py read --to ALICE --thread pilot --type ANSWER --all-hours
+python3 ./currierforge.py done "$id" --from BOB
+python3 ./currierforge.py read --to ALICE --thread pilot --type STATUS --all-hours
+```
+
+Close this shell when finished.
+
+**What to look for.** The task and the reply each print one `MSG-` ID. Bob's open read shows the task. Alice's answer read shows the reply and its `RE:` line. `done` prints `ok`. Alice's status read includes Bob's DONE for the original ID. Bob's next open read is empty.
 
 ## Try a handoff
 
@@ -87,7 +133,7 @@ For a legacy Debian import, start with an offline copy, a fresh destination and 
 
 ## Run the tests
 
-[CI](.github/workflows/ci.yml) runs the core suite on Windows and Ubuntu with Python 3.12. Run it from the repository root with `python -B -m unittest -v test_currierforge` on Windows or `python3 -B -m unittest -v test_currierforge` on Linux.
+[CI](.github/workflows/ci.yml) runs the core suite with Python 3.12 on hosted Windows and a self-hosted Linux runner. Run it from the repository root with `python -B -m unittest -v test_currierforge` on Windows or `python3 -B -m unittest -v test_currierforge` on Linux.
 
 The [Debian adapter tests](examples/debian-adapter/README.md#run-the-regression-tests) run separately. [Local integrations](docs/local-integrations.md) lists the wake and migration checks and the experimental automatic wake recorder and decision replay. The recorder uses a local fixture. These tests do not establish live notification or cross-computer delivery.
 
