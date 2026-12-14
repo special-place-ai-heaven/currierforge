@@ -51,6 +51,7 @@ def _dispatch(argv: list[str]) -> int:
             "claim NAME --code-file FILE --token-file FILE\n"
             "revoke NAME --by WHO\n"
             "status [NAME]\n"
+            "check NAME --token-file FILE\n"
             "run [--token-file FILE] -- COMMAND ...",
         )
         return 0
@@ -63,6 +64,8 @@ def _dispatch(argv: list[str]) -> int:
         return _revoke(rest)
     if command == "status":
         return _status(rest)
+    if command == "check":
+        return _check(rest)
     if command == "run":
         return _run(rest)
     raise Refuse("unknown command")
@@ -212,6 +215,31 @@ def _status(argv: list[str]) -> int:
             print(f"{row['name']} held {row['session_id']} since {row['since']}")
         else:
             print(f"{row['name']} assigned since {row['since']}")
+    return 0
+
+
+def _check(argv: list[str]) -> int:
+    _reject_inline_secret(argv)
+    token_file, rest = _flag(argv, "--token-file")
+    if token_file is None or len(rest) != 1:
+        raise Refuse("usage: check NAME --token-file FILE")
+    name = _name(rest[0])
+    store = _bus_dir()
+    path = store / SIDECAR
+    if not path.is_file():
+        raise Refuse(f"name {name} is not held")
+    try:
+        raw = Path(token_file).read_bytes()
+    except OSError:
+        raise Refuse("token file cannot be read") from None
+    digest = _digest(raw)
+    uri = path.resolve().as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=5)
+    db.row_factory = sqlite3.Row
+    try:
+        _prove(db, digest, name)
+    finally:
+        db.close()
     return 0
 
 

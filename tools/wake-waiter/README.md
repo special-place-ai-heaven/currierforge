@@ -18,9 +18,11 @@ A failed write or lost output repeats the notice. Duplicates are possible; reply
 
 ## Run
     python -B wait.py --me LABEL --core PATH/currierforge.py --store STORE_DIR --state STATE_DIR --senders A,B [--owner-name PROCESS | --owner-pid PID]
-    python -B wait.py --me LABEL --state STATE_DIR --confirm BATCH
+    python -B wait.py --me LABEL --state STATE_DIR --confirm BATCH [--token-file FILE]
 
-Options: --timeout 3600, --interval 5, --expect-from, --expect-thread (mark a notice designated=yes; labels are not proof of identity).
+Options: --timeout 3600, --interval 5, --expect-from, --expect-thread (mark a notice designated=yes; labels are not proof of identity). --token-file is the session token. Watching never needs it.
+
+Confirm looks at `--store`, or at `BUS_DIR` when `--store` is omitted and that value names a directory. A store with no sidecar confirms as before, and a token file passed then is ignored. A store with a sidecar needs `--token-file` for the session that holds `--me`; otherwise confirm exits non-zero, prints one `identity:` line, and leaves the pending notice in place. If neither `--store` nor a usable `BUS_DIR` resolves to a directory, confirm stays unchecked, because there is no store to inspect and the waiter does not open a default store.
 Exit codes: 0 notice, 2 bad arguments, 3 timeout, 4 another wait holds this label (a --confirm is refused too), 5 no database or core or unreadable, 6 unknown batch, 7 owner process ended, 8 neither Windows nor Linux, 1 the pending notice could not be written.
 
 ## Names

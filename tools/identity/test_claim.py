@@ -795,6 +795,49 @@ class IdentityClaim(unittest.TestCase):
         self.assertRegex(out, r'^\S+\n$')
         self.assertGreaterEqual(len(token), 16)
 
+    def test_check_says_whether_the_live_session_holds_the_name(self):
+        holder = self.enroll('ALPHA')
+        other = self.enroll('BETA')
+        sidecar = self.store / 'identity.sqlite3'
+        before = self.store_rows()
+        side = sidecar.read_bytes()
+
+        def check(name, token):
+            return self.identity(['check', name, '--token-file', str(token)])
+
+        def unchanged():
+            self.assertEqual(self.store_rows(), before)
+            self.assertEqual(sidecar.read_bytes(), side)
+
+        with self.subTest(token='right'):
+            code, out, err = check('ALPHA', holder['token_path'])
+            unchanged()
+            self.assertEqual(out, '')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+            self.assertEqual(code, 0, err)
+        with self.subTest(token='wrong'):
+            code, out, err = check('ALPHA', other['token_path'])
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+        with self.subTest(token='missing'):
+            code, out, err = check('ALPHA', self.root / 'missing.token')
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+        self.identity(['revoke', 'ALPHA', '--by', 'BETA'])
+        side = sidecar.read_bytes()
+        with self.subTest(token='revoked'):
+            code, out, err = check('ALPHA', holder['token_path'])
+            unchanged()
+            self.assertNotEqual(code, 0)
+            self.assertEqual(out, '')
+            self.assertRegex(err, r'^identity:[^\n]*\n$')
+            self.assert_secrets_hidden(self.secrets_of(holder, other), out, err)
+
     def hold_code_file(self, path):
         """Keep a Windows handle that allows reading but not deleting."""
         import ctypes

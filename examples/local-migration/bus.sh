@@ -4,6 +4,7 @@ set -euo pipefail
 exec /usr/bin/python3 -I -B -c "$(cat <<'PY'
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -45,6 +46,52 @@ def body_file_args(argv):
             yield "--body-file=" + native_path(value.partition("=")[2], argv_path=True)
         else:
             yield value
+
+
+READ_COMMANDS = {"read", "inbox", "fetch", "archive", "help", "-h", "--help"}
+
+
+def take_token_file(argv):
+    # Leading option only. Callers forward the path unchanged.
+    if not argv:
+        return None, argv
+    if argv[0] == "--token-file":
+        if len(argv) < 2 or argv[1].startswith("--"):
+            raise ValueError("token file path is required")
+        return native_path(argv[1], argv_path=True), argv[2:]
+    if argv[0].startswith("--token-file="):
+        value = argv[0].partition("=")[2]
+        if value == "":
+            raise ValueError("token file path is required")
+        return native_path(value, argv_path=True), argv[1:]
+    return None, argv
+
+
+def identity_refusal(detail):
+    print(f"identity: {detail}", file=sys.stderr)
+    return 1
+
+
+def run_guard(root, state, token_file, argv):
+    guard_pin = state.get("guard_sha256")
+    path = root / "tools" / "identity" / "claim.py"
+    if not isinstance(guard_pin, str) or re.fullmatch(r"[0-9a-f]{64}", guard_pin) is None:
+        return identity_refusal("guarded store has no guard pin")
+    try:
+        source = path.read_bytes()
+    except OSError:
+        return identity_refusal("guard pin did not match")
+    if hashlib.sha256(source).hexdigest() != guard_pin:
+        return identity_refusal("guard pin did not match")
+    spec = importlib.util.spec_from_file_location("pinned_claim", path)
+    if spec is None or spec.loader is None:
+        return identity_refusal("guard pin did not match")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    claim_argv = ["run", "--", *argv]
+    if token_file is not None:
+        claim_argv = ["run", "--token-file", token_file, "--", *argv]
+    return module.main(claim_argv)
 
 
 def note_write_intent(root):
@@ -91,6 +138,7 @@ def run():
     if not Path(native).is_absolute():
         raise ValueError("BUS_DIR must name an absolute local path")
     argv = sys.argv[1:]
+    token_file, argv = take_token_file(argv)
     if argv and argv[0] == "post":
         argv = list(body_file_args(argv))
     with (root / "cutover.lock").open("rb") as gate:
@@ -114,12 +162,15 @@ def run():
         source = (root / "currierforge.py").read_bytes()
         if hashlib.sha256(source).hexdigest() != core_pin:
             raise ValueError("CurrierForge source pin did not match")
-        namespace = {"__name__": "pinned_currierforge"}
-        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
         os.environ["BUS_DIR"] = native
         if argv and (argv[0] in {"post", "ack", "done", "seen", "archive"}
                      or (argv[0] == "read" and not (Path(native) / "currierforge.sqlite3").exists())):
             note_write_intent(root)
+        guarded = (Path(native) / "identity.sqlite3").is_file()
+        if guarded and argv and argv[0] not in READ_COMMANDS:
+            return run_guard(root, state, token_file, argv)
+        namespace = {"__name__": "pinned_currierforge"}
+        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
         return namespace["main"](argv)
 
 

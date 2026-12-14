@@ -268,7 +268,7 @@ Five questions from the review. The review pack lists them and does not write a 
 
 | Question | Default the owner can overrule |
 |---|---|
-| How much of the review this pull request includes | This pull request fixes the guard, this draft, and runs the identity test in both CI jobs. Wiring the bus helpers and the waiter's confirm is the next pull request |
+| How much of the review this pull request includes | This pull request wires the bus helpers and the waiter's confirm through the guard. The guard, this draft, and the identity test in both CI jobs are already on main |
 | Who may assign and revoke | The owner, because the owner said so. Nothing in the local tool enforces that. Revoke stays by name. It does not take a session id |
 | Resume for the local guard | Harness-proof resume is dropped here. The relay handles it later |
 | Role-addressed receipts | Pass `--from` as the role the core already accepts. No core change. The core store then shows the role, not the session |
@@ -297,7 +297,7 @@ Rough sizes. They are estimates, not a quote. Cost means turns and wake-ups. Eac
 | Order | Pull request | Depends on | Rough size | Turns and wake-ups |
 |---|---|---|---|---|
 | 1 | This local guard. Local identity work stops here | Nothing | The guard, its readme, the identity test in both CI jobs, this draft | No new wake. The check runs inside the same command |
-| 2 | Wire the existing bus helpers and the waiter's confirm through the guard | This guard | A thin change to callers that already exist. No new identity feature | No new wake. The same command checks the token before the write |
+| 2 | Wire the existing bus helpers and the waiter's confirm through the guard. This pull request does that | This guard | A thin change to callers that already exist. No new identity feature | No new wake. The same command checks the token before the write |
 | 3 | Relay contract | G0, and this guard | Per-session identity, atomic claims, and a self-contained handover envelope: repo, branch, pushed commit, and an uncommitted flag. Contract text, not the server yet. EverOS stays out | No wake. It is a document |
 | 4 | VPS relay, device-code pairing, and v0.1 cross-computer handovers | That contract. The console is the private VPN and passkey console above | The relay and the private console. Larger than the guard | The session polls until approval or the minute ends. The team is not woken. One handover is one message |
 | 5 | Thin roster and explicit reassignment | The relay | A short coordination index. No local join phrase | One wake to the session that receives the task. No broadcast |
@@ -306,4 +306,4 @@ Rough sizes. They are estimates, not a quote. Cost means turns and wake-ups. Eac
 
 Lead spawning is deferred. It is not a row above.
 
-The helper wiring sits immediately after this pull request, before the relay contract. The relay contract comes before the VPS, so cross-computer handovers are not built on the one-actor-per-device rule. Pairing is part of that VPS step, so a second computer is not approved by a pasted phrase.
+The helper wiring is this pull request. The relay contract comes before the VPS, so cross-computer handovers are not built on the one-actor-per-device rule. Pairing is part of that VPS step, so a second computer is not approved by a pasted phrase.

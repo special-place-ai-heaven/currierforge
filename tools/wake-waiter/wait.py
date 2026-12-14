@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import sqlite3
+import subprocess
 import sys
 import select
 import time
@@ -172,6 +173,41 @@ def delivered_ids(state: pathlib.Path, me: str) -> set[str]:
     return set(record.read_text(encoding='utf-8').splitlines()) if record.exists() else set()
 
 
+def resolved_store(args: argparse.Namespace) -> pathlib.Path | None:
+    # An explicit --store wins, so an ambient BUS_DIR cannot redirect the check.
+    if args.store is not None:
+        return args.store
+    raw = os.environ.get('BUS_DIR', '')
+    if not raw.strip():
+        return None
+    store = pathlib.Path(raw).expanduser()
+    return store if store.is_dir() else None
+
+
+def confirm_guard(args: argparse.Namespace) -> int | None:
+    store = resolved_store(args)
+    if store is None or not (store / 'identity.sqlite3').is_file():
+        return None
+    if args.token_file is None:
+        print('identity: confirm needs a token file', file=sys.stderr)
+        return 1
+    claim = pathlib.Path(__file__).resolve().parents[1] / 'identity' / 'claim.py'
+    env = os.environ.copy()
+    env['BUS_DIR'] = str(store)
+    command = [sys.executable, '-B', str(claim), 'check', args.me, '--token-file', str(args.token_file)]
+    flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
+    try:
+        result = subprocess.run(command, capture_output=True, env=env, timeout=30, **flags)
+    except OSError:
+        print('identity: guard cannot be loaded', file=sys.stderr)
+        return 1
+    if result.returncode == 0 and not result.stdout.strip():
+        return None
+    line = result.stderr.decode('utf-8', 'replace').splitlines()
+    print(line[0] if line else 'identity: token is not valid', file=sys.stderr)
+    return result.returncode or 1
+
+
 def confirm(state: pathlib.Path, me: str, batch: str) -> int:
     pending = state / (me + '.pending')
     try:
@@ -257,6 +293,7 @@ def arguments() -> argparse.ArgumentParser:
     parser.add_argument('--expect-from')
     parser.add_argument('--expect-thread')
     parser.add_argument('--confirm', metavar='BATCH')
+    parser.add_argument('--token-file', type=pathlib.Path)
     owner = parser.add_mutually_exclusive_group()
     owner.add_argument('--owner-pid', type=int)
     owner.add_argument('--owner-name')
@@ -285,6 +322,9 @@ def main() -> int:
             print('another wait is already running for %s, pid %s' % (args.me, pid))
             return 4
         if args.confirm:
+            refused = confirm_guard(args)
+            if refused:
+                return refused
             return confirm(args.state, args.me, args.confirm)
         owner, owner_gone = watch_owner(args.owner_pid, args.owner_name)
         if owner is None and (args.owner_pid is not None or args.owner_name):
