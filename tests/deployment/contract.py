@@ -295,11 +295,12 @@ def retry_result(original, candidate, *, confirmed_at, now) -> str:
 def route_result(event, principal, routes, *, parents=None):
     """Evaluate synthetic identities and directed edges without an auth service."""
     project, actor = principal
-    if project not in routes["devices"] or (event["project"], event["sender"]) != (project, actor):
+    devices_table = routes.get("devices", {})
+    if project not in devices_table or (event["project"], event["sender"]) != (project, actor):
         return "forbidden"
     if "@ALL" in event["to"]:
         return "broadcast"
-    devices = routes["devices"][project]
+    devices = devices_table[project]
     if actor not in devices:
         return "forbidden"
     for recipient in event["to"]:
@@ -322,7 +323,7 @@ def route_result(event, principal, routes, *, parents=None):
         ):
             return "forbidden"
     elif event["parent"] is not None or any(
-        [actor, recipient, event["type"]] not in routes["edges"][project]
+        [actor, recipient, event["type"]] not in routes.get("edges", {}).get(project, [])
         for recipient in event["to"]
     ):
         return "forbidden"
@@ -331,7 +332,7 @@ def route_result(event, principal, routes, *, parents=None):
 
 def registered_principal(registration, routes):
     project, device, actor = registration
-    if device in routes["devices"].get(project, {}).get(actor, []):
+    if device in routes.get("devices", {}).get(project, {}).get(actor, []):
         return project, actor
     return None
 
@@ -494,9 +495,15 @@ def _repository_id(value):
 
 
 def _branch_name(value):
-    return (_text(value) and not any(char.isspace() for char in value)
-            and "\\" not in value and not value.startswith("/") and not value.endswith("/")
-            and ".." not in value.split("/"))
+    if type(value) is not str or not value or value in ("HEAD", "@") or value.startswith("-"):
+        return False
+    if any(ord(char) < 32 or ord(char) == 127 or char in "~^:?*[\\" or char == " "
+           for char in value):
+        return False
+    if ".." in value or "@{" in value or value.endswith("."):
+        return False
+    return all(part and not part.startswith(".") and not part.endswith(".lock")
+               for part in value.split("/"))
 
 
 def _commit_id(value):

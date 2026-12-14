@@ -2422,6 +2422,7 @@ if __name__ == "__main__":
 
 V2_FIXTURE = Path(__file__).with_name("fixtures") / "v2.json"
 V1_DIGEST = "80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb"
+V2_DIGEST = "6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954"
 
 
 class VersionTwoTests(unittest.TestCase):
@@ -2447,6 +2448,10 @@ class VersionTwoTests(unittest.TestCase):
     def test_v1_fixture_matches_the_published_digest(self):
         raw = FIXTURE.read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), V1_DIGEST)
+
+    def test_v2_fixture_matches_the_published_digest(self):
+        raw = V2_FIXTURE.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), V2_DIGEST)
 
     def test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session(self):
         self.assertEqual(self.v2["readings"]["missing_commit"], "reconcile")
@@ -2646,6 +2651,116 @@ class VersionTwoTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             check(accept)
         check(self.contract.decode_handover)
+
+    def test_handover_branch_names_follow_git_ref_format(self):
+        # ponytail: "@" is invalid on purpose. git 2.53 check-ref-format --branch accepts it and prints @, because that switch treats @ as shorthand for HEAD. A handover must name a real branch, so this fixture refuses it. That is the one name stricter than the command.
+        decode, decide = self.need("decode_handover", "handover_result")
+        forms = self.v2["handover"]
+        for name, branch in forms["branches"]["invalid"].items():
+            bad = dict(forms["valid"])
+            bad["branch"] = branch
+            raw = wire(bad)
+            for on_branch in (True, False):
+                with self.subTest(branch=name, on_branch=on_branch):
+                    got = decide(raw, on_branch=on_branch)
+                    self.assertEqual(got, {"error": "invalid", "changed": False})
+                    with self.assertRaises(ValueError):
+                        decode(raw)
+        for name, branch in forms["branches"]["valid"].items():
+            body = dict(forms["valid"])
+            body["branch"] = branch
+            raw = wire(body)
+            with self.subTest(branch=name):
+                self.assertEqual(decode(raw)["branch"], branch)
+                self.assertEqual(decide(raw, on_branch=True), {"changed": False, "body": raw})
+                self.assertEqual(
+                    decide(raw, on_branch=False),
+                    {"error": "reconcile", "changed": False},
+                )
+
+    def test_an_accept_everything_branch_check_fails_the_vector(self):
+        bad = dict(self.v2["handover"]["valid"])
+        bad["branch"] = self.v2["handover"]["branches"]["invalid"]["doubled_slash"]
+        raw = wire(bad)
+
+        def check(branch_ok):
+            original = self.contract._branch_name
+            self.contract._branch_name = branch_ok
+            try:
+                with self.assertRaises(ValueError):
+                    self.contract.decode_handover(raw)
+            finally:
+                self.contract._branch_name = original
+
+        with self.assertRaises(AssertionError):
+            check(lambda value: True)
+        check(self.contract._branch_name)
+
+    def _routing(self):
+        return json.loads(FIXTURE.read_bytes())["routing"]
+
+    def _task(self, project, sender, recipient):
+        return {
+            "project": project,
+            "sender": sender,
+            "to": [recipient],
+            "type": "TASK",
+            "parent": None,
+        }
+
+    def test_a_project_with_devices_and_no_edges_is_forbidden(self):
+        routing = self._routing()
+        event = self._task("A", "LEAD", "BUILDER")
+        principal = ("A", "LEAD")
+        present = {"devices": routing["devices"], "edges": routing["edges"]}
+        with self.subTest(case="known_edge"):
+            self.assertEqual(self.contract.route_result(event, principal, present), "accepted")
+        with self.subTest(case="unknown_project"):
+            other = self._task("Z", "LEAD", "BUILDER")
+            self.assertEqual(
+                self.contract.route_result(other, ("Z", "LEAD"), present),
+                "forbidden",
+            )
+        missing = {"devices": routing["devices"], "edges": dict(routing["edges"])}
+        del missing["edges"]["A"]
+        with self.subTest(case="project_absent_from_edges"):
+            before = deepcopy({"routes": missing, "event": event})
+            result = self.contract.route_result(event, principal, missing)
+            self.assertEqual(result, "forbidden")
+            self.assertEqual({"routes": missing, "event": event}, before)
+        no_edges = {"devices": routing["devices"]}
+        with self.subTest(case="edges_key_absent"):
+            self.assertEqual(self.contract.route_result(event, principal, no_edges), "forbidden")
+        no_devices = {"edges": routing["edges"]}
+        with self.subTest(case="devices_key_absent"):
+            self.assertEqual(
+                self.contract.route_result(event, principal, no_devices),
+                "forbidden",
+            )
+        with self.subTest(case="principal_missing_project"):
+            self.assertIsNone(
+                self.contract.registered_principal(
+                    ("Z", "left", "LEAD"),
+                    {"devices": routing["devices"]},
+                )
+            )
+        with self.subTest(case="principal_devices_key_absent"):
+            self.assertIsNone(self.contract.registered_principal(("A", "left", "LEAD"), {}))
+
+    def test_a_raising_route_check_fails_the_vector(self):
+        routing = self._routing()
+        routes = {"devices": routing["devices"], "edges": dict(routing["edges"])}
+        del routes["edges"]["A"]
+        event = self._task("A", "LEAD", "BUILDER")
+
+        def check(route):
+            self.assertEqual(route(event, ("A", "LEAD"), routes), "forbidden")
+
+        def raise_key(*args, **kwargs):
+            raise KeyError("edges")
+
+        with self.assertRaises(KeyError):
+            check(raise_key)
 
     def _scenario_v2(self):
         from tests.deployment import scenario

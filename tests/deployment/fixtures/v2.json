@@ -1357,7 +1357,37 @@
       "uncommitted": false,
       "summary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
     },
-    "surrogate_wire": "{\"branch\":\"main\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"repository\":\"demo-repo\",\"summary\":\"\\uD800\",\"uncommitted\":false,\"v\":1}"
+    "surrogate_wire": "{\"branch\":\"main\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"repository\":\"demo-repo\",\"summary\":\"\\uD800\",\"uncommitted\":false,\"v\":1}",
+    "branches": {
+      "valid": {
+        "feature_work": "feature/work",
+        "release": "release-1.2",
+        "dotted": "fix_a.b/c"
+      },
+      "invalid": {
+        "doubled_slash": "feature//work",
+        "leading_slash": "/feature",
+        "trailing_slash": "feature/",
+        "dot_component": "feature/.hidden",
+        "lock_suffix": "feature.lock",
+        "dotdot_inside": "feat/a..b",
+        "trailing_dot": "feature.",
+        "at_brace": "feature@{1}",
+        "control": "feat\u0001ure",
+        "delete": "feat\u007fure",
+        "space": "main branch",
+        "tilde": "feature~1",
+        "caret": "feature^1",
+        "colon": "feature:work",
+        "question": "feature?",
+        "star": "feature*",
+        "bracket": "feature[",
+        "backslash": "feature\\work",
+        "at_sign": "@",
+        "head": "HEAD",
+        "leading_dash": "-feature"
+      }
+    }
   },
   "scenario": {
     "own_inbox": [
