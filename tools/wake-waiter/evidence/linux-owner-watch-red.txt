@@ -1,0 +1,70 @@
+Ubuntu 24.04.3 (WSL2), Python 3.12.3.
+Before the change the suite skipped itself on Linux:
+4b2d902371cbeeab52632fd2d38e0e1c6872d38e69e287a3e0bf2ea613a304c2  wait.py
+8099d2e42ebbcbfbbef93a5a592954ac824b135bac5ad18c31f9f34c0d9c21dc  test_wait.py
+Ran 25 tests in 0.000s
+OK (skipped=25)
+exit 0
+New tests against the previous wait.py (4b2d9023):
+4b2d902371cbeeab52632fd2d38e0e1c6872d38e69e287a3e0bf2ea613a304c2  wait.py
+c9a1cc27ee72eb44eb33fe2ede169ebd4d8f236864e745e980001b8b260a792a  test_wait.py
+ERROR: test_owner_found_by_name_ends_the_wait_when_it_is_killed (__main__.WaitTests.test_owner_found_by_name_ends_the_wait_when_it_is_killed)
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/tmp__kuyhti/state/WORKER-1.holder'
+ERROR: test_reads_a_process_line_with_spaces_and_brackets (__main__.WaitTests.test_reads_a_process_line_with_spaces_and_brackets)
+AttributeError: module 'waiter' has no attribute 'parse_stat'
+FAIL: test_announces_a_task_without_its_body (__main__.WaitTests.test_announces_a_task_without_its_body)
+AssertionError: 8 != 0
+FAIL: test_confirmed_task_is_not_announced_again (__main__.WaitTests.test_confirmed_task_is_not_announced_again)
+AssertionError: unexpectedly None : notice carries no batch to confirm
+FAIL: test_delivered_but_unhandled_task_stays_visible_until_the_core_closes_it (__main__.WaitTests.test_delivered_but_unhandled_task_stays_visible_until_the_core_closes_it)
+AssertionError: unexpectedly None : notice carries no batch to confirm
+FAIL: test_ended_owner_that_is_not_yet_collected_counts_as_gone (__main__.WaitTests.test_ended_owner_that_is_not_yet_collected_counts_as_gone)
+AssertionError: 8 != 7
+FAIL: test_failed_checkpoint_announces_nothing_and_loses_nothing (__main__.WaitTests.test_failed_checkpoint_announces_nothing_and_loses_nothing)
+AssertionError: 'NEW TASK id=MSG-2026-12-14T13:16:56+01:00-SENDER-8f2c691231234ae09e6ceff738c63b79' not found in 'this waiter runs on Windows only\n'
+FAIL: test_finished_task_is_not_announced (__main__.WaitTests.test_finished_task_is_not_announced)
+AssertionError: 8 != 3
+FAIL: test_keeps_waiting_when_no_owner_is_found (__main__.WaitTests.test_keeps_waiting_when_no_owner_is_found)
+AssertionError: 8 != 3
+FAIL: test_killed_waiter_loses_nothing_and_a_live_one_is_named (__main__.WaitTests.test_killed_waiter_loses_nothing_and_a_live_one_is_named)
+AssertionError: 8 != 4
+FAIL: test_marks_only_the_designated_sender_and_thread (__main__.WaitTests.test_marks_only_the_designated_sender_and_thread)
+AssertionError: 'id=MSG-2026-12-14T13:16:58+01:00-SENDER-2190e363448e456b8bdf6075b641d190 designated=yes' not found in 'this waiter runs on Windows only\n'
+FAIL: test_open_tasks_match_the_core (__main__.WaitTests.test_open_tasks_match_the_core)
+AssertionError: Items in the second set but not the first:
+FAIL: test_owner_that_is_already_gone_announces_nothing (__main__.WaitTests.test_owner_that_is_already_gone_announces_nothing)
+AssertionError: 8 != 7
+FAIL: test_recovers_after_a_timeout (__main__.WaitTests.test_recovers_after_a_timeout)
+AssertionError: 8 != 3
+FAIL: test_refuses_a_path_without_a_database (__main__.WaitTests.test_refuses_a_path_without_a_database)
+AssertionError: 8 != 5
+FAIL: test_sender_chosen_text_never_reaches_the_notice (__main__.WaitTests.test_sender_chosen_text_never_reaches_the_notice)
+AssertionError: 8 != 0
+FAIL: test_session_labelled_sender_is_shown (__main__.WaitTests.test_session_labelled_sender_is_shown)
+AssertionError: 'NEW TASK id=MSG-2026-12-14T13:17:01+01:00-HARNESS-API-2fb61e9269354c978dfc0386bbb10cc5' not found in 'this waiter runs on Windows only\n'
+FAIL: test_task_arriving_between_waits_is_announced_with_the_unconfirmed_one (__main__.WaitTests.test_task_arriving_between_waits_is_announced_with_the_unconfirmed_one)
+AssertionError: 'MSG-2026-12-14T13:17:01+01:00-SENDER-3a4962bb2ae84cd1b62aed72ef0b452f' not found in 'this waiter runs on Windows only\n'
+FAIL: test_times_out_when_there_is_no_task (__main__.WaitTests.test_times_out_when_there_is_no_task)
+AssertionError: 8 != 3
+FAIL: test_two_sessions_of_one_harness_keep_separate_delivery (__main__.WaitTests.test_two_sessions_of_one_harness_keep_separate_delivery)
+AssertionError: unexpectedly None : notice carries no batch to confirm
+FAIL: test_unconfirmed_notice_is_repeated_after_a_restart (__main__.WaitTests.test_unconfirmed_notice_is_repeated_after_a_restart)
+AssertionError: 8 != 0
+FAIL: test_waiter_exits_when_its_owner_ends_and_frees_the_lock (__main__.WaitTests.test_waiter_exits_when_its_owner_ends_and_frees_the_lock)
+AssertionError: 8 is not None
+FAIL: test_wakes_for_a_task_posted_while_waiting_and_refuses_a_second_waiter (__main__.WaitTests.test_wakes_for_a_task_posted_while_waiting_and_refuses_a_second_waiter)
+AssertionError: 8 != 4
+FAIL: test_words_in_a_sender_name_never_reach_the_notice (__main__.WaitTests.test_words_in_a_sender_name_never_reach_the_notice)
+AssertionError: 8 != 0
+FAIL: test_wrong_batch_confirms_nothing (__main__.WaitTests.test_wrong_batch_confirms_nothing)
+AssertionError: 8 != 6
+Ran 28 tests in 9.584s
+FAILED (failures=23, errors=2, skipped=1)
+exit 1
+Python without os.pidfd_open, before its fix (Windows run):
+AttributeError
+
+----------------------------------------------------------------------
+Ran 1 test in 0.044s
+
+FAILED (errors=1)
