@@ -1,9 +1,11 @@
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -45,12 +47,55 @@ class WaitTests(unittest.TestCase):
     def post(self, kind='TASK', to='WORKER-1', key='k1', body='SECRET-BODY'):
         return self.cf('post', '--from', 'SENDER', '--to', to, '--thread', 't', '--type', kind, '--request-id', key, '--body', body)
 
-    def command(self, timeout, *extra):
-        return [sys.executable, '-B', str(waiter), '--me', 'WORKER-1', '--core', str(cli), '--senders', 'SENDER', '--timeout', str(timeout),
+    def command(self, timeout, *extra, me='WORKER-1'):
+        return [sys.executable, '-B', str(waiter), '--me', me, '--core', str(cli), '--senders', 'SENDER', '--timeout', str(timeout),
                 '--interval', '0.2', '--store', str(self.store), '--state', str(self.state), *extra]
 
-    def wait(self, timeout=1, *extra):
-        done = subprocess.run(self.command(timeout, *extra), capture_output=True, timeout=30)
+    def hidden(self):
+        return getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
+    def enroll(self, name):
+        claim = here.parent / 'identity' / 'claim.py'
+        code_path = pathlib.Path(self.tmp.name) / f'{name}.code'
+        token_path = pathlib.Path(self.tmp.name) / f'{name}.token'
+        env = dict(os.environ, BUS_DIR=str(self.store))
+        assigned = subprocess.run(
+            [sys.executable, '-B', str(claim), 'assign', name, '--code-file', str(code_path)],
+            env=env, capture_output=True, timeout=30, creationflags=self.hidden(),
+        )
+        self.assertEqual(assigned.returncode, 0, assigned.stderr.decode()[:200])
+        claimed = subprocess.run(
+            [sys.executable, '-B', str(claim), 'claim', name, '--code-file', str(code_path), '--token-file', str(token_path)],
+            env=env, capture_output=True, timeout=30, creationflags=self.hidden(),
+        )
+        self.assertEqual(claimed.returncode, 0, claimed.stderr.decode()[:200])
+        self.assertGreaterEqual(token_path.stat().st_size, 16)
+        return token_path
+
+    def revoke(self, name):
+        claim = here.parent / 'identity' / 'claim.py'
+        env = dict(os.environ, BUS_DIR=str(self.store))
+        done = subprocess.run(
+            [sys.executable, '-B', str(claim), 'revoke', name, '--by', 'BETA'],
+            env=env, capture_output=True, timeout=30, creationflags=self.hidden(),
+        )
+        self.assertEqual(done.returncode, 0, done.stderr.decode()[:200])
+
+    def notice(self, me):
+        code, out = self.wait(me=me)
+        self.assertEqual(code, 0, out)
+        found = re.search(r'--confirm (\w+)', out)
+        self.assertIsNotNone(found, 'notice carries no batch to confirm')
+        return found[1]
+
+    def confirm_as(self, me, batch, *extra, store=True):
+        argv = [sys.executable, '-B', str(waiter), '--me', me, '--state', str(self.state), '--confirm', batch, *extra]
+        if store:
+            argv[5:5] = ['--store', str(self.store)]
+        return subprocess.run(argv, capture_output=True, timeout=30, creationflags=self.hidden())
+
+    def wait(self, timeout=1, *extra, me='WORKER-1'):
+        done = subprocess.run(self.command(timeout, *extra, me=me), capture_output=True, timeout=30)
         return done.returncode, done.stdout.decode()
 
     def confirm(self, out, *extra):
@@ -374,6 +419,222 @@ class WaitTests(unittest.TestCase):
         code, out = self.wait()
         self.assertEqual(code, 5)
         self.assertEqual(list(self.store.iterdir()), [])
+
+    def assert_confirm_left_the_notice(self, me, batch, done, label):
+        pending = self.state / (me + '.pending')
+        delivered = self.state / (me + '.delivered')
+        recorded = delivered.read_text(encoding='utf-8') if delivered.is_file() else ''
+        self.assertTrue(
+            pending.is_file(),
+            f'{label} removed the pending notice and recorded {recorded!r}',
+        )
+        self.assertNotIn(batch, recorded)
+        self.assertNotEqual(done.returncode, 0, f'{label} exited 0')
+        self.assertEqual(done.stdout, b'')
+        self.assertRegex(done.stderr.decode(), r'^identity:[^\n]*\n$')
+
+    def test_guarded_confirm_without_a_token_records_nothing(self):
+        self.post(to='ALPHA')
+        self.enroll('ALPHA')
+        batch = self.notice('ALPHA')
+        done = self.confirm_as('ALPHA', batch)
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'no token')
+
+    def test_guarded_confirm_rejects_the_wrong_and_revoked_token(self):
+        self.post(to='ALPHA', key='k-wrong')
+        holder = self.enroll('ALPHA')
+        other = self.enroll('BETA')
+        batch = self.notice('ALPHA')
+        wrong = self.confirm_as('ALPHA', batch, '--token-file', str(other))
+        self.assert_confirm_left_the_notice('ALPHA', batch, wrong, 'wrong token')
+        self.revoke('ALPHA')
+        revoked = self.confirm_as('ALPHA', batch, '--token-file', str(holder))
+        self.assert_confirm_left_the_notice('ALPHA', batch, revoked, 'revoked token')
+
+    def test_guarded_confirm_with_the_holding_token_records_delivery(self):
+        self.post(to='ALPHA', key='k-right')
+        holder = self.enroll('ALPHA')
+        batch = self.notice('ALPHA')
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(holder))
+        self.assertEqual(done.returncode, 0, done.stderr.decode()[:200])
+        self.assertFalse((self.state / 'ALPHA.pending').exists())
+        self.assertNotIn(holder.read_bytes(), done.stdout + done.stderr)
+
+    def test_confirm_without_a_sidecar_still_records_delivery(self):
+        self.post(to='ALPHA', key='k-plain')
+        batch = self.notice('ALPHA')
+        done = self.confirm_as('ALPHA', batch)
+        self.assertEqual(done.returncode, 0, done.stdout.decode()[:200])
+        self.assertFalse((self.state / 'ALPHA.pending').exists())
+
+    def test_confirm_without_store_still_checks_a_resolved_guarded_store(self):
+        self.post(to='ALPHA', key='k-nostore')
+        self.enroll('ALPHA')
+        batch = self.notice('ALPHA')
+        env = dict(os.environ, BUS_DIR=str(self.store))
+        argv = [
+            sys.executable, '-B', str(waiter), '--me', 'ALPHA', '--core', str(cli),
+            '--state', str(self.state), '--confirm', batch,
+        ]
+        done = subprocess.run(argv, env=env, capture_output=True, timeout=30, creationflags=self.hidden())
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'confirm without --store')
+
+    def test_watching_a_guarded_store_needs_no_token(self):
+        task = self.post(to='ALPHA', key='k-watch')
+        self.enroll('ALPHA')
+        code, out = self.wait(me='ALPHA')
+        self.assertEqual(code, 0, out)
+        self.assertIn(task, out)
+
+    def confirm_env(self, me, batch, *extra, env):
+        argv = [
+            sys.executable, '-B', str(waiter), '--me', me, '--state', str(self.state),
+            '--confirm', batch, *extra,
+        ]
+        return subprocess.run(
+            argv, env=env, capture_output=True, timeout=30, creationflags=self.hidden(),
+        )
+
+    def quiet_env(self, **updates):
+        env = os.environ.copy()
+        env.pop('BUS_DIR', None)
+        env.update(updates)
+        return env
+
+    def guarded_notice(self, key):
+        self.post(to='ALPHA', key=key)
+        token = self.enroll('ALPHA')
+        return self.notice('ALPHA'), token
+
+    def foreign_sidecar(self, token_path):
+        sidecar = self.store / 'identity.sqlite3'
+        sidecar.unlink()
+        digest = hashlib.sha256(token_path.read_bytes()).digest()
+        db = sqlite3.connect(sidecar)
+        db.execute('CREATE TABLE sessions (session_id TEXT, name TEXT, token_hash BLOB, ended TEXT)')
+        db.execute(
+            'INSERT INTO sessions (session_id, name, token_hash, ended) VALUES (?, ?, ?, NULL)',
+            ('s-foreign', 'ALPHA', digest),
+        )
+        db.execute('PRAGMA application_id = 1')
+        db.execute('PRAGMA user_version = 9')
+        db.commit()
+        db.close()
+
+    def test_confirm_with_no_store_and_bus_dir_unset_records_nothing(self):
+        batch, _token = self.guarded_notice('k-unset')
+        done = self.confirm_env('ALPHA', batch, env=self.quiet_env())
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'no store and BUS_DIR unset')
+
+    def test_confirm_with_no_store_and_an_empty_bus_dir_records_nothing(self):
+        batch, _token = self.guarded_notice('k-empty-bus')
+        empty = pathlib.Path(self.tmp.name) / 'empty'
+        empty.mkdir()
+        done = self.confirm_env('ALPHA', batch, env=self.quiet_env(BUS_DIR=str(empty)))
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'no store and BUS_DIR empty')
+
+    def test_confirm_with_an_empty_store_records_nothing(self):
+        batch, _token = self.guarded_notice('k-empty-store')
+        empty = pathlib.Path(self.tmp.name) / 'empty'
+        empty.mkdir()
+        done = self.confirm_env(
+            'ALPHA', batch, '--store', str(empty), env=self.quiet_env(BUS_DIR=str(self.store)),
+        )
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'empty --store')
+
+    def test_confirm_with_a_missing_store_records_nothing(self):
+        batch, _token = self.guarded_notice('k-missing-store')
+        missing = pathlib.Path(self.tmp.name) / 'missing'
+        done = self.confirm_env(
+            'ALPHA', batch, '--store', str(missing), env=self.quiet_env(BUS_DIR=str(self.store)),
+        )
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'missing --store')
+
+    def test_confirm_with_a_different_store_records_nothing(self):
+        batch, _token = self.guarded_notice('k-other-store')
+        other = pathlib.Path(self.tmp.name) / 'other'
+        other.mkdir()
+        done = self.confirm_env(
+            'ALPHA', batch, '--store', str(other), env=self.quiet_env(BUS_DIR=str(self.store)),
+        )
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'different --store')
+
+    def test_a_pending_notice_without_a_recorded_store_is_refused(self):
+        batch, token = self.guarded_notice('k-no-record')
+        pending = self.state / 'ALPHA.pending'
+        notice = json.loads(pending.read_text(encoding='utf-8'))
+        notice.pop('store', None)
+        pending.write_text(json.dumps(notice), encoding='utf-8')
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(token))
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'notice without a recorded store')
+
+    def test_the_announcement_records_the_store_and_the_holding_token_confirms(self):
+        batch, token = self.guarded_notice('k-recorded')
+        pending = self.state / 'ALPHA.pending'
+        notice = json.loads(pending.read_text(encoding='utf-8'))
+        recorded = pathlib.Path(notice['store']).resolve() if notice.get('store') else None
+        self.assertEqual(recorded, self.store.resolve(), 'the announcement did not record the store')
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(token))
+        self.assertEqual(done.returncode, 0, done.stderr.decode()[:200])
+        self.assertFalse(pending.exists())
+        self.assertNotIn(token.read_bytes(), done.stdout + done.stderr)
+
+    def test_the_announcement_records_that_a_guarded_store_was_guarded(self):
+        self.guarded_notice('k-guarded-flag')
+        notice = json.loads((self.state / 'ALPHA.pending').read_text(encoding='utf-8'))
+        self.assertIs(notice.get('guarded'), True, 'the announcement did not record that the store was guarded')
+
+    def test_the_announcement_records_that_an_unguarded_store_was_not_guarded(self):
+        self.post(to='ALPHA', key='k-unguarded-flag')
+        self.notice('ALPHA')
+        notice = json.loads((self.state / 'ALPHA.pending').read_text(encoding='utf-8'))
+        self.assertIs(notice.get('guarded'), False, 'the announcement did not record that the store was unguarded')
+
+    def test_confirm_refuses_a_guarded_notice_after_the_sidecar_is_removed(self):
+        batch, _token = self.guarded_notice('k-removed')
+        pending = self.state / 'ALPHA.pending'
+        notice = json.loads(pending.read_text(encoding='utf-8'))
+        notice['store'] = str(self.store.resolve())
+        notice['guarded'] = True
+        pending.write_text(json.dumps(notice), encoding='utf-8')
+        (self.store / 'identity.sqlite3').unlink()
+        done = self.confirm_env('ALPHA', batch, env=self.quiet_env())
+        self.assert_confirm_left_the_notice(
+            'ALPHA', batch, done, 'sidecar removed after a guarded announcement',
+        )
+
+    def test_a_notice_with_a_store_but_no_guarded_field_is_refused(self):
+        batch, token = self.guarded_notice('k-no-flag')
+        pending = self.state / 'ALPHA.pending'
+        notice = json.loads(pending.read_text(encoding='utf-8'))
+        notice['store'] = str(self.store.resolve())
+        notice.pop('guarded', None)
+        pending.write_text(json.dumps(notice), encoding='utf-8')
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(token))
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'notice without a guarded field')
+
+    def test_an_unguarded_notice_confirms_without_a_store_argument(self):
+        self.post(to='ALPHA', key='k-plain-nostore')
+        batch = self.notice('ALPHA')
+        done = self.confirm_env('ALPHA', batch, env=self.quiet_env())
+        self.assertEqual(done.returncode, 0, done.stderr.decode()[:200])
+        self.assertFalse((self.state / 'ALPHA.pending').exists())
+        self.assertEqual(done.stderr, b'')
+
+    def test_a_damaged_sidecar_is_an_identity_refusal_in_the_waiter(self):
+        batch, token = self.guarded_notice('k-damaged')
+        sidecar = self.store / 'identity.sqlite3'
+        sidecar.write_bytes(b'not a database\n')
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(token))
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'damaged sidecar')
+        self.assertIn('not a supported sidecar', done.stderr.decode())
+
+    def test_a_foreign_sidecar_is_an_identity_refusal_in_the_waiter(self):
+        batch, token = self.guarded_notice('k-foreign')
+        self.foreign_sidecar(token)
+        done = self.confirm_as('ALPHA', batch, '--token-file', str(token))
+        self.assert_confirm_left_the_notice('ALPHA', batch, done, 'foreign sidecar')
+        self.assertIn('not a supported sidecar', done.stderr.decode())
 
 
 if __name__ == '__main__':

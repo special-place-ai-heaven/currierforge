@@ -11,6 +11,7 @@ import importlib.util
 import os
 import secrets
 import sqlite3
+import stat
 import sys
 import uuid
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -24,10 +25,21 @@ APP_ID = 0x49444E54
 READS = {None, "help", "read", "inbox", "fetch", "archive"}
 ROOT = Path(__file__).resolve().parents[2]
 _CORE = None
+_BEFORE_CORE = None
 
 
 class Refuse(Exception):
     pass
+
+
+def _sidecar_info(path: Path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise Refuse("identity file is not a supported sidecar")
+    return info
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,6 +54,9 @@ def main(argv: list[str] | None = None) -> int:
     except sqlite3.OperationalError:
         print("identity: store busy; retry", file=sys.stderr)
         return 1
+    except sqlite3.DatabaseError:
+        print("identity: identity file is not a supported sidecar", file=sys.stderr)
+        return 1
 
 
 def _dispatch(argv: list[str]) -> int:
@@ -51,6 +66,7 @@ def _dispatch(argv: list[str]) -> int:
             "claim NAME --code-file FILE --token-file FILE\n"
             "revoke NAME --by WHO\n"
             "status [NAME]\n"
+            "check NAME --token-file FILE\n"
             "run [--token-file FILE] -- COMMAND ...",
         )
         return 0
@@ -63,6 +79,8 @@ def _dispatch(argv: list[str]) -> int:
         return _revoke(rest)
     if command == "status":
         return _status(rest)
+    if command == "check":
+        return _check(rest)
     if command == "run":
         return _run(rest)
     raise Refuse("unknown command")
@@ -215,6 +233,35 @@ def _status(argv: list[str]) -> int:
     return 0
 
 
+def _check(argv: list[str]) -> int:
+    _reject_inline_secret(argv)
+    token_file, rest = _flag(argv, "--token-file")
+    if token_file is None or len(rest) != 1:
+        raise Refuse("usage: check NAME --token-file FILE")
+    name = _name(rest[0])
+    store = _bus_dir()
+    path = store / SIDECAR
+    if _sidecar_info(path) is None:
+        raise Refuse(f"name {name} is not held")
+    try:
+        raw = Path(token_file).read_bytes()
+    except OSError:
+        raise Refuse("token file cannot be read") from None
+    digest = _digest(raw)
+    uri = path.resolve().as_uri() + "?mode=ro"
+    db = sqlite3.connect(uri, uri=True, timeout=5)
+    db.row_factory = sqlite3.Row
+    try:
+        app = db.execute("PRAGMA application_id").fetchone()[0]
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if app != APP_ID or version != 1:
+            raise Refuse("identity file is not a supported sidecar")
+        _prove(db, digest, name)
+    finally:
+        db.close()
+    return 0
+
+
 def _run(argv: list[str]) -> int:
     if "--" not in argv:
         _reject_inline_secret(argv)
@@ -251,6 +298,8 @@ def _run(argv: list[str]) -> int:
         db.execute("BEGIN IMMEDIATE")
         try:
             _prove(db, digest, sender)
+            if _BEFORE_CORE is not None:
+                _BEFORE_CORE()
             return _call_core(core_argv)
         finally:
             if db.in_transaction:
@@ -306,7 +355,7 @@ def _call_core(argv: list[str]) -> int:
 @contextmanager
 def _connect(store: Path, *, create: bool):
     path = store / SIDECAR
-    if not path.exists() and not create:
+    if _sidecar_info(path) is None and not create:
         yield None
         return
     db = sqlite3.connect(path, isolation_level=None, timeout=5)

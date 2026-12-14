@@ -114,6 +114,34 @@ def save_phase(root, state, phase):
     atomic_file(root / STATE, json_bytes(state), 0o600)
 
 
+def guard_review(review):
+    guard = review.get("guard")
+    if guard is None:
+        return None
+    if not isinstance(guard, dict):
+        raise MigrationError("reviewed guard path and pin required")
+    digest = pin(guard.get("sha256"))
+    return digest, checked_bytes(file_path(guard.get("path")), digest)
+
+
+def align_guard(args, review, state):
+    # Optional. Reviews that omit it keep today's switch, including retries.
+    found = guard_review(review)
+    if found is None:
+        if state is not None and state.get("guard_sha256") is not None:
+            raise MigrationError("persisted switch pins differ from the review")
+        return
+    digest, data = found
+    if state is not None and state.get("guard_sha256") not in {None, digest}:
+        raise MigrationError("persisted switch pins differ from the review")
+    destination = args.root / "tools" / "identity" / "claim.py"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    write_once(destination, data)
+    if state is not None and state.get("guard_sha256") != digest:
+        state["guard_sha256"] = digest
+        save_phase(args.root, state, state["phase"])
+
+
 def state_for(args):
     path = args.root / STATE
     if not path.exists():
@@ -311,6 +339,9 @@ def pause(args, review, state):
                  "review_sha256": args.review_sha256, "old_directory": inode(args.legacy_root.stat()),
                  "old_inode": inode(info), "launcher_mode": mode(info), "launcher_owner": [info.st_uid, info.st_gid],
                  **{key: review[key] for key in REVIEW_PINS}}
+        found = guard_review(review)
+        if found is not None:
+            state["guard_sha256"] = found[0]
         save_phase(args.root, state, "closing")
     if state["snapshot"] != str(snapshot) or state["phase"] not in {"closing", "draining", "drained", "paused"}:
         raise MigrationError("pause arguments or persisted phase do not permit retry")
@@ -602,11 +633,14 @@ def main(argv=None):
                 raise MigrationError("persisted switch pins differ from the review")
             if args.command == "pause":
                 result = pause(args, review, state)
+                align_guard(args, review, state_for(args))
             elif state is None:
                 raise MigrationError("no reviewed maintenance state exists")
             elif args.command == "swap":
+                align_guard(args, review, state)
                 result = swap(args, review, new_launcher, state)
             else:
+                align_guard(args, review, state)
                 result = recover(args, review, state)
     except BlockingIOError:
         print("switch: active launcher or maintenance call; retry after it exits", file=sys.stderr)
