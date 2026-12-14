@@ -14,7 +14,7 @@ import tempfile
 from .contract import (
     DEFAULT_SCOPE, ENVELOPE_BYTES, MAX_POSITION, PAGE_BYTES, RETRY_SECONDS,
     canonical, check_argv, confirm_result, cursor_position,
-    decode_confirmation, decode_envelope, decode_error, decode_page,
+    decode_confirmation, decode_envelope, decode_error, decode_handover, decode_page,
     decode_receipt, handover_result, page_bytes, page_limit, page_prefix,
     registered_principal, request_key, retry_result, route_result,
     seat_confirm, seat_inbox, seat_route, session_result,
@@ -2201,24 +2201,62 @@ def _version_two(fixture, observed):
     base = {"project": "A", "seat": "seat-builder"}
     unbound = {"event": "task-1", "session": None}
     observed["ended_session"] = session_result(
-        "send", dict(base, session="s-ended", event=note), sessions, unbound)["result"]
+        "send", dict(base, session="s-ended", event=note), sessions, unbound, registration)["result"]
     observed["reused_session"] = session_result(
-        "new", dict(base, session="s-old"), sessions, unbound)["result"]
+        "new", dict(base, session="s-old"), sessions, unbound, registration)["result"]
     observed["later_done"] = session_result(
         "DONE", dict(base, session="s-next", event=receipt), sessions,
-        {"event": "task-1", "session": "s-live"})["result"]
+        {"event": "task-1", "session": "s-live"}, registration)["result"]
     observed["reassigned_done"] = session_result(
         "DONE", dict(base, session="s-next", event=receipt), sessions,
-        {"event": "task-1", "session": "s-live", "reassigned": "s-next"})["result"]
+        {"event": "task-1", "session": "s-live", "reassigned": "s-next"}, registration)["result"]
     observed["unacked_ack"] = session_result(
         "ACK", dict(base, session="s-live", event=dict(receipt, action="ACK")), sessions,
-        unbound)["result"]
+        unbound, registration)["result"]
+    lead = ("A", "seat-lead")
+    catalog = {**events, **fixture.get("route_only", {})}
+    observed["to_revoked_label"] = seat_route(events["to-old"], lead, registration)
+    observed["to_revoked_device"] = seat_route(events["to-gone"], lead, registration)
+    observed["mixed_revoked_fanout"] = seat_route(events["to-mixed"], lead, registration)
+    observed["duplicate_recipients"] = seat_route(catalog["duplicate-note"], lead, registration)
+    observed["scribe_send"] = seat_route(events["scribe-note"], ("A", "seat-auditor-2"), registration)
+    observed["null_new_session"] = session_result(
+        "new", dict(base, session=None), sessions, unbound, registration)["result"]
+    observed["revoked_seat_new"] = session_result(
+        "new", {"project": "A", "seat": "seat-old"}, sessions, unbound, registration)["result"]
+    observed["revoked_device_new"] = session_result(
+        "new", {"project": "A", "seat": "seat-gone"}, sessions, unbound, registration)["result"]
+    observed["unknown_seat_new"] = session_result(
+        "new", {"project": "A", "seat": "seat-missing"}, sessions, unbound, registration)["result"]
+    observed["other_project_session"] = session_result(
+        "send", {"project": "B", "seat": "seat-builder", "session": "s-live", "event": dict(note, project="B")},
+        sessions, unbound, registration)["result"]
+    observed["cross_seat_session"] = session_result(
+        "send", {"project": "A", "seat": "seat-lead", "session": "s-live", "event": note},
+        sessions, unbound, registration)["result"]
+    observed["revoked_seat_session"] = session_result(
+        "send", {"project": "A", "seat": "seat-old", "session": "s-seat-revoked", "event": events["old-note"]},
+        sessions, unbound, registration)["result"]
+    observed["revoked_device_session"] = session_result(
+        "send", {"project": "A", "seat": "seat-gone", "session": "s-device-revoked", "event": events["gone-note"]},
+        sessions, unbound, registration)["result"]
+    observed["unacked_done"] = session_result(
+        "DONE", dict(base, session="s-live", event=receipt), sessions, unbound, registration)["result"]
+    observed["old_holder_done"] = session_result(
+        "DONE", dict(base, session="s-live", event=receipt), sessions,
+        {"event": "task-1", "session": "s-live", "reassigned": "s-next"}, registration)["result"]
+    observed["other_actor_done"] = session_result(
+        "DONE", {"project": "A", "seat": "seat-lead", "session": "s-other",
+                 "event": dict(receipt, recipient="LEAD")},
+        sessions, {"event": "task-1", "session": "s-live", "reassigned": "s-other"}, registration)["result"]
     forms = fixture["handover"]
-    receiver = dict(forms["receiver"])
     observed["missing_commit"] = handover_result(
-        canonical(forms["valid"]), receiver, on_branch=False)["error"]
+        canonical(forms["valid"]), on_branch=False)["error"]
     observed["uncommitted_first"] = handover_result(
-        canonical(forms["uncommitted"]), dict(receiver), on_branch=True)["notice"][0]
+        canonical(forms["uncommitted"]), on_branch=True)["notice"][0]
+    observed["multiline_summary"] = decode_handover(canonical(forms["multiline"]))["summary"]
+    observed["long_summary"] = decode_handover(canonical(forms["long"]))["summary"]
+    require(observed == fixture["scenario"], "version_two")
 
 
 def main(argv=None):

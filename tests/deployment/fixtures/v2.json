@@ -198,6 +198,85 @@
       "parent": null,
       "request_id": "bee-1",
       "body_b64": "U2FtcGxlLgo="
+    },
+    "to-old": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "OLD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "to-old-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "to-gone": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "GONE"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "to-gone-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "to-mixed": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "BUILDER",
+        "OLD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "mixed-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "scribe-note": {
+      "v": 1,
+      "project": "A",
+      "sender": "SCRIBE",
+      "to": [
+        "LEAD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "scribe-1",
+      "body_b64": "U2FtcGxlLgo="
+    }
+  },
+  "route_only": {
+    "duplicate-note": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "BUILDER",
+        "BUILDER"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "dup-1",
+      "body_b64": "U2FtcGxlLgo="
     }
   },
   "deliveries": [
@@ -313,6 +392,51 @@
       ],
       "bee",
       "accepted"
+    ],
+    [
+      "to-revoked-label",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "to-old",
+      "forbidden"
+    ],
+    [
+      "to-revoked-device",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "to-gone",
+      "forbidden"
+    ],
+    [
+      "mixed-revoked-fanout",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "to-mixed",
+      "forbidden"
+    ],
+    [
+      "duplicate-recipients",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "duplicate-note",
+      "forbidden"
+    ],
+    [
+      "scribe-send",
+      [
+        "A",
+        "seat-auditor-2"
+      ],
+      "scribe-note",
+      "accepted"
     ]
   ],
   "inbox": [
@@ -376,32 +500,50 @@
     "s-live": {
       "seat": "seat-builder",
       "actor": "BUILDER",
-      "state": "live"
+      "state": "live",
+      "project": "A"
     },
     "s-next": {
       "seat": "seat-builder",
       "actor": "BUILDER",
-      "state": "live"
+      "state": "live",
+      "project": "A"
     },
     "s-other": {
       "seat": "seat-lead",
       "actor": "LEAD",
-      "state": "live"
+      "state": "live",
+      "project": "A"
     },
     "s-ended": {
       "seat": "seat-builder",
       "actor": "BUILDER",
-      "state": "ended"
+      "state": "ended",
+      "project": "A"
     },
     "s-revoked": {
       "seat": "seat-builder",
       "actor": "BUILDER",
-      "state": "revoked"
+      "state": "revoked",
+      "project": "A"
     },
     "s-old": {
       "seat": "seat-builder",
       "actor": "BUILDER",
-      "state": "ended"
+      "state": "ended",
+      "project": "A"
+    },
+    "s-seat-revoked": {
+      "seat": "seat-old",
+      "actor": "OLD",
+      "state": "live",
+      "project": "A"
+    },
+    "s-device-revoked": {
+      "seat": "seat-gone",
+      "actor": "GONE",
+      "state": "live",
+      "project": "A"
     }
   },
   "session_cases": [
@@ -764,6 +906,262 @@
       {
         "result": "forbidden"
       }
+    ],
+    [
+      "null-id",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": null
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "revoked-seat-new",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-old"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "revoked-device-new",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-gone"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "unknown-seat-new",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-missing"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "other-project-send",
+      "send",
+      {
+        "project": "B",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "B",
+          "sender": "BUILDER",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "other-seat-send",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-lead",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "BUILDER",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "revoked-seat-send",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-old",
+        "session": "s-seat-revoked",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "OLD",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "revoked-device-send",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-gone",
+        "session": "s-device-revoked",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "GONE",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "unacked-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "old-holder-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live",
+        "reassigned": "s-next"
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "other-actor-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-lead",
+        "session": "s-other",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "LEAD",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live",
+        "reassigned": "s-other"
+      },
+      {
+        "result": "forbidden"
+      }
     ]
   ],
   "handover": {
@@ -831,6 +1229,66 @@
         {
           "repository": "git.example.com"
         }
+      ],
+      [
+        "space_repository",
+        {
+          "repository": "demo repo"
+        }
+      ],
+      [
+        "space_branch",
+        {
+          "branch": "main branch"
+        }
+      ],
+      [
+        "traversal_branch",
+        {
+          "branch": "../main"
+        }
+      ],
+      [
+        "uppercase_commit",
+        {
+          "commit": "0123456789ABCDEF0123456789ABCDEF01234567"
+        }
+      ],
+      [
+        "empty_summary",
+        {
+          "summary": ""
+        }
+      ],
+      [
+        "blank_summary",
+        {
+          "summary": "   "
+        }
+      ],
+      [
+        "blank_lines",
+        {
+          "summary": "\n \n"
+        }
+      ],
+      [
+        "nul_summary",
+        {
+          "summary": "bad\u0000line"
+        }
+      ],
+      [
+        "unsupported_version",
+        {
+          "v": 2
+        }
+      ],
+      [
+        "uncommitted_int",
+        {
+          "uncommitted": 1
+        }
       ]
     ],
     "receiver": {
@@ -882,7 +1340,24 @@
           ]
         }
       ]
-    ]
+    ],
+    "multiline": {
+      "v": 1,
+      "repository": "demo-repo",
+      "branch": "main",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "uncommitted": false,
+      "summary": "Done.\nNext.\nBlocked."
+    },
+    "long": {
+      "v": 1,
+      "repository": "demo-repo",
+      "branch": "main",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "uncommitted": false,
+      "summary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    "surrogate_wire": "{\"branch\":\"main\",\"commit\":\"0123456789abcdef0123456789abcdef01234567\",\"repository\":\"demo-repo\",\"summary\":\"\\uD800\",\"uncommitted\":false,\"v\":1}"
   },
   "scenario": {
     "own_inbox": [
@@ -901,6 +1376,24 @@
     "reassigned_done": "accepted",
     "unacked_ack": "accepted",
     "missing_commit": "reconcile",
-    "uncommitted_first": "uncommitted"
+    "uncommitted_first": "uncommitted",
+    "to_revoked_label": "forbidden",
+    "to_revoked_device": "forbidden",
+    "duplicate_recipients": "forbidden",
+    "scribe_send": "accepted",
+    "null_new_session": "forbidden",
+    "revoked_seat_new": "forbidden",
+    "revoked_device_new": "forbidden",
+    "unknown_seat_new": "forbidden",
+    "other_project_session": "forbidden",
+    "cross_seat_session": "forbidden",
+    "revoked_seat_session": "forbidden",
+    "revoked_device_session": "forbidden",
+    "unacked_done": "forbidden",
+    "old_holder_done": "forbidden",
+    "other_actor_done": "forbidden",
+    "mixed_revoked_fanout": "forbidden",
+    "multiline_summary": "Done.\nNext.\nBlocked.",
+    "long_summary": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   }
 }

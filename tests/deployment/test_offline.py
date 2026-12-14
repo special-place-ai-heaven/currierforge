@@ -1,8 +1,10 @@
 """Independent checks for the offline A0/A1 deployment fixtures."""
 
 import base64
+from contextlib import redirect_stdout
 from copy import deepcopy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -2459,10 +2461,12 @@ class VersionTwoTests(unittest.TestCase):
     def test_each_seat_routes_and_receives_only_its_own_labels(self):
         route, inbox = self.need("seat_route", "seat_inbox")
         seats = self.registration
+        catalog = dict(self.v2["events"])
+        catalog.update(self.v2.get("route_only", {}))
         for name, principal, event_name, expected in self.v2["routes"]:
             with self.subTest(route=name):
                 before = deepcopy(seats)
-                event = self.v2["events"][event_name]
+                event = catalog[event_name]
                 self.assertEqual(route(event, tuple(principal), seats), expected)
                 self.assertEqual(seats, before)
                 self.assertNotIn("seat", event)
@@ -2541,14 +2545,18 @@ class VersionTwoTests(unittest.TestCase):
                 held = deepcopy(binding)
                 table = deepcopy(sessions)
                 before = (deepcopy(ctx), deepcopy(held), deepcopy(table))
-                if kind == "new" and "session" not in ctx:
+                registration = deepcopy(self.registration)
+                if kind == "new" and "session" not in ctx and expected.get("result") == "accepted":
                     issued = issue(ctx["seat"], table)
                     self.assertNotIn(issued, before[2])
                     self.assertEqual(expected, {"result": "accepted", "session": issued})
                 elif kind == "new":
                     self.assertEqual(expected, {"result": "forbidden"})
-                self.assertEqual(decide(kind, ctx, table, held), expected)
+                self.assertEqual(
+                    decide(kind, ctx, table, held, registration), expected,
+                )
                 self.assertEqual((ctx, held, table), before)
+                self.assertEqual(registration, self.registration)
                 if "event" in ctx:
                     self.assertNotIn("session", ctx["event"])
 
@@ -2568,20 +2576,14 @@ class VersionTwoTests(unittest.TestCase):
                 raw = wire(bad)
                 with self.assertRaises(ValueError):
                     decode(raw)
-                state = dict(forms["receiver"])
-                before = dict(state)
                 self.assertEqual(
-                    decide(raw, state, on_branch=True),
+                    decide(raw, on_branch=True),
                     {"error": "invalid", "changed": False},
                 )
-                self.assertEqual(state, before)
         for name, body_name, on_branch, expected in forms["results"]:
             with self.subTest(handover=name):
                 raw = wire(forms[body_name])
-                state = dict(forms["receiver"])
-                before = dict(state)
-                result = decide(raw, state, on_branch=on_branch)
-                self.assertEqual(state, before)
+                result = decide(raw, on_branch=on_branch)
                 want = dict(expected)
                 if "error" not in want:
                     want["body"] = raw
@@ -2590,6 +2592,90 @@ class VersionTwoTests(unittest.TestCase):
                     self.assertEqual(result["notice"][0], "uncommitted")
                     self.assertNotIn("changes", decode(raw))
                     self.assertNotIn("patch", decode(raw))
+        for name in ("multiline", "long"):
+            with self.subTest(handover=name):
+                body = forms[name]
+                raw = wire(body)
+                self.assertEqual(decode(raw)["summary"], body["summary"])
+        self.assertIn("\n", forms["multiline"]["summary"])
+        self.assertGreater(len(forms["long"]["summary"].encode("utf-8")), 128)
+        surrogate = forms["surrogate_wire"].encode("ascii")
+        with self.assertRaises(ValueError):
+            decode(surrogate)
+
+    def test_a_handover_rides_inside_a_version_1_task(self):
+        body = self.contract.canonical(self.v2["handover"]["valid"])
+        event = dict(self.v2["events"]["lead-task"])
+        event["body_b64"] = base64.b64encode(body).decode("ascii")
+        decoded = self.contract.decode_envelope(wire(event))
+        carried = base64.b64decode(decoded["body_b64"])
+        self.assertEqual(self.contract.decode_handover(carried), self.v2["handover"]["valid"])
+
+    def test_each_version_refuses_the_other_versions_scope(self):
+        seat_scope = {"relay_id": "r1", "project": "A", "seat": "seat-builder", "generation": 1}
+        device_scope = {"relay_id": "r1", "project": "A", "device": "desk", "generation": 1}
+        with self.assertRaises(ValueError):
+            self.contract.decode_seat_page(
+                wire({"v": 2, "scope": device_scope, "after": 0, "entries": [], "cursor": "x"}),
+                scope=seat_scope, after=0,
+            )
+        with self.assertRaises(ValueError):
+            self.contract.decode_page(
+                wire({"v": 1, "scope": seat_scope, "after": 0, "entries": [], "cursor": "x"}),
+                scope=device_scope, after=0,
+            )
+        with self.assertRaises(ValueError):
+            self.contract.decode_confirmation(wire({"v": 2, "scope": seat_scope, "through": 1}))
+        with self.assertRaises(ValueError):
+            self.contract.seat_confirm(
+                {"v": 1, "scope": device_scope, "through": 1},
+                scope=seat_scope, confirmed=0, applied=1,
+            )
+
+    def test_a_stand_in_that_accepts_a_bad_handover_fails_the_check(self):
+        bad = dict(self.v2["handover"]["valid"])
+        bad["summary"] = ""
+
+        def check(decode):
+            with self.assertRaises(ValueError):
+                decode(wire(bad))
+
+        def accept(raw):
+            return json.loads(raw)
+
+        with self.assertRaises(AssertionError):
+            check(accept)
+        check(self.contract.decode_handover)
+
+    def _scenario_v2(self):
+        from tests.deployment import scenario
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = scenario.main(["V2"])
+        return code, json.loads(buf.getvalue())
+
+    def test_an_accept_everything_stand_in_fails_scenario_v2(self):
+        from tests.deployment import scenario
+
+        stand_ins = {
+            "seat_route": lambda *args, **kwargs: "accepted",
+            "seat_confirm": lambda *args, **kwargs: "confirmed",
+            "session_result": lambda *args, **kwargs: {"result": "accepted", "session": "s-live"},
+        }
+        for name, stand_in in stand_ins.items():
+            with self.subTest(checker=name):
+                original = getattr(scenario, name)
+                setattr(scenario, name, stand_in)
+                try:
+                    code, result = self._scenario_v2()
+                finally:
+                    setattr(scenario, name, original)
+                self.assertEqual(
+                    (code, result.get("case"), result.get("status")),
+                    (1, "V2", "fail"),
+                    result.get("status"),
+                )
 
     def test_scenario_v2_reports_the_seat_session_and_handover_checks(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -2607,4 +2693,6 @@ class VersionTwoTests(unittest.TestCase):
         )
         result = json.loads(proc.stdout)
         self.assertEqual((result["case"], result["status"]), ("V2", "pass"))
+        missing = sorted(set(self.v2["scenario"]) - set(result["simulated"]))
+        self.assertEqual(missing, [], "scenario V2 did not record the new checks")
         self.assertEqual(result["simulated"], self.v2["scenario"])

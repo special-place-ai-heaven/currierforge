@@ -70,6 +70,12 @@ def _text(value, maximum=ID_BYTES):
             and len(value.encode("utf-8")) <= maximum)
 
 
+def _message_text(value, maximum=ENVELOPE_BYTES):
+    return (type(value) is str and bool(value.strip()) and "\x00" not in value
+            and not any(unicodedata.category(char) == "Cs" for char in value)
+            and len(value.encode("utf-8")) <= maximum)
+
+
 def _label(value):
     return (type(value) is str and len(value) <= LABEL_BYTES
             and re.fullmatch(r"[A-Z][A-Z0-9_-]*", value) is not None
@@ -372,6 +378,7 @@ def seat_route(event, principal, registration):
     audience = event.get("to")
     if (row is None or event.get("project") != project or event.get("sender") not in row.get("send", [])
             or type(audience) is not list or not audience
+            or len(set(audience)) != len(audience)
             or any(len(_receivers(registration, project, label)) != 1 for label in audience)):
         return "forbidden"
     return "accepted"
@@ -432,21 +439,24 @@ def issue_session(seat, sessions):
         number += 1
 
 
-def session_result(kind, ctx, table, held):
-    session_id = ctx.get("session")
+def session_result(kind, ctx, table, held, registration):
+    project = ctx.get("project")
+    seat = ctx.get("seat")
     if kind == "new":
-        if session_id is not None:
+        if "session" in ctx or _live_seat(registration, project, seat) is None:
             return {"result": "forbidden"}
-        return {"result": "accepted", "session": issue_session(ctx.get("seat"), table)}
+        return {"result": "accepted", "session": issue_session(seat, table)}
+    session_id = ctx.get("session")
     row = table.get(session_id)
-    if row is None or row.get("state") != "live" or row.get("seat") != ctx.get("seat"):
+    if (type(row) is not dict or row.get("state") != "live" or row.get("seat") != seat
+            or row.get("project") != project or _live_seat(registration, project, seat) is None):
         return {"result": "forbidden"}
     event = ctx.get("event") or {}
     if kind == "send":
-        if event.get("project") != ctx.get("project") or event.get("sender") != row.get("actor"):
+        if event.get("project") != project or event.get("sender") != row.get("actor"):
             return {"result": "forbidden"}
         return {"result": "accepted", "session": session_id}
-    if (event.get("project") != ctx.get("project") or event.get("recipient") != row.get("actor")
+    if (event.get("project") != project or event.get("recipient") != row.get("actor")
             or event.get("action") != kind or event.get("event") != held.get("event")):
         return {"result": "forbidden"}
     if kind == "seen":
@@ -462,15 +472,31 @@ def session_result(kind, ctx, table, held):
             return {"result": "replay", "session": session_id}
         return {"result": "forbidden"}
     if kind == "DONE":
-        owner = held["reassigned"] if "reassigned" in held else held.get("session")
-        if held.get("session") is None or owner != session_id:
+        origin_id = held.get("session")
+        if origin_id is None:
             return {"result": "forbidden"}
+        owner = held["reassigned"] if "reassigned" in held else origin_id
+        if owner != session_id:
+            return {"result": "forbidden"}
+        if "reassigned" in held:
+            origin = table.get(origin_id)
+            if (type(origin) is not dict or row.get("actor") != origin.get("actor")
+                    or row.get("seat") != origin.get("seat")
+                    or row.get("project") != origin.get("project")):
+                return {"result": "forbidden"}
         return {"result": "accepted", "session": session_id}
     return {"result": "forbidden"}
 
 
 def _repository_id(value):
-    return _text(value) and not any(char in value for char in "/\\:@.")
+    return (_text(value) and not any(char.isspace() for char in value)
+            and not any(char in value for char in "/\\:@."))
+
+
+def _branch_name(value):
+    return (_text(value) and not any(char.isspace() for char in value)
+            and "\\" not in value and not value.startswith("/") and not value.endswith("/")
+            and ".." not in value.split("/"))
 
 
 def _commit_id(value):
@@ -479,15 +505,14 @@ def _commit_id(value):
 
 def decode_handover(raw: bytes) -> dict:
     body = _decode(raw, HANDOVER_FIELDS)
-    if (not _repository_id(body["repository"]) or not _text(body["branch"])
-            or not _text(body["summary"]) or type(body["uncommitted"]) is not bool
+    if (not _repository_id(body["repository"]) or not _branch_name(body["branch"])
+            or not _message_text(body["summary"]) or type(body["uncommitted"]) is not bool
             or not _commit_id(body["commit"])):
         raise ValueError("invalid handover")
     return body
 
 
-def handover_result(raw, state, *, on_branch):
-    del state
+def handover_result(raw, *, on_branch):
     if type(on_branch) is not bool:
         raise ValueError("invalid branch state")
     try:
