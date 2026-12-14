@@ -30,10 +30,10 @@ One commit is reviewed. Every reviewer checks out that commit and nothing else.
 | File | Git blob ID |
 | --- | --- |
 | `tests/deployment/fixtures/v1.json` | `849a89f49d6c6d5e6bf675383172e951ded2cb98` |
-| `tests/deployment/fixtures/v2.json` | `ec3d75f0b7c55c781344007da23f0851607f7b23` |
-| `tests/deployment/contract.py` | `82e508a97cb67aa8b48536b9e75ac53fb8097442` |
-| `tests/deployment/scenario.py` | `dd34a3cb4ca30168d920f22dc74769a9c6ba720e` |
-| `tests/deployment/test_offline.py` | `74fa2a2f4d7c21b250e77398334997cc8ab03b7d` |
+| `tests/deployment/fixtures/v2.json` | `e6c96324d6f55f0e60f2c917054e1e71eefce0d9` |
+| `tests/deployment/contract.py` | `b276283ccc30e67dd618db3c118f1072ce33c2cd` |
+| `tests/deployment/scenario.py` | `30f9c20788ff8c5b1c8b7a60ec6813fb821828be` |
+| `tests/deployment/test_offline.py` | `348a3d112f1712ed0a73db428ff6954f07c394d6` |
 | `currierforge.py` | `f015b3a551d9245e812583c78d4a937d24d901a6` |
 
 - **Fixture digests.** The contract names a fixture digest and gives no procedure. The digest is the SHA-256 of the bytes that Git stores for each fixture at the candidate. Hash the stored bytes, not the checked-out file, because a checkout may change line endings. Use the Python command below on every system, with `python3` on Debian. A shell pipe is not safe: Windows PowerShell re-encodes piped output and gives a different value.
@@ -46,7 +46,7 @@ python -c "import hashlib, subprocess; print(hashlib.sha256(subprocess.check_out
 | Fixture | Expected digest |
 | --- | --- |
 | `v1.json` | `80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb` |
-| `v2.json` | `f7089e8857f98537b101956cc36751dcce5b45eba4bc5de3c05627b2ec71856b` |
+| `v2.json` | `3eac80798cb1cca5b40ac6d5bbc9aca3744af89d94704075346454c1eb25573a` |
 
 - **Expected results.** From the repository root, with Python 3.11 or newer:
 
@@ -55,7 +55,7 @@ python -c "import hashlib, subprocess; print(hashlib.sha256(subprocess.check_out
 | `python -B -m tests.deployment.scenario A0` | Exit 0, and JSON fields `"case":"A0"` and `"status":"pass"` |
 | `python -B -m tests.deployment.scenario A1` | Exit 0, and JSON fields `"case":"A1"` and `"status":"pass"` |
 | `python -B -m tests.deployment.scenario V2` | Exit 0, and JSON fields `"case":"V2"` and `"status":"pass"` |
-| `python -B -m unittest -v tests.deployment.test_offline` | Exit 0, 94 tests, no failure and no error |
+| `python -B -m unittest -v tests.deployment.test_offline` | Exit 0, 98 tests, no failure and no error |
 
 The recorded runs that state these results are in the pull request that added the version 2 vectors. Those runs are not a review. Skips are platform dependent: each reviewer records every skipped case by name, and a skip is never counted as a pass.
 
@@ -87,8 +87,9 @@ Subjects the version 2 vectors add. They belong to the same seven subjects and a
 | --- | --- | --- |
 | Several seats on one device | Each seat sends only as its own labels and receives only its own deliveries; a label on two receiving seats is refused; a revoked seat is refused while its sibling works; a revoked device stops all its seats | `registration`, `routes`, `inbox` |
 | Seat scope | A page or confirmation for one seat, presented by another seat on the same device, is refused and moves nothing. Version 1 ordering and limits hold per seat | Seat page and confirmation tests |
-| Sessions | A client never names its session ID; an ended or revoked session is refused; an ID is never reused; an acknowledged task stays with its session until the owner reassigns it | `sessions`, `session_cases`, `readings` |
-| Handover body | Repository, branch, pushed commit and uncommitted flag; a malformed body is invalid; a commit that is not on the branch is held for reconciliation and changes nothing | `handover` |
+| Sessions | A client never names its session ID; an ended or revoked session is refused; a session is refused on a revoked seat or device, from another seat and in another project; an ID is never reused; finishing needs an acknowledgement; an acknowledged task stays with its session until the owner reassigns it, and the old holder is then refused | `sessions`, `session_cases`, `readings` |
+| Handover body | Repository, branch, pushed commit and uncommitted flag, with a summary that is message text and may span lines; a malformed body is invalid; a commit that is not on the branch is held for reconciliation and changes nothing; the body rides inside a version 1 task | `handover` |
+| Scenario V2 bites | With a checker that accepts every case swapped in, scenario V2 exits 1 with status `fail` | `test_an_accept_everything_stand_in_fails_scenario_v2` |
 | Envelope stays version 1 | No message carries a seat or session field; only page and confirmation records are version 2 | `events` |
 
 ## Pass criteria
@@ -105,7 +106,7 @@ Subjects the version 2 vectors add. They belong to the same seven subjects and a
 | What "independent tests" means | It can mean the repository's tests run independently, or tests each reviewer writes | Each reviewer runs the repository's tests and adds at least one check of their own for a subject they choose |
 | A threshold below five | None is given | Keep five of five |
 | Access to native Debian 13 | The contract requires it and a subsystem does not satisfy it | The owner provides disposable Debian 13 systems or runs that part |
-| The readings in `v2.json` | The plan text is short on unfinished work. The fixture states its reading in `readings`: work is bound to a session by ACK, `seen` does not bind it, and a missing commit is `reconcile` | Reviewers accept or reject the readings explicitly |
+| The readings in `v2.json` | The plan text is short on unfinished work. The fixture states its reading in `readings`: work is bound to a session by ACK, `seen` does not bind it, and a missing commit is `reconcile`. A reassignment in the vectors names a session of the same actor on the same seat; reassignment across seats is not modelled | Reviewers accept or reject the readings explicitly |
 
 ## What this review does not cover
 

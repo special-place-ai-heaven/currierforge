@@ -1,0 +1,42 @@
+PR 8 red. Not a ship verdict. No commit.
+
+Candidate 59550824ca5267c1772f00f0b68dfa79d08594c5
+Overlay only: tests/deployment/fixtures/v2.json and tests/deployment/test_offline.py on a git archive of that commit. The checker and scenario runner were the ones stored in the commit. Uncommitted work-tree edits were not part of the run.
+
+v2.json sha256 3eac80798cb1cca5b40ac6d5bbc9aca3744af89d94704075346454c1eb25573a length 26895 cr 0
+test_offline.py sha256 e6f68b32f7aa08ba95daa54a321e24388488b25d56fe1b0dd28cd3de4fce28d7 length 157828 cr 0
+
+Windows Python 3.12.10 and Ubuntu 24.04 ext4 Python 3.14.4. Same hashes.
+test_offline: ran 98, fail 8, error 47, skip 0.
+87 version 1 methods: fail 0, error 0, skip 0.
+11 version 2 methods hold every fail and error. Both platforms matched. A skip is not a pass. There were none.
+
+B1. Scenario V2 on this commit exits 0 with status pass. It fills a map and returns. It does not compare that map with the fixture.
+Accept-everything stand-ins for seat_route, seat_confirm, and session_result, swapped one at a time, still exit 0 with status pass.
+test_an_accept_everything_stand_in_fails_scenario_v2 wants exit 1 and status fail, so it fails.
+The true run also omits these scenario entries, so the equality check fails:
+cross_seat_session, duplicate_recipients, long_summary, mixed_revoked_fanout, multiline_summary, null_new_session, old_holder_done, other_actor_done, other_project_session, revoked_device_new, revoked_device_session, revoked_seat_new, revoked_seat_session, scribe_send, to_revoked_device, to_revoked_label, unacked_done, unknown_seat_new.
+
+B2. The suite calls session_result with the registration argument. This commit takes 4 arguments, so all 26 session cases error with TypeError.
+A separate 4-arg probe, not the suite, shows what the function already does.
+Already forbidden: another seat presenting s-live; DONE with no ACK; the old holder DONE after reassignment to s-next.
+Still accepted, and the fixture says forbidden: kind new with an explicit null session (issues seat-builder-1); kind new for a revoked seat (seat-old-1), a revoked device (seat-gone-1), or an unknown seat (seat-missing-1); send of s-live in the other project; send of a live session whose seat is revoked; send of a live session whose device is revoked; DONE by the other actor after reassignment to that actor's session.
+
+B3. Already matching the fixture: send to a label whose only seat is revoked; send to a label whose only device is revoked; a fan-out that includes one revoked label; a scribe seat sending as SCRIBE.
+Duplicate recipients are still accepted by seat_route. The envelope decoder already rejects that shape, so the vector lives outside the event list.
+Already refused by decode: uppercase commit, empty summary, whitespace-only summary, newline-only summary, NUL, a lone surrogate, version 2, uncommitted as an integer, and the older invalid bodies.
+Still accepted: repository "demo repo"; branch "main branch"; branch "../main".
+Still refused, and the fixture says they are valid text: a summary with newlines; a 200-byte summary. The cap is still the 128-byte id limit.
+handover_result still requires the unused state argument. Every keyword-only call then raises TypeError.
+A handover body carried as the body of a version 1 task decodes. Each version's decoder refuses the other version's scope. A stand-in that accepts an empty summary fails that check; the real decoder passes it.
+
+Already passing on this commit, and still passing on the later candidate:
+test_v1_fixture_matches_the_published_digest
+test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session
+test_a_cursor_or_confirmation_from_another_seat_moves_nothing
+test_a_handover_rides_inside_a_version_1_task
+test_each_version_refuses_the_other_versions_scope
+test_a_stand_in_that_accepts_a_bad_handover_fails_the_check
+
+Not covered: network, authentication, pairing, the relay store, native Debian.
+This file repeats the earlier pr8 red note so the pair stands alone. That earlier note was not rewritten.
