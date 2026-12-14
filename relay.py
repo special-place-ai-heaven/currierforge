@@ -1,15 +1,20 @@
-"""Local SQLite relay for canonical v1 events and trusted synthetic principals."""
+"""Authenticated local SQLite relay for canonical v1 events."""
 
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from hashlib import sha256
+from hmac import compare_digest
 import json
 import os
 import re
 import sqlite3
+import time
 import unicodedata
 from uuid import uuid4
+from weakref import WeakKeyDictionary
+
+from _relay_store import prepare_store
 
 
 _ENVELOPE_BYTES = 1_048_576
@@ -17,14 +22,13 @@ _PAGE_BYTES = 4_194_304
 _RETRY_SECONDS = 2_592_000
 _MAX_POSITION = 9_007_199_254_740_991
 _MAX_TIME = 2**63 - 1
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _MESSAGE_FIELDS = {
     "v", "project", "sender", "to", "type", "thread", "priority",
     "status", "parent", "request_id", "body_b64",
 }
 _RECEIPT_FIELDS = {"v", "project", "event", "recipient", "action"}
 _SCOPE_FIELDS = {"relay_id", "project", "device", "generation"}
-_ENTRY_FIELDS = {"position", "delivery_id", "event_id", "kind", "payload"}
 _CONFIRM_FIELDS = {"v", "scope", "through"}
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in range(1, 10)
@@ -60,6 +64,16 @@ _SCHEMA = (
         FOREIGN KEY (project, device) REFERENCES streams(project, device)
     )""",
     "CREATE INDEX deliveries_by_event ON deliveries(event_id)",
+    """CREATE TABLE local_applications (
+        project TEXT NOT NULL, device TEXT NOT NULL, position INTEGER NOT NULL,
+        event_id TEXT NOT NULL REFERENCES events(event_id),
+        delivery_id TEXT NOT NULL, origin_digest TEXT NOT NULL,
+        kind TEXT NOT NULL, payload BLOB NOT NULL, parent_event_id TEXT REFERENCES events(event_id),
+        scope_digest TEXT NOT NULL, actor TEXT NOT NULL, generation INTEGER NOT NULL,
+        route_revision INTEGER NOT NULL,
+        PRIMARY KEY (project, device, position), UNIQUE (project, device, event_id),
+        FOREIGN KEY (project, device, position) REFERENCES deliveries(project, device, position)
+    )""",
     """CREATE TABLE retired_event_keys (
         event_id TEXT PRIMARY KEY NOT NULL REFERENCES events(event_id)
     )""",
@@ -188,10 +202,29 @@ def _decode_cursor(token):
     raise RelayError("invalid")
 
 
-class Relay:
-    """A local relay file and a fixed trusted routing snapshot."""
+class _RelaySession:
+    """A live capability issued by one local relay after authentication."""
 
-    def __init__(self, path, *, relay_id, routes):
+    def __init__(self, relay):
+        self._relay = relay
+
+    def submit(self, raw):
+        return self._relay._submit(self._relay._session_principal(self), raw)
+
+    def pull(self, *, cursor=None, limit=50):
+        return self._relay._pull(self._relay._session_principal(self), cursor=cursor, limit=limit)
+
+    def apply(self, *, scope, position):
+        return self._relay._apply(self._relay._session_principal(self), scope, position)
+
+    def confirm(self, raw):
+        return self._relay._confirm(self._relay._session_principal(self), raw)
+
+
+class Relay:
+    """A private local relay file with fixed server-owned routes and credentials."""
+
+    def __init__(self, path, *, relay_id, routes, credentials):
         try:
             path = os.fsdecode(path)
         except TypeError:
@@ -200,30 +233,94 @@ class Relay:
                 or path.lower().startswith("file:") or not _text(relay_id)):
             raise RelayError("invalid")
         self._relay_id = relay_id
+        if type(routes) is not dict or type(credentials) is not dict:
+            raise RelayError("invalid")
         self._routes = deepcopy(routes)
+        self._credentials = {}
+        self._sessions = WeakKeyDictionary()
+        for key, digest in credentials.items():
+            if (type(key) is not tuple or len(key) != 2 or not _label(key[0])
+                    or not _text(key[1]) or type(digest) is not bytes or len(digest) != 32):
+                raise RelayError("invalid")
+            self._credentials[key] = digest
+        if len(set(self._credentials.values())) != len(self._credentials):
+            raise RelayError("invalid")
+        self._store_handles = ExitStack()
         try:
+            created = prepare_store(path, _SCHEMA_VERSION, self._store_handles)
             self._db = sqlite3.connect(path, isolation_level=None, timeout=10)
-        except sqlite3.Error:
+        except ValueError:
+            self._store_handles.close()
+            raise RelayError("invalid") from None
+        except (OSError, sqlite3.Error):
+            self._store_handles.close()
             raise RelayError("reconcile") from None
+        except BaseException:
+            self._store_handles.close()
+            raise
         self._db.row_factory = sqlite3.Row
         try:
             self._db.execute("PRAGMA foreign_keys = ON")
+            self._db.execute("PRAGMA temp_store = MEMORY")
+            self._db.execute("PRAGMA synchronous = FULL")
+            mode = "PRAGMA journal_mode = WAL" if created else "PRAGMA journal_mode"
+            if self._db.execute(mode).fetchone()[0] != "wal":
+                raise RelayError("reconcile")
             with self._transaction():
-                tables = {row[0] for row in self._db.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                )}
-                if not tables:
+                if created:
                     for statement in _SCHEMA:
                         self._db.execute(statement)
                     self._db.execute("INSERT INTO relay_meta VALUES (1, ?, ?)", (relay_id, _SCHEMA_VERSION))
+                    self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
                 else:
                     self._check_store()
+            if created and self._db.execute("PRAGMA wal_checkpoint(FULL)").fetchone()[0] != 0:
+                raise RelayError("reconcile")
+        except sqlite3.Error:
+            self.close()
+            raise RelayError("reconcile") from None
         except BaseException:
             self.close()
             raise
 
     def close(self):
-        self._db.close()
+        self._sessions.clear()
+        try:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
+        finally:
+            self._store_handles.close()
+
+    def authenticate(self, *, project, device, credential):
+        """Check a disposable device credential and bind a session to its registered actor."""
+        if (self._db is None or not _label(project) or not _text(device)
+                or type(credential) is not bytes or len(credential) != 32):
+            raise RelayError("forbidden")
+        expected = self._credentials.get((project, device))
+        matches = compare_digest(sha256(credential).digest(), expected or bytes(32))
+        if expected is None or not matches:
+            raise RelayError("forbidden")
+        principal = self._device_principal(project, device)
+        session = _RelaySession(self)
+        self._sessions[session] = principal
+        return session
+
+    def _device_principal(self, project, device):
+        roster = self._routes.get("devices", {}).get(project, {})
+        actors = [actor for actor, devices in roster.items() if device in devices]
+        if len(actors) != 1:
+            raise RelayError("forbidden")
+        return self._principal((project, device, actors[0]))
+
+    def _session_principal(self, session):
+        principal = self._sessions.get(session)
+        if principal is None:
+            raise RelayError("forbidden")
+        return self._principal(principal)
+
+    def _utc_seconds(self):
+        return time.time_ns() // 1_000_000_000
 
     def __enter__(self):
         return self
@@ -248,13 +345,13 @@ class Relay:
         row = self._db.execute("SELECT relay_id, schema_version FROM relay_meta WHERE singleton = 1").fetchone()
         if row is None or tuple(row) != (self._relay_id, _SCHEMA_VERSION):
             raise RelayError("reconcile")
-        # A v1 draft may have returned stale without saving it. Never upgrade it
-        # in place or recreate a missing v2 retirement table.
+        if self._db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION:
+            raise RelayError("reconcile")
         tables = self._db.execute(
             """SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'
-               AND name IN ('retired_event_keys', 'retirements')""",
+               AND name IN ('retired_event_keys', 'retirements', 'local_applications')""",
         ).fetchone()[0]
-        if tables != 2:
+        if tables != 3:
             raise RelayError("reconcile")
 
     def _registered_device(self, project, actor):
@@ -349,6 +446,7 @@ class Relay:
             return rows[0]
         if rows or self._db.execute(
                 """SELECT 1 FROM deliveries WHERE event_id = :event_id
+                   UNION ALL SELECT 1 FROM local_applications WHERE event_id = :event_id
                    UNION ALL SELECT 1 FROM retired_event_keys WHERE event_id = :event_id
                    UNION ALL SELECT 1 FROM retirements WHERE event_id = :event_id LIMIT 1""",
                 {"event_id": event_id},
@@ -397,8 +495,14 @@ class Relay:
             ("edge", original["edge"]), ("revision", original["revision"]),
         )):
             raise RelayError("reconcile")
-        for stream, row in self._delivery_rows(parent, [original]):
-            self._check_evidence(stream, row, parent)
+        self._require_parent_application(parent, original, existing=True)
+
+    def _require_parent_application(self, parent, assignment, *, existing=False):
+        [(stream, row)] = self._delivery_rows(parent, [assignment])
+        confirmed_at = self._check_evidence(stream, row, parent)
+        if row["position"] > stream["applied_through"]:
+            raise RelayError("reconcile" if existing else "gap")
+        return confirmed_at
 
     def _scope(self, project, device, generation):
         return dict(relay_id=self._relay_id, project=project, device=device, generation=generation)
@@ -512,20 +616,21 @@ class Relay:
                          (*key, now, _digest("retirement", event["origin_digest"], final_time, now)))
         return True
 
-    def submit(self, principal, raw, *, now):
+    def _submit(self, principal, raw):
         """Admit one canonical envelope or receipt and all of its assignments."""
         kind, payload = _payload(raw)
         project, source_device, source_actor = self._principal(principal)
         actor, key, parent_id = _identity(kind, payload)
         if (project, source_actor) != (payload["project"], actor):
             raise RelayError("forbidden")
-        if not _time(now):
-            raise RelayError("reconcile")
         key = _wire(key).decode("utf-8")
         event_id = self._event_id(project, kind, key)
         retired = False
         with self._transaction():
             self._check_store()
+            now = self._utc_seconds()
+            if not _time(now):
+                raise RelayError("reconcile")
             prior = self._retained(project, kind, key, event_id)
             if prior is not None:
                 if (prior["source_device"], prior["source_actor"]) != (source_device, source_actor):
@@ -551,8 +656,7 @@ class Relay:
                 destinations.append((recipient, device, edge))
             return destinations
         parent, original = self._parent(principal, kind, payload, parent_id)
-        [(stream, row)] = self._delivery_rows(parent, [original])
-        previous = self._check_evidence(stream, row, parent)
+        previous = self._require_parent_application(parent, original)
         if now < max(parent["accepted_at"], previous or 0):
             raise RelayError("reconcile")
         return [(parent["source_actor"], parent["source_device"], original["edge"])]
@@ -593,6 +697,18 @@ class Relay:
         return _digest(stage, stream["scope_digest"], delivery["position"],
                        delivery["delivery_id"], event["origin_digest"])
 
+    def _application_record(self, stream, delivery, event):
+        return (
+            stream["project"], stream["device"], delivery["position"], event["event_id"],
+            delivery["delivery_id"], event["origin_digest"], event["kind"], event["payload"],
+            event["parent_event_id"], stream["scope_digest"], stream["actor"],
+            stream["generation"], delivery["route_revision"],
+        )
+
+    def _entry(self, delivery, event, payload):
+        return dict(position=delivery["position"], delivery_id=delivery["delivery_id"],
+                    event_id=event["event_id"], kind=event["kind"], payload=payload)
+
     def _check_evidence(self, stream, delivery, event):
         for stage, watermark in (("issued", "issued_through"), ("applied", "applied_through")):
             actual = delivery[f"{stage}_generation"], delivery[f"{stage}_digest"]
@@ -601,6 +717,17 @@ class Relay:
                 expected = stream["generation"], self._proof(stage, stream, delivery, event)
             if actual != expected:
                 raise RelayError("reconcile")
+        applications = self._db.execute(
+            """SELECT * FROM local_applications WHERE project = ? AND device = ?
+               AND (position = ? OR event_id = ?)""",
+            (stream["project"], stream["device"], delivery["position"], event["event_id"]),
+        ).fetchall()
+        if delivery["position"] <= stream["applied_through"]:
+            expected = self._application_record(stream, delivery, event)
+            if len(applications) != 1 or tuple(applications[0]) != expected:
+                raise RelayError("reconcile")
+        elif applications:
+            raise RelayError("reconcile")
         return self._confirmation_time(stream, delivery, event)
 
     def _checked_delivery(self, stream, position):
@@ -625,8 +752,7 @@ class Relay:
             confirmed_at = self._check_evidence(related_stream, related_row, event)
             if confirmed_at is not None:
                 latest_time = max(latest_time, confirmed_at)
-        entry = dict(position=position, delivery_id=row["delivery_id"], event_id=event["event_id"],
-                     kind=event["kind"], payload=payload)
+        entry = self._entry(row, event, payload)
         return row, event, entry, latest_time
 
     def _watermark(self, stream, column, position):
@@ -634,7 +760,7 @@ class Relay:
         self._db.execute(f"UPDATE streams SET {column} = ? WHERE project = ? AND device = ?",
                          (position, stream["project"], stream["device"]))
 
-    def pull(self, principal, *, cursor=None, limit=50):
+    def _pull(self, principal, *, cursor=None, limit=50):
         """Return the next canonical page without advancing confirmation."""
         if type(limit) is not int or not 1 <= limit <= 200:
             raise RelayError("invalid")
@@ -686,38 +812,32 @@ class Relay:
             self._watermark(stream, "issued_through", pending[-1][-1])
         return _wire(page)
 
-    def record_applied(self, principal, entry, *, scope):
-        """Record exact issued application evidence from a trusted local caller."""
-        if (not _valid_scope(scope) or type(entry) is not dict or entry.keys() != _ENTRY_FIELDS
-                or not _position(entry["position"], 1) or not _text(entry["event_id"])
-                or not _text(entry["delivery_id"])):
-            raise RelayError("invalid")
-        try:
-            claimed = _wire(entry)
-            kind, _ = _payload(_wire(entry["payload"]))
-        except (ValueError, TypeError, RecursionError):
-            raise RelayError("invalid") from None
-        if kind != entry["kind"]:
+    def _apply(self, principal, scope, position):
+        """Apply the exact issued delivery to the local inbox and record it atomically."""
+        if not _valid_scope(scope) or not _position(position, 1):
             raise RelayError("invalid")
         project, device, actor = self._principal(principal)
         with self._transaction():
             stream = self._operation_stream(project, device, actor, scope)
-            position = entry["position"]
             if position > stream["issued_through"] or position > stream["applied_through"] + 1:
                 raise RelayError("gap")
             for index in range(1, position):
                 self._checked_delivery(stream, index)
-            row, event, issued, _ = self._checked_delivery(stream, position)
-            if claimed != _wire(issued):
-                raise RelayError("invalid")
-            if position > stream["applied_through"]:
-                self._db.execute(
-                    """UPDATE deliveries SET applied_generation = ?, applied_digest = ?
-                       WHERE project = ? AND device = ? AND position = ?""",
-                    (stream["generation"], self._proof("applied", stream, row, event),
-                     project, device, position),
-                )
-                self._watermark(stream, "applied_through", position)
+            row, event, _, _ = self._checked_delivery(stream, position)
+            if position <= stream["applied_through"]:
+                return "replay"
+            self._db.execute(
+                "INSERT INTO local_applications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                self._application_record(stream, row, event),
+            )
+            self._db.execute(
+                """UPDATE deliveries SET applied_generation = ?, applied_digest = ?
+                   WHERE project = ? AND device = ? AND position = ?""",
+                (stream["generation"], self._proof("applied", stream, row, event),
+                 project, device, position),
+            )
+            self._watermark(stream, "applied_through", position)
+            return "applied"
 
     def _operation_stream(self, project, device, actor, scope):
         self._check_store()
@@ -729,7 +849,7 @@ class Relay:
             raise RelayError("gap")
         return stream
 
-    def confirm(self, principal, raw, *, now):
+    def _confirm(self, principal, raw):
         """Confirm an applied prefix and preserve each delivery's first receipt time."""
         record = _object(raw)
         if (record.keys() != _CONFIRM_FIELDS or not _valid_scope(record["scope"])
@@ -741,6 +861,7 @@ class Relay:
             stream = self._operation_stream(project, device, actor, record["scope"])
             if through > stream["applied_through"]:
                 raise RelayError("gap")
+            now = self._utc_seconds()
             pending = []
             for position in range(1, through + 1):
                 row, event, _, latest_time = self._checked_delivery(stream, position)

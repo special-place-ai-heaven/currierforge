@@ -134,6 +134,18 @@ Decode the complete canonical UTF-8 confirmation before changing state. Reject d
 
 Return only a fixed response such as `{"error":"forbidden","v":1}`. The error is one of `forbidden`, `stale`, `gap`, `conflict`, `invalid` or `reconcile`. Do not include message bodies, names, IDs, internal route reasons or clues about foreign records. Distinguish unknown and ambiguous destinations only inside the trusted checks. Return the same denial for unauthorized access regardless of record existence.
 
+### Local SQLite relay
+
+The local Python relay opens a dedicated private store with `Relay(path, relay_id=..., routes=..., credentials=...)`. The host supplies the routes and a mapping from `(project, device)` to the SHA-256 digest of each independently generated, 32-byte disposable credential. `relay.authenticate(project=..., device=..., credential=...)` returns a session bound to the registered actor for that exact device and project. A credential for an unregistered or ambiguous device is unusable. Closing the relay invalidates its sessions. The host supplies the current trusted configuration when it reopens.
+
+The session submits canonical envelopes and receipts, pulls canonical pages and confirms a contiguous prefix. `session.apply(scope=..., position=...)` selects one issued position on that session's current stream. The relay uses its exact saved envelope and assignment to write a local inbox entry, application proof and position in one transaction. Repeating an intact application returns `replay`. Confirmation and linked returns recheck the application. No caller-supplied payload or claim can create that proof.
+
+A new linked ANSWER, seen, ACK or DONE requires the exact parent to be durably applied by the addressed recipient. The parent can still be unconfirmed. An authorized parent that has yet to be applied returns `gap` without changes. Contradictory saved evidence returns `reconcile`, and an unauthorized assignment returns `forbidden`. The proof covers application to this local SQLite inbox. A separate external inbox, transport and remote authentication are future integrations.
+
+The relay samples the host's UTC clock for submissions and confirmations. The retention window remains inclusive through 30 days after the last first confirmation. Clock rollback behind the relevant saved history requires reconciliation. An observed retirement remains recorded across reopen and cannot be undone by changing the clock.
+
+Use an absolute local path in an owner-controlled directory. The relay opens a WAL-mode database on native Linux ext-family storage or a fixed Windows NTFS volume. Linux requires a 0700 store directory, 0600 database and sidecars, and trusted ancestors that other accounts cannot replace. On NTFS, the store directory and files require owner-only access, including inherited protection for sidecars. The relay pins the directory chain with native handles until SQLite closes so a writable temporary ancestor cannot be renamed or substituted during use. It refuses reparse points, unsafe files and paths that cannot be pinned. An existing unsupported or older draft store requires reconciliation before reuse. The host account, system clock and operator-supplied configuration are trusted. A writer with the host's filesystem rights or a coherent rollback of all stored evidence is outside the relay's integrity checks.
+
 ## Proposed limits and boundary cases
 
 | Limit | Inclusive rule | Why this boundary |
