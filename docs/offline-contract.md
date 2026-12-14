@@ -81,7 +81,7 @@ Pass body bytes to the core through a private file with `--body-file`. Keep them
 
 Reopen A1 before changing hosts, trusting a different kind of operator or requiring confidentiality from the server. Reassess envelope size, recipient changes, key rotation, recovery and compatibility before extending the design.
 
-All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile.
+All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile. How several actors could share a profile later, and why that still needs a broker or separate accounts, is drafted in [Sender identity](proposals/sender-identity.md). The rule above still holds for this version.
 
 The fixture registration supplies the project, device and permitted actor independently of the submitted message. Compare the claimed project and sender against that registration. Check the recipient on a receipt the same way. Reject forged labels, even if an identically named actor exists in another project. These are policy examples with synthetic principals. No device credential is issued or authenticated.
 

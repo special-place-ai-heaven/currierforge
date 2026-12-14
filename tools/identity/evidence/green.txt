@@ -1,0 +1,45 @@
+Green run after the guard was frozen.
+Branch fix/sender-identity, base beb0d64, uncommitted. The seven frozen file hashes matched before and after the runs.
+Windows Python 3.12.10. Linux Python 3.14.4.
+Linux used a private directory on ext4, with temp stores on that same filesystem. Process exits are the suite exits.
+The deployment command was run again on an untouched extract of beb0d64, on that same ext4 filesystem, separate from the candidate copy. The candidate copy includes the uncommitted guard. The base extract does not.
+A green check is not a ship verdict.
+
+Windows, native. Every command exit 0.
+test_claim: ran 7, pass 7, fail 0, error 0, skip 0
+test_currierforge: ran 47, pass 38, fail 0, error 0, skip 9
+debian-adapter: ran 36, pass 0, fail 0, error 0, skip 36
+wake: ran 12, pass 12, fail 0, error 0, skip 0
+deployment: ran 117, pass 116, fail 0, error 0, skip 1
+wake-waiter: ran 32, pass 31, fail 0, error 0, skip 1
+
+Linux candidate, ext4. Every command exit 0.
+test_claim: ran 7, pass 7, fail 0, error 0, skip 0
+test_currierforge: ran 47, pass 43, fail 0, error 0, skip 4
+debian-adapter: ran 36, pass 36, fail 0, error 0, skip 0
+wake: ran 12, pass 12, fail 0, error 0, skip 0
+deployment: ran 117, pass 116, fail 0, error 0, skip 1
+wake-waiter: ran 32, pass 31, fail 0, error 0, skip 1
+
+Linux base beb0d64, deployment command only, ext4. Exit 0.
+deployment: ran 117, pass 116, fail 0, error 0, skip 1
+The 27 relay errors in the earlier Linux baseline came from a tmpfs temp directory. They are not in this run.
+
+Covered by the identity file, 7 tests, both systems:
+a. A second session's ack, post, and done under a held label are refused, and the core store gains no rows.
+b. The wrong session acts before the claim. Those writes are refused. After the right session claims, the task is still open and unconfirmed, then its ack, reply, and done succeed.
+c. A valid token for one held name cannot use another held name.
+d. An unassigned name is refused. Reads need no token.
+e. After revoke, the old token is refused and its file still exists unchanged. Claiming onto that same path is refused and leaves the code file and the token file unchanged. A later claim uses a new token path. Session IDs are not reused.
+f. Giving one enrollment code to two sessions is a known limit, not prevention. The first claim wins. The second is refused with the holder's session ID.
+g. The enrollment code and the token do not appear in stdout, stderr, or the sidecar in clear text.
+
+Not covered:
+Cases h through s are outside this pull request.
+No native Debian run. On Windows the Debian adapter suite is entirely skipped. On Linux it ran under WSL.
+No live store and no live delivery.
+The five handoff commands regress the existing tree. They do not add identity cases.
+Windows skips the POSIX file-mode deployment test. Linux skips the Windows access-rules deployment test, on both the candidate and the base.
+Windows core skips 9 tests (closed POSIX stdout, a full output device, the opt-in mixed-runtime probe, and an NTFS scratch root). Linux core skips the 4 mixed-runtime and NTFS scratch tests.
+Wake-waiter has one platform skip on each system.
+A green check is not a ship verdict.

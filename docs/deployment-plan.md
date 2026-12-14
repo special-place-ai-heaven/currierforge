@@ -85,6 +85,8 @@ python deploy/setup.py doctor --profile PROFILE --paired
 
 Repeat with a new invitation and a different device label on Debian. The gateway authenticates both peers using mutual TLS. Derive the project, device and allowed sender labels from the authenticated registration on every operation. Reject unauthorized recipients, forged sender labels, cross-project references and expired or revoked identities. Keep project databases and memory access scopes separate. A local routing label alone supplies no identity proof.
 
+The one-actor-per-device rule is not the long-term shape. The draft replacement is several actor keys on one device, in [Sender identity](proposals/sender-identity.md). This plan's mutual TLS enrollment stays. That draft is not implemented here.
+
 ## Delivery contract
 
 Use an explicit remote-send operation. Ordinary local posts stay local. For the first version, support named recipients with one receiving device per label. Reject broadcast and ambiguous routes. Store task bodies only where needed for delivery and authorized history. Never include them in operational logs.
