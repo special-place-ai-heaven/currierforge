@@ -1,0 +1,614 @@
+Red run of tools/identity/test_claim.py before the guard exists.
+Both systems: 7 tests, 21 assertion failures, 0 errors. No import error.
+The unchanged core accepted ack, post and done under the label and stored the rows, in both orders.
+Windows process exit: 1. Linux unittest result: FAILED (failures=21).
+
+===== Windows =====
+test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) ...
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='ack') ... FAIL
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='post') ... FAIL
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='done') ... FAIL
+test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) ...
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='ack') ... FAIL
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='post') ... FAIL
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='done') ... FAIL
+test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) ...
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='ack') ... FAIL
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='post') ... FAIL
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='done') ... FAIL
+test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins)
+Known limit: handing one enrollment code to two sessions is not prevented. ...
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='ack')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='post')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='done')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) ...
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='ack') ... FAIL
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='post') ... FAIL
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='done') ... FAIL
+test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) ...
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='ack') ... FAIL
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='post') ... FAIL
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='done') ... FAIL
+test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) ...
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='ack') ... FAIL
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='post') ... FAIL
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='done') ... FAIL
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : after the session should have ended: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-e54bfed5044942188c556248171ed28f')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : after the session should have ended: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : after the session should have ended: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-e54bfed5044942188c556248171ed28f')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : held label, second session: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-75295242309e4c01aca24a3e220df3ad')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : held label, second session: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : held label, second session: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-75295242309e4c01aca24a3e220df3ad')] (rows 4 -> 5, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : clear text check: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-69832917ce664d1db75a09b7ff3b4ce3')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : clear text check: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : clear text check: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-69832917ce664d1db75a09b7ff3b4ce3')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='ack')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-64c9d0246d934480bcac156a0cc89223')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='post')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='done')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-64c9d0246d934480bcac156a0cc89223')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : token for one name used for another: core accepted ack under BETA and stored [('ack', 'BETA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-c3028c2a5a13417ca40181196bb981fd')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : token for one name used for another: core accepted post under BETA and stored [('post', 'BETA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : token for one name used for another: core accepted done under BETA and stored [('done', 'BETA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-c3028c2a5a13417ca40181196bb981fd')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : unassigned name: core accepted ack under NOBODY and stored [('ack', 'NOBODY', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-64260f34745240839fe6b0b6c6ac6c01')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : unassigned name: core accepted post under NOBODY and stored [('post', 'NOBODY', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : unassigned name: core accepted done under NOBODY and stored [('done', 'NOBODY', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-64260f34745240839fe6b0b6c6ac6c01')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : wrong session first: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:13+01:00-SENDER-2cebd7ba6ef943ec9824fa3fb255ccd0')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : wrong session first: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+AssertionError: 0 == 0 : wrong session first: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:13+01:00-SENDER-2cebd7ba6ef943ec9824fa3fb255ccd0')] (rows 3 -> 4, exit 0)
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.180s
+
+FAILED (failures=21)
+
+
+===== Linux =====
+test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) ...
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='ack') ... FAIL
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='post') ... FAIL
+  test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='done') ... FAIL
+test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) ...
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='ack') ... FAIL
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='post') ... FAIL
+  test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='done') ... FAIL
+test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) ...
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='ack') ... FAIL
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='post') ... FAIL
+  test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='done') ... FAIL
+test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins)
+Known limit: handing one enrollment code to two sessions is not prevented. ...
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='ack')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='post')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+  test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='done')
+Known limit: handing one enrollment code to two sessions is not prevented. ... FAIL
+test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) ...
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='ack') ... FAIL
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='post') ... FAIL
+  test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='done') ... FAIL
+test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) ...
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='ack') ... FAIL
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='post') ... FAIL
+  test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='done') ... FAIL
+test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) ...
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='ack') ... FAIL
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='post') ... FAIL
+  test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='done') ... FAIL
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : after the session should have ended: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-5161f459c44b4d13b47bf3fc798c5163')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : after the session should have ended: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_revoked_token_is_refused_and_session_ids_are_not_reused (__main__.IdentityClaim.test_revoked_token_is_refused_and_session_ids_are_not_reused) (order='after the session should have ended', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : after the session should have ended: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-5161f459c44b4d13b47bf3fc798c5163')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : held label, second session: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-dbe0b0a6b1334435a796a8becdf466cb')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : held label, second session: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_second_session_cannot_use_a_held_name (__main__.IdentityClaim.test_second_session_cannot_use_a_held_name) (order='held label, second session', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : held label, second session: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-dbe0b0a6b1334435a796a8becdf466cb')] (rows 4 -> 5, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : clear text check: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-1abd9fda8d3f44a298d11d8865ee8c78')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : clear text check: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_secrets_do_not_appear_in_output_or_the_sidecar (__main__.IdentityClaim.test_secrets_do_not_appear_in_output_or_the_sidecar) (order='clear text check', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : clear text check: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-1abd9fda8d3f44a298d11d8865ee8c78')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='ack')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-0e87da43050e424c97d4c53149ec7360')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='post')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_shared_enrollment_code_first_claim_wins (__main__.IdentityClaim.test_shared_enrollment_code_first_claim_wins) (order='known limit, no first claim on the core', command='done')
+Known limit: handing one enrollment code to two sessions is not prevented.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : known limit, no first claim on the core: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-0e87da43050e424c97d4c53149ec7360')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : token for one name used for another: core accepted ack under BETA and stored [('ack', 'BETA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-8040cff92e564251a2e6596005ba65aa')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : token for one name used for another: core accepted post under BETA and stored [('post', 'BETA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_token_for_one_held_name_cannot_use_another (__main__.IdentityClaim.test_token_for_one_held_name_cannot_use_another) (order='token for one name used for another', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : token for one name used for another: core accepted done under BETA and stored [('done', 'BETA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-8040cff92e564251a2e6596005ba65aa')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : unassigned name: core accepted ack under NOBODY and stored [('ack', 'NOBODY', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-8ad9eac83b744c4ea8f3bc4df71ed56a')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : unassigned name: core accepted post under NOBODY and stored [('post', 'NOBODY', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_unassigned_name_is_refused_and_reads_need_no_token (__main__.IdentityClaim.test_unassigned_name_is_refused_and_reads_need_no_token) (order='unassigned name', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : unassigned name: core accepted done under NOBODY and stored [('done', 'NOBODY', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-8ad9eac83b744c4ea8f3bc4df71ed56a')] (rows 3 -> 4, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='ack')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : wrong session first: core accepted ack under ALPHA and stored [('ack', 'ALPHA', 'ACK', 'MSG-2026-12-14T15:55:16+01:00-SENDER-2a18b06abc8d429d98bd7f319c554a49')] (rows 1 -> 2, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='post')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : wrong session first: core accepted post under ALPHA and stored [('post', 'ALPHA', 'OPEN', '-')] (rows 2 -> 3, exit 0)
+
+======================================================================
+FAIL: test_wrong_session_is_refused_before_the_right_one_claims (__main__.IdentityClaim.test_wrong_session_is_refused_before_the_right_one_claims) (order='wrong session first', command='done')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "tools/identity/test_claim.py", line 153, in show_core_stored
+    self.assertNotEqual(
+    ~~~~~~~~~~~~~~~~~~~^
+        code, 0,
+        ^^^^^^^^
+        f'{order}: core accepted {argv[0]} under {name} and stored {added!r} '
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        f'(rows {len(before)} -> {len(after)}, exit {code})',
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    )
+    ^
+AssertionError: 0 == 0 : wrong session first: core accepted done under ALPHA and stored [('done', 'ALPHA', 'DONE', 'MSG-2026-12-14T15:55:16+01:00-SENDER-2a18b06abc8d429d98bd7f319c554a49')] (rows 3 -> 4, exit 0)
+
+----------------------------------------------------------------------
+Ran 7 tests in 0.095s
+
+FAILED (failures=21)

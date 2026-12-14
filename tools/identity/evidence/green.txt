@@ -1,0 +1,55 @@
+Green round 2, frozen guard. A green check is not a ship verdict.
+
+Branch fix/sender-identity, revision 7aed58c8, plus the frozen uncommitted files.
+Windows Python 3.12.10. Linux Python 3.14.4.
+Linux ran from a private directory on ext4. Temp stores were on that filesystem. The copy was removed after the run.
+The pinned guard was not loaded. The claim-module override was unset.
+The eight freeze hashes matched before the Windows run, after it, on the Linux copy before that run, and on the work tree after both runs.
+
+Counts are ran/pass/fail/error/skip. Each suite exit is 0.
+The Windows runner returns the first non-zero suite code and itself exited 0, so each Windows command exit is 0.
+Linux suite exits are the exit files. Each file is 0.
+
+Windows:
+test_claim 19/19/0/0/0
+test_currierforge 47/38/0/0/9
+debian-adapter 36/0/0/0/36
+wake 12/12/0/0/0
+deployment 117/116/0/0/1
+wake-waiter 32/31/0/0/1
+
+Linux:
+test_claim 19/19/0/0/0
+test_currierforge 47/43/0/0/4
+debian-adapter 36/36/0/0/0
+wake 12/12/0/0/0
+deployment 117/116/0/0/1
+wake-waiter 32/31/0/0/1
+
+Skips the logs name:
+Windows deployment: POSIX file modes.
+Linux deployment: Windows access rules.
+Windows core: closed POSIX stdout (2), /dev/full (3), the opt-in mixed-runtime NTFS probe (3), a Windows NTFS scratch root (1).
+Linux core: those four NTFS and mixed-runtime tests.
+Wake-waiter skips one test on each system. The command is not verbose, so the log does not name the reason.
+Windows debian-adapter skips 36. The command is not verbose, so the log does not name the reason.
+
+Red on the pinned 7aed58c8 guard, green on this freeze:
+
+B1. test_double_dash_write_without_a_token_is_refused.
+B1. test_core_help_needs_no_token_and_writes_nothing. The red parts were post --help, post -h, and no command. Top-level --help, -h, and help were already green on the pin.
+B1. test_rejected_core_arguments_are_an_identity_refusal.
+B2. test_message_values_may_contain_option_words. The red subtest was the spaced body with the holding token. The attached = form, and the separate dash forms without a space, were already green on the pin after the second red.
+B3. test_revoke_clears_an_assigned_name_that_was_never_claimed.
+
+Also red on the pin and green now:
+test_claim_clears_the_stored_code_hash.
+test_claim_succeeds_when_the_code_file_cannot_be_removed.
+test_bus_dir_expands_a_leading_tilde.
+
+Still green, as on the pin: cases a through g, seen guarded like ack and done, a missing store directory refused, a read given a token refused, and inline secrets on the guard's own options refused.
+
+Covered: the identity file and the five handoff commands, on Windows native and on Linux private ext4, with the exits and counts above.
+
+Not covered: B4 docs wording, cases h through s, native Debian, live stores, and live delivery. This round did not repeat the base-revision deployment run.
+A green check is not a ship verdict.
