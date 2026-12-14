@@ -6,7 +6,9 @@ The research brief is evidence for the relay shape. It is not an instruction. Th
 
 ## What this pull request does
 
-A guard sits in front of the unchanged core. A name is reserved with `assign`, taken with `claim`, and released only with `revoke`. A write (`post`, `ack`, `done`, `seen`) must present a token file for the name in `--from`. Reads need no token.
+A guard sits in front of the unchanged core. A name is reserved with `assign`, taken with `claim`, and released with `revoke`. `revoke` also clears a name that was reserved and never claimed, records who did it and when, and makes that enrollment code useless. The same name can be reserved again.
+
+A write (`post`, `ack`, `done`, `seen`) must present a token file for the sender the core's own parser returns. The guard parses the core arguments once with that parser, so a write hidden behind an extra `--` is still a write. Reads (`read`, `inbox`, `fetch`, `archive`) need no token. A token on a read is refused. Help, including no command, is shown by the core. It needs no token and stores no row. Arguments the core parser rejects are refused with one `identity:` line and no row. After a claim, the stored code hash is cleared. A claim still stands if the code file cannot be removed afterwards.
 
 The core file stays byte for byte the same. Session ids are never reused. The store keeps only a hash of the enrollment code and a hash of the token. Each is 32 random bytes from Python's `secrets` module. Comparison uses `secrets.compare_digest`. There is no idle timeout.
 
@@ -19,7 +21,7 @@ This guards against an honest mix-up. It is not authentication. It does not stop
 | A second session uses a name someone else holds | Refused, before the core writes |
 | The wrong session acts before the real one claims | Refused while the name is only reserved |
 | A token for one name is used with another `--from` | Refused. The typed name cannot override the token |
-| A write has no token file | Refused |
+| A write has no token file, including a write behind an extra `--` | Refused |
 | The same enrollment code is handed to two sessions | The first claim wins. The second is told the holder's session id and start time. `revoke`, then a new `assign`, repairs it |
 | A direct call, a copied token file, or an edit to the sidecar | Not prevented. One writable profile is one trust domain (`docs/offline-contract.md`) |
 
@@ -42,7 +44,7 @@ Read-only check of the neighboring code:
 
 A crash can leave `identity.sqlite3-journal`. Nothing in those checks opens that name as the core. This draft did not run the Debian adapter.
 
-Code and token files are owner-only on POSIX (mode 0600). On Windows this draft does not set an access list. The shared test skips the mode check there. A same-user reader is already inside the threat model above.
+Code and token files are owner-only on POSIX (mode 0600). On Windows those files are not restricted to the owner. The shared test skips the mode check there. A same-user reader is already inside the threat model above.
 
 ## What the guard can do today, and what needs the core
 
@@ -54,7 +56,9 @@ Code and token files are owner-only on POSIX (mode 0600). On Windows this draft 
 | No marker: read allowed, post and confirm refused | Yes, for callers that go through the guard | "Store the post as unassigned" needs the core |
 | A task addressed to a role, taken by one session | Not built here | The core rejects a receipt whose sender is not in the original audience |
 
-Open point, from the core as it is, not from a run: `add_event` accepts `ack` and `done` only when `--from` is in the original audience (or the audience is `@ALL`). A message addressed only to a role label is rejected when `--from` is the session's own name. The error is printed as `currierforge:`, inside the write, and no row is stored. A later role pull request should refuse in the guard first, and pass `--from` as the role label after that session has taken the message. `--from` equal to the held name stays required for ordinary messages. That adjustment is not built here.
+The unchanged core accepts `ack`, `done`, and `seen` only when `--from` is in the original audience, or the audience is `@ALL`. A message addressed only to a role is rejected when `--from` is some other session name. The error is printed as `currierforge:`, inside the write, and no row is stored.
+
+The workaround uses no core change. `--from` is the role, which the core already accepts, and the token holds that role name. The core store then records the role as the sender. It does not record which session confirmed the message. That attribution gap stays until a later core change, which is not in this work. Ordinary messages still use `--from` equal to the held name.
 
 ## Relay: several actor keys on one device
 
@@ -86,7 +90,7 @@ A separate claims file avoids a schema change but cannot put the claim and the m
 
 ## Beacon
 
-There is no launcher. A session onboards itself. Proposal only. Nothing is installed.
+Optional, and late. It sits after the hardened scoped lead in the build order below. It is not the next pull request. Nothing is installed. There is no launcher. A session onboards itself. Proposal only.
 
 Well-known file: `CURRIERFORGE.md` at the project root. Plain text, for example:
 
@@ -110,6 +114,8 @@ The wake waiter was read. It polls the core store for open tasks and can watch a
 
 ## Solo or team, then the effort
 
+Local identity work stops after this guard. A solo/team switch is not in the near order. Chat words are prompt policy only, not an enforced check. Mode changes wait for the relay.
+
 The unit is a work effort: a named ledger with a goal, a mode (solo or team), a role list, a roster, and its tasks. Not a project folder. Not built in this pull request. The ledger stores coordination only: who, which role, which task, which state. It is not a memory of decisions and not a score of whether the work helped. See Boundaries.
 
 Until a relay exists, the only switch is a private list on the machine, outside any repository. A commit cannot flip it. Only a `mode` command, run because the user said so in that chat ("start team work", "go solo"), changes the mode. A bus message, a beacon, a project file, or a web page must not. Otherwise another session could talk an effort into team mode.
@@ -122,7 +128,9 @@ Recommendation, which the owner can change: one store per effort. The unchanged 
 
 ## Join phrase
 
-The owner creates an effort with one command. It prints a short join phrase. Kickoff, first phase: the owner starts each session by hand and pastes that phrase. Any harness, any folder. A session is in one effort at a time. Switching efforts parks its open tasks in the old one.
+Cut. A local join phrase is not in the build order. It would be thrown away once device-code pairing exists, so it is not built.
+
+If a phrase is ever reconsidered, it is an identifier, not a secret, and it must not contain a sender name or a token. The notes below record that constraint. They are not a scheduled step. The owner creates an effort with one command. It prints a short join phrase. A session is in one effort at a time. Switching efforts parks its open tasks in the old one.
 
 The phrase is an identifier, not a secret. It grants nothing by itself. Each session still gets its own session id and its own private token at join. The role comes from the owner's words, not from the phrase. Pasting the same phrase into two terminals then yields two sessions (two numbered names, two tokens), not one shared name. The original incident was one pasted command that already contained the sender name. The join phrase must not contain a sender name or a token.
 
@@ -136,9 +144,9 @@ A role is a work label, not a permission. It grants no merge, deploy, or send ri
 
 Several sessions may hold one role, under different names. A task can be addressed to the role. Exactly one session takes it, in one sidecar write. The others see the taker's session id. `ack` and `done` are refused for a session that did not take it. The core adjustment is the one stated above.
 
-Resume: a valid token returns the same session id and changes nothing. A lost secret means onboard again: a new session id. Tasks taken by the old session stay under the old id, are not transferred, and are reported as parked.
+Resume: harness-proof resume is dropped for this local guard. There is no resume command. A token file remains the session until `revoke`. The relay handles resume later. A lost secret means onboard again: a new session id. Tasks taken by the old session stay under the old id, are not transferred, and are reported as parked. This guard does not rotate a token on its own.
 
-The role and the name come from the owner's own words in that chat, never from a bus message or a file, until console approval below replaces that path.
+Before the relay exists, a name and a role come from the owner's words in that chat. That is prompt policy only, not an enforced check. A bus message or a file never approves anything. Once the relay can be reached, console approval below replaces the chat-word path.
 
 Check-in, a recommendation the owner can change: on joining, the session reads the local roster, its own open and parked tasks, and who to address. That is a local read. It does not wake the team, and it does not ask another component for past decisions.
 
@@ -146,7 +154,7 @@ Sign-off, the same kind of recommendation: one command posts a short summary to 
 
 ## Roster and liveness
 
-`status` today shows the name, whether it is assigned or held, the session id, and the time. It does not show a role, a harness, last seen, open tasks, or a machine alias. A fuller roster is the next pull request, not a few extra lines on this one, because those fields are not stored yet.
+`status` today shows the name, whether it is assigned or held, the session id, and the time. It does not show a role, a harness, last seen, open tasks, or a machine alias. Those fields are not stored yet. A fuller roster comes after the relay and the v0.1 cross-computer handovers. It is not the next pull request.
 
 Being live is separate from holding a name. Expiry of "live" must never take a name or its work away. The brief's rule is no idle timeout.
 
@@ -158,31 +166,46 @@ Machine alias: the owner chooses it. It lives in the private config, outside any
 
 ## Console approval
 
-Owner idea for after the relay exists. Not built. This draft did not read RFC 8628. The owner note says the flow resembles that device-authorization grant. No section of the RFC is cited here.
+Not built. The deployment plan already keeps the server path on a private network route and publishes only the authenticated gateway on the private interface (`docs/deployment-plan.md`). This draft follows that baseline.
 
-Until the relay exists, and whenever the machine is offline, approval is the user's own words in that chat. A bus message or a file never approves anything, in either phase. Once the relay exists and can be reached, console approval replaces chat words as the way a session joins, gets a role, or is revoked.
+The console is private. It is reachable over a VPN only. Login is a passkey. Each approval requires a fresh passkey check, from a device the bots cannot control. There is no internet-facing page. There is no password login.
+
+This draft did not read RFC 8628. The owner note says the flow resembles that device-authorization grant. No section of that document is cited here.
+
+Until the relay exists, and whenever the machine is offline, the only stated rule is the user's own words in that chat. That is prompt policy. It is not an enforced check. A bus message or a file never approves anything. Once the relay can be reached, console approval is how a session joins, gets a role, or is revoked.
 
 Pairing, at design level:
 
 - The session generates a short one-time code, valid for about a minute, and shows it to the owner.
-- The owner, already logged in to the console, enters the code, names the session, picks the role, and approves.
-- The session then receives its own secret. It does not keep the code. The code is single use.
+- The owner, already logged in, enters the code, names the session, picks the role, and approves. That approval is the fresh passkey check above.
+- The session then holds its own secret. It does not keep the code. The code is single use.
 - The secret never passes through the chat.
 
-Reviewers will ask, and this draft does not answer:
+Still open, and not solved here:
 
-- How strong is the console login, on an internet-facing admin page?
-- Can the short code be guessed, replayed, or phished by tricking the owner into approving the wrong session?
-- What a revocation cuts immediately (the actor key, open relay sessions, the local token, queued sends).
-- What an approved bot can and cannot do. Recommendation from the owner's review note, still open: a lead may reassign roles and tasks among bots the owner already approved, inside its own effort, and may not approve pairing codes, create leads, grant owner rights, revoke the owner, change relay-wide settings, or exceed a spend cap. High-impact actions wait for the owner. Every such action is logged and can be undone.
+- Whether the short code can be guessed, replayed, or phished by tricking the owner into approving the wrong session.
+- What a revocation must cut immediately at the relay: the actor key, open relay sessions, the local token, and queued sends. Revoking a name in this guard does not cut the shared EverOS token in use today. EverOS stays out of v0.1.
+- Which device presents the passkey, and how a lost passkey is recovered.
 
 Revoke and reassign are explicit and logged. Tasks move only by that recorded act, never by silent inheritance.
 
+## Scoped lead
+
+A lead with the owner's powers is rejected. A lead does not get the owner's console, the owner's key, or the right to approve a pairing.
+
+Once the relay exists, a hardened lead may act only inside its own effort, and only on bots the owner has already approved. It may reassign roles and tasks inside that effort and inside the approved role list. Every such act is logged.
+
+These stay on the owner queue, each with a fresh passkey check: a move across machines or across roles, pausing a reviewer or the Coding Supervisor, pairing, creating a lead, granting owner rights, revoking the owner, relay-wide settings, and any change to a spend cap.
+
+The relay computes the spend cap. It does not trust a number the lead reports. The approval queue shows a diff the relay built: who, which record, the old value, and the new value. It does not show the lead's own prose as the diff.
+
+Undo reverses relay metadata only. It does not undo a git push, a shell command, an external message, or a memory write.
+
+This is design only. It is not in this pull request. The owner can still overrule the boundary.
+
 ## Lead spawning
 
-Last, and not in this pull request. The owner starts sessions by hand until then. Later, a lead may start sessions only if the owner turned spawning on for that effort. The owner sets the caps: how many sessions, which harnesses, which machines, and a cost limit. Each spawned session is recorded as spawned by the lead, with its role. Hidden windows only. No spawning on another computer before relay authentication. Default off.
-
-CurrierForge records who was started and in which role. It does not choose how the work should be done.
+Deferred. It is not in the build order below. The owner starts sessions by hand. Spawning stays off until relay-enforced budgets, a depth limit, and the boundary with the execution tools are settled. If it is ever built, windows stay hidden, and there is no spawning on another computer before relay authentication. CurrierForge would record who was started and in which role. It would not choose how the work should be done.
 
 ## Boundaries
 
@@ -202,6 +225,8 @@ When another component is present, two contracts are enough. The actor is the di
 
 No feature here needs SymForge, Terminal Commander, EverOS, Trial Ledger, Coding Supervisor, or RelayForge to be present.
 
+EverOS stays out of v0.1. Revoking a name in this guard does not cut the shared EverOS token in use today. Closing that gap means a memory gateway checks revocation on each call. Until then, only rotating that shared token cuts memory access. This draft names the gap and does not describe the token, a host, or an address.
+
 Cheap routing, and the costly choices this draft rejects:
 
 - A briefing that wakes the team, or that asks EverOS on every join, costs a turn per join. The cheaper path is the local read above. Nobody else is woken.
@@ -212,7 +237,7 @@ Cheap routing, and the costly choices this draft rejects:
 ## Out of scope
 
 - The AI assigning roles by itself.
-- A session starting other sessions, until the last pull request below, and only if the owner turned spawning on.
+- A session starting other sessions. Lead spawning is deferred, not scheduled below.
 - Any cross-machine traffic before relay authentication exists.
 - End-to-end encryption. The offline contract says version 1 does not have it, and to reopen the design before trusting a different kind of operator. This draft does not do that.
 - A narrower right handed to a helper without handing over the session secret. The brief says to read the macaroon paper in full before that, or to copy a scoped signing key. Neither is needed to stop the pasted-name mistake. The macaroon paper beyond its abstract was not read.
@@ -225,19 +250,29 @@ Each recommendation can be changed by the owner.
 |---|---|---|
 | Who assigns names | The session itself, or the owner | The owner. Today that is `assign`. Later it is the console |
 | Guard only, or schema 4 and new pins | Guard now, or a core change | Guard now. Schema 4 only if a message must be bound to a session id in one transaction |
-| Route the helpers through the guard | Leave them calling the core, or send writes through the guard | Send writes through the guard, so a pasted name cannot skip it. Not in this pull request |
+| Route the helpers through the guard | Leave them calling the core, or send writes through the guard | Send writes through the guard. That is the next pull request after this one |
 | G0 before any of this | Wait for G0, or ship the local guard first | The local guard does not wait. The offline contract says G0 precedes relay and sync. Do the relay after G0 |
 | One actor on several devices | Forbid it, or allow it | Not in the first relay change. Several actors on one device come first. One actor on several devices is separate sessions with separate secrets, if allowed later |
 | A subagent's own secret | Share the parent session, or a new secret | The brief leaves this open. Same OS process shares the session. A new process gets its own secret |
 | Who edits the beacon, and its name | Any file the session invents, or one well-known file | `CURRIERFORGE.md`, edited by the owner. The private list is maintained by the owner on each machine |
 | Numbered names, or several sessions under one name | Change the contract, or keep one holder per name | Numbered names. They fit the frozen contract |
-| Join phrase | Secret, or identifier | Identifier. It grants nothing |
+| Join phrase | Build a local phrase, or cut it | Cut. A local phrase would be thrown away once device-code pairing exists |
 | One store per effort, or a shared store | Shared store needs a core column | One store per effort |
 | Who holds the owner's key, and how it is recovered | An actor key, or a separate key | A separate key the owner holds. Recovery is a recorded person and a new key, not an actor key |
 | Liveness | Heartbeat, or the waiter owner watch | Owner watch. No interval that releases a name |
 | Fixed role list and one lead | Free text roles, or a fixed list | Fixed list per effort, at most one lead |
 | Spawning caps | The lead sets them, or the owner | The owner, default off |
-| Console login, and who operates the console | Password, a second factor, or a local-only page | Open. It is an internet-facing admin surface, so the login must be strong. The owner operates it |
+| Console reachability and login | Private VPN with a passkey, or some other login | Private VPN only. Passkey login. A fresh passkey check for each approval, from a device bots cannot control. No internet-facing page. No password login. The owner operates it. Which device, and how a lost passkey is recovered, stay open |
+
+Five questions from the review. The review pack lists them and does not write a Chief of Staff default beside each one. The defaults below are the direction given with that review. The owner can overrule any of them.
+
+| Question | Default the owner can overrule |
+|---|---|
+| How much of the review this pull request includes | This pull request fixes the guard, this draft, and runs the identity test in both CI jobs. Wiring the bus helpers and the waiter's confirm is the next pull request |
+| Who may assign and revoke | The owner, because the owner said so. Nothing in the local tool enforces that. Revoke stays by name. It does not take a session id |
+| Resume for the local guard | Harness-proof resume is dropped here. The relay handles it later |
+| Role-addressed receipts | Pass `--from` as the role the core already accepts. No core change. The core store then shows the role, not the session |
+| The relay error that hides an unsupported filesystem behind a reconcile error | Not this pull request. It is a separate, low-priority matter. This draft does not open an issue for it |
 
 ## Stated gaps
 
@@ -261,12 +296,14 @@ Rough sizes. They are estimates, not a quote. Cost means turns and wake-ups. Eac
 
 | Order | Pull request | Depends on | Rough size | Turns and wake-ups |
 |---|---|---|---|---|
-| 1 | Sender-name fix (this one) | Nothing | The guard, its readme, two short pointers, this draft | No new wake. The check runs inside the same command |
-| 2 | Efforts, join, and roster on one machine | This guard | A few hundred lines in the identity tool, plus tests. One store per effort, fixed roles, one lead, join phrase, local check-in, one sign-off post | Create is one local command. Join is one paste. Check-in wakes nobody. Sign-off is one post |
-| 3 | Beacon and the solo/team switch | Efforts, because the private list maps an effort to a store | A few hundred lines. No hook install | No wake. One local file read. The switch is one local command, and only on the user's words |
-| 4 | Relay: several actor keys per device | G0, and the mutual TLS plan | A few hundred lines in the relay and its tests. Not a core change | One enrollment per actor key, not per message. A post stays one message |
-| 5 | Console pairing, revoke, and reassign | The relay. Before cross-machine join, so a bot on another computer is not approved by a pasted phrase | A new admin surface. Larger than the guard. Login method still open | The session polls until approval or the minute ends. The team is not woken. Revoke cuts the key. It does not message every session |
-| 6 | Cross-machine efforts and roster | Console pairing | A few hundred lines on top of the relay | One message. The waiter on the other machine prints it. No second broadcast |
-| 7 | Lead spawning, last | Cross-machine authentication and the owner's caps. Hidden windows only. No spawning on another computer before relay authentication | A few hundred lines. Default off | Off until the owner allows it. One start per allowed session. The roster is not woken |
+| 1 | This local guard. Local identity work stops here | Nothing | The guard, its readme, the identity test in both CI jobs, this draft | No new wake. The check runs inside the same command |
+| 2 | Wire the existing bus helpers and the waiter's confirm through the guard | This guard | A thin change to callers that already exist. No new identity feature | No new wake. The same command checks the token before the write |
+| 3 | Relay contract | G0, and this guard | Per-session identity, atomic claims, and a self-contained handover envelope: repo, branch, pushed commit, and an uncommitted flag. Contract text, not the server yet. EverOS stays out | No wake. It is a document |
+| 4 | VPS relay, device-code pairing, and v0.1 cross-computer handovers | That contract. The console is the private VPN and passkey console above | The relay and the private console. Larger than the guard | The session polls until approval or the minute ends. The team is not woken. One handover is one message |
+| 5 | Thin roster and explicit reassignment | The relay | A short coordination index. No local join phrase | One wake to the session that receives the task. No broadcast |
+| 6 | Hardened scoped lead | The roster | Relay checks for the boundary in Scoped lead | Lead acts are local to the relay. High-impact acts wait on the owner queue. No extra wake per message |
+| 7 | Optional beacon | The scoped lead | One well-known file that only names an effort | No wake. One local file read |
 
-Console pairing is before cross-machine efforts because a second computer should not join until the owner has approved that session. Doing cross-machine work first would repeat the pasted-command incident across machines.
+Lead spawning is deferred. It is not a row above.
+
+The helper wiring sits immediately after this pull request, before the relay contract. The relay contract comes before the VPS, so cross-computer handovers are not built on the one-actor-per-device rule. Pairing is part of that VPS step, so a second computer is not approved by a pasted phrase.

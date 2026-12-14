@@ -7,20 +7,23 @@ The core file is not modified. State lives in identity.sqlite3 beside it.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import secrets
 import sqlite3
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 
 SIDECAR = "identity.sqlite3"
 APP_ID = 0x49444E54
-WRITES = {"post", "ack", "done", "seen"}
+READS = {None, "help", "read", "inbox", "fetch", "archive"}
 ROOT = Path(__file__).resolve().parents[2]
+_CORE = None
 
 
 class Refuse(Exception):
@@ -66,6 +69,7 @@ def _dispatch(argv: list[str]) -> int:
 
 
 def _assign(argv: list[str]) -> int:
+    _reject_inline_secret(argv)
     code_file, rest = _flag(argv, "--code-file")
     if code_file is None or len(rest) != 1:
         raise Refuse("usage: assign NAME --code-file FILE")
@@ -98,6 +102,7 @@ def _assign(argv: list[str]) -> int:
 
 
 def _claim(argv: list[str]) -> int:
+    _reject_inline_secret(argv)
     code_file, rest = _flag(argv, "--code-file")
     token_file, rest = _flag(rest, "--token-file")
     if code_file is None or token_file is None or len(rest) != 1:
@@ -118,7 +123,8 @@ def _claim(argv: list[str]) -> int:
                 code = Path(code_file).read_bytes()
             except OSError:
                 raise Refuse(f"enrollment code for {name} cannot be read") from None
-            if not secrets.compare_digest(_digest(code), row["code_hash"]):
+            stored = row["code_hash"]
+            if not isinstance(stored, (bytes, bytearray)) or not secrets.compare_digest(_digest(code), stored):
                 raise Refuse(f"enrollment code for {name} does not match")
             session = _new_session()
             token = _new_token()
@@ -134,7 +140,7 @@ def _claim(argv: list[str]) -> int:
             except sqlite3.IntegrityError:
                 raise Refuse("session id is already used") from None
             db.execute(
-                """UPDATE names SET state = 'held', session_id = ?, since = ? WHERE name = ?""",
+                """UPDATE names SET state = 'held', code_hash = NULL, session_id = ?, since = ? WHERE name = ?""",
                 (session, started, name),
             )
             db.commit()
@@ -145,7 +151,10 @@ def _claim(argv: list[str]) -> int:
             for item in created:
                 item.unlink(missing_ok=True)
             raise
-    Path(code_file).unlink(missing_ok=True)
+    try:
+        Path(code_file).unlink()
+    except OSError:
+        pass
     print(session)
     return 0
 
@@ -162,12 +171,20 @@ def _revoke(argv: list[str]) -> int:
         db.execute("BEGIN IMMEDIATE")
         try:
             row = _name_row(db, name)
-            if row is None or row["state"] != "held":
+            if row is None:
                 raise Refuse(f"name {name} is not held")
-            db.execute(
-                "UPDATE sessions SET ended = ?, revoked_by = ? WHERE session_id = ? AND ended IS NULL",
-                (_stamp(), who, row["session_id"]),
-            )
+            when = _stamp()
+            if row["state"] == "held" and row["session_id"]:
+                db.execute(
+                    "UPDATE sessions SET ended = ?, revoked_by = ? WHERE session_id = ? AND ended IS NULL",
+                    (when, who, row["session_id"]),
+                )
+            else:
+                db.execute(
+                    """INSERT INTO sessions (session_id, name, token_hash, started, ended, revoked_by)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (_new_session(), name, _digest(_new_token()), row["since"], when, who),
+                )
             db.execute("DELETE FROM names WHERE name = ?", (name,))
             db.commit()
         except BaseException:
@@ -199,27 +216,27 @@ def _status(argv: list[str]) -> int:
 
 
 def _run(argv: list[str]) -> int:
-    _reject_inline_secret(argv)
     if "--" not in argv:
+        _reject_inline_secret(argv)
         raise Refuse("usage: run [--token-file FILE] -- COMMAND")
     split = argv.index("--")
-    token_file, unknown = _flag(argv[:split], "--token-file")
+    guard_argv = argv[:split]
+    _reject_inline_secret(guard_argv)
+    token_file, unknown = _flag(guard_argv, "--token-file")
     if unknown:
         raise Refuse("unknown run option")
     core_argv = argv[split + 1:]
-    if not core_argv:
-        raise Refuse("missing core command")
-    command = core_argv[0]
-    if command not in WRITES:
+    store = _bus_dir()
+    parsed = _parse_core(core_argv)
+    if parsed is None or parsed.command in READS:
         if token_file is not None:
             raise Refuse("a read does not take a token")
         return _call_core(core_argv)
     if token_file is None:
         raise Refuse("a write needs a token file")
-    sender = _sender(core_argv)
-    if sender is None:
+    sender = getattr(parsed, "sender", None)
+    if not sender:
         raise Refuse("a write needs exactly one --from name")
-    store = _bus_dir()
     try:
         raw = Path(token_file).read_bytes()
     except OSError:
@@ -253,11 +270,37 @@ def _prove(db: sqlite3.Connection, digest: bytes, sender: str) -> None:
         raise Refuse(f"token does not hold {sender}")
 
 
+def _core_module():
+    global _CORE
+    if _CORE is not None:
+        return _CORE
+    path = ROOT / "currierforge.py"
+    spec = importlib.util.spec_from_file_location("_currierforge_beside_guard", path)
+    if spec is None or spec.loader is None:
+        raise Refuse("core file cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    _CORE = module
+    return module
+
+
+def _parse_core(argv: list[str]):
+    parser = _core_module().cli()
+    try:
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            return parser.parse_args(list(argv))
+    except SystemExit as exited:
+        if exited.code in (0, None):
+            return None
+        raise Refuse("core arguments are not valid") from None
+
+
 def _call_core(argv: list[str]) -> int:
-    if str(ROOT) not in sys.path:
-        sys.path.insert(0, str(ROOT))
-    import currierforge
-    return currierforge.main(argv)
+    try:
+        return _core_module().main(list(argv))
+    except SystemExit as exited:
+        code = 0 if exited.code in (0, None) else exited.code
+        return code if isinstance(code, int) else 1
 
 
 @contextmanager
@@ -365,10 +408,8 @@ def _write_new(path: Path, data: bytes) -> None:
 
 
 def _owner_only(path: Path) -> None:
-    # ponytail: applied after the file exists, so a directory default access
-    # list can widen it until this returns. POSIX tests require mode 0600.
-    # Windows keeps the default ACL: the checked test skips the mode there,
-    # and a same-user reader is already inside this guard's threat model.
+    # Mode is applied after create. POSIX checks require 0600.
+    # Windows keeps the folder access list. The test skips the mode there.
     if os.name != "posix":
         return
     os.chmod(path, 0o600)
@@ -403,23 +444,6 @@ def _reject_inline_secret(argv: list[str]) -> None:
             raise Refuse("a secret is not accepted from command text")
 
 
-def _sender(argv: list[str]) -> str | None:
-    found = []
-    index = 0
-    while index < len(argv):
-        item = argv[index]
-        if item == "--from" and index + 1 < len(argv):
-            found.append(argv[index + 1])
-            index += 2
-            continue
-        if item.startswith("--from="):
-            found.append(item.split("=", 1)[1])
-        index += 1
-    if len(found) != 1 or found[0] == "":
-        return None
-    return found[0]
-
-
 def _name(value: str) -> str:
     if (
         not value
@@ -436,7 +460,7 @@ def _bus_dir() -> Path:
     raw = os.environ.get("BUS_DIR", "")
     if not raw.strip():
         raise Refuse("BUS_DIR is empty")
-    store = Path(raw)
+    store = Path(raw).expanduser()
     if not store.is_dir():
         raise Refuse("BUS_DIR is not a directory")
     return store

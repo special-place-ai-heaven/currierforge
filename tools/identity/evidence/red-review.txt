@@ -1,0 +1,75 @@
+Red review, three rounds, pinned guard at 7aed58c8. A red result is not a ship verdict.
+Windows Python 3.12.10. Linux Python 3.14.4 on a private ext4 directory.
+The pin is the git object of the guard at that revision.
+SHA-256 b1976486d7948327759019a13f74a7617cab3c93982d817fb3b6339f93b4b62d
+The work tree was not the guard under test in any red round.
+
+Round 1. Command: python -B tools/identity/test_claim.py -v
+Test file SHA-256 3d9bc412e6cb4d19ed66adc7b51dd8dfe47199ef2172f086706a5c244defd0ba
+Both systems, exit 1.
+unittest: ran 19, failures 18, errors 0, skips 0.
+Those 18 records are subtests. Of the 19 methods, 11 passed and 8 failed.
+
+Already passing on the pinned guard, both systems:
+cases a through g.
+seen with no token is refused, the wrong token is refused, and the holding token stores a seen row.
+status with the store directory unset is refused.
+a read given a token file is refused.
+inline --token and --code on run, assign, and claim are refused, and the sentinel is not echoed.
+top-level help (run -- --help, run -- -h, run -- help) exits 0 and changes no store row.
+a post whose values contain option words is refused with no token and with the wrong token.
+
+Failing, same assertion on both systems:
+B1, no token. run -- -- post stored ('post', 'ALPHA', 'OPEN', '-') and exited 0.
+run -- -- ack stored ('ack', 'ALPHA', 'ACK', the seeded message) and exited 0.
+run -- -- done stored ('done', 'ALPHA', 'DONE', the seeded message) and exited 0.
+run -- -- seen stored ('seen', 'ALPHA', 'SEEN', the seeded message) and exited 0.
+B1, holding token, those same four commands: identity: a read does not take a token.
+B1, padded --from with the holding token: identity: token does not hold ALPHA, and no post row was added. The pin compares the raw --from text, then collapses whitespace when it prints, so the line does not show the padding.
+B1, run -- post --help and run -- post -h: identity: a write needs a token file.
+B1, run -- with no command: identity: missing core command.
+B2, right token. Body and thread contain the option words. identity: a secret is not accepted from command text. Nothing was stored under ALPHA.
+Rejected arguments. run -- read --since 99:99. Stderr is the core usage text, not one identity: line. The store is unchanged.
+B3. Revoke of an assigned name that was never claimed: identity: name ALPHA is not held. Who, when, the dead code, and a later assign are not reached.
+Code hash after a normal claim: the names row still has a hash. Assertion: claim left the enrollment code hash stored.
+Leading ~/bus, with HOME pointed at the temp home: identity: BUS_DIR is not a directory.
+Claim when the code file cannot be removed: the claim raises. Assertion: claim failed because the code file could not be removed. Windows was a sharing violation. Linux was permission denied. The code was read. The failure is the removal after the claim.
+
+Round 2. Two tests were rewritten, then the pin was run again.
+Unchanged core, temp store, before the guard:
+separate --thread then --from=OTHER: exit 2, empty stdout, no row, usage on stderr.
+separate --body then a value that starts with --token=: exit 2, empty stdout, no row, usage on stderr.
+--thread=--from=OTHER and --body= attached to the spaced option text: exit 0, stored sender ALPHA, thread --from=OTHER, that body.
+A separate body that contains spaces and does not start with a dash: exit 0, stored under ALPHA.
+--help, -h, help, post --help, post -h, and no command: exit 0, help text on stdout, empty stderr, no row.
+
+Command: python -B tools/identity/test_claim.py -v
+Test file SHA-256 a266ba142db26ea61b05c19fa2f0782730741849f79c0d07bafc5ee0d5c316d4
+Both systems, exit 1. Linux process exit 1 and exit file 1.
+unittest: ran 19, failures 17, errors 0, skips 0.
+The option-word test passed on the pinned guard.
+The attached = form with the holding token stored sender ALPHA, thread --from=OTHER, and the spaced body.
+No token and the wrong token were refused.
+The separate dash-leading thread and the separate dash-leading body were refused with one identity line, empty stdout, and no row, with and without the holding token.
+Help on the pinned guard: --help, -h, and help already show the core help text, exit 0, no row.
+post --help and post -h: identity: a write needs a token file.
+no command: identity: missing core command.
+The other 14 failure records are the same findings as the first red. Cases a through g still pass.
+
+Round 3. One added case. The unchanged core, temp store, both Pythons agree.
+A separate --body whose one value is "--token=in-body --code=in-body and more words":
+exit 0, empty stderr, one row, sender ALPHA, thread work, body exactly that text.
+Command: python -B tools/identity/test_claim.py IdentityClaim.test_message_values_may_contain_option_words -v
+Test file SHA-256 47a0d8487473fc239889330df70a410b8e8d06080c036b546451b4e74d6fb946
+Windows exit 1. Linux private ext4, process exit 1, exit file 1.
+unittest: ran 1, failures 1, errors 0, skips 0.
+The failing subtest is the spaced body with the holding token.
+Assertion: identity: a secret is not accepted from command text.
+No token, the wrong token, the attached = form, and the separate dash forms without a space did not fail.
+
+Not covered by the three red rounds:
+B4, the design-doc wording.
+Cases h through s.
+The five other handoff commands. Each red round is the identity file only.
+Native Debian, live stores, and live delivery.
+The committed red note still has 14 trailing-whitespace lines. The evidence red.txt is that same text with only those line endings trimmed. The committed file was not edited.

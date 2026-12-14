@@ -58,6 +58,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -B -m unittest -v test_currierforge
+      - run: python -B tools/identity/test_claim.py
 
   test-linux:
     if: *linux_eligible
@@ -73,3 +74,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -B -m unittest -v test_currierforge
+      - run: python -B tools/identity/test_claim.py

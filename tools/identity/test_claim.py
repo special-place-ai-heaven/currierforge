@@ -33,7 +33,9 @@ CORE_FILES = {
 
 
 def load_claim():
-    path = pathlib.Path(__file__).resolve().with_name('claim.py')
+    # CURRIERFORGE_CLAIM_PY pins a copy for the red run while claim.py changes.
+    override = os.environ.get('CURRIERFORGE_CLAIM_PY', '')
+    path = pathlib.Path(override) if override else pathlib.Path(__file__).resolve().with_name('claim.py')
     if not path.is_file():
         return None
     spec = importlib.util.spec_from_file_location('currierforge_identity_claim', path)
@@ -493,6 +495,322 @@ class IdentityClaim(unittest.TestCase):
         events, _requests = self.store_rows()
         receipts = [row for row in events if row[0] in ('ack', 'done') and row[3] == message]
         self.assertEqual(receipts, [])
+
+    def test_double_dash_write_without_a_token_is_refused(self):
+        """run -- -- post must not store a FROM row when no token was given."""
+        holder = self.enroll('ALPHA')
+        message = self.seed_to('ALPHA')
+        writes = {
+            'post': ['post', '--from', 'ALPHA', '--to', 'SENDER', '--thread', 'work',
+                     '--type', 'FYI', '--body', 'bypass'],
+            'ack': ['ack', message, '--from', 'ALPHA'],
+            'done': ['done', message, '--from', 'ALPHA'],
+            'seen': ['seen', message, '--from', 'ALPHA'],
+        }
+        for name, argv in writes.items():
+            with self.subTest(command=name, token=False):
+                before, _requests = self.store_rows()
+                code, out, _err = self.identity(['run', '--', '--', *argv])
+                after, _requests = self.store_rows()
+                added = after[len(before):]
+                self.assertNotEqual(
+                    code, 0,
+                    f'no token: core accepted {name} under ALPHA and stored {added!r} '
+                    f'(rows {len(before)} -> {len(after)}, exit {code})',
+                )
+                self.assertEqual(out, '', f'no token: {name} wrote on stdout')
+                self.assertEqual(after, before, f'no token: {name} stored {added!r}')
+            with self.subTest(command=name, token=True):
+                before, _requests = self.store_rows()
+                code, out, err = self.identity([
+                    'run', '--token-file', str(holder['token_path']), '--', '--', *argv,
+                ])
+                self.assert_ok(code, out, err, self.secrets_of(holder))
+                after, _requests = self.store_rows()
+                added = after[len(before):]
+                self.assertTrue(
+                    any(row[0] == name and row[1] == 'ALPHA' for row in added),
+                    f'{name} with a token did not store FROM ALPHA: {added!r}',
+                )
+        with self.subTest(command='normalised sender'):
+            before, _requests = self.store_rows()
+            code, out, err = self.identity([
+                'run', '--token-file', str(holder['token_path']), '--',
+                'post', '--from', ' ALPHA ', '--to', 'SENDER', '--thread', 'work',
+                '--type', 'FYI', '--body', 'normalised sender',
+            ])
+            self.assert_ok(code, out, err, self.secrets_of(holder))
+            after, _requests = self.store_rows()
+            added = after[len(before):]
+            self.assertTrue(
+                any(row[0] == 'post' and row[1] == 'ALPHA' for row in added),
+                f'the token was not matched to the core sender: {added!r}',
+            )
+
+    def test_core_help_needs_no_token_and_writes_nothing(self):
+        """Help shown through the guard is the core's own text, and stores nothing."""
+        pairs = [
+            (['run', '--', '--help'], ['--help']),
+            (['run', '--', '-h'], ['-h']),
+            (['run', '--', 'help'], ['help']),
+            (['run', '--', 'post', '--help'], ['post', '--help']),
+            (['run', '--', 'post', '-h'], ['post', '-h']),
+            (['run', '--'], []),
+        ]
+        for guard_argv, core_argv in pairs:
+            with self.subTest(argv=guard_argv):
+                before = self.store_rows()
+                core_code, expected, core_err = self.core(core_argv)
+                self.assertEqual(core_code, 0, core_err)
+                self.assertEqual(core_err, '')
+                self.assertIn('currierforge', expected)
+                code, out, err = self.identity(guard_argv)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(err, '')
+                self.assertEqual(out, expected)
+                self.assertEqual(self.store_rows(), before)
+
+    def test_rejected_core_arguments_are_an_identity_refusal(self):
+        before = self.store_rows()
+        code, out, err = self.identity(['run', '--', 'read', '--since', '99:99'])
+        self.assert_refused(code, out, err, before, 'rejected core arguments')
+
+    def test_message_values_may_contain_option_words(self):
+        """Option-like text is stored only in a form the core itself accepts."""
+        holder = self.enroll('ALPHA')
+        other = self.enroll('BETA')
+        body = '--token=in-body --code=in-body --from --token --code'
+        post = [
+            'post', '--from', 'ALPHA', '--to', 'SENDER',
+            '--thread=--from=OTHER', '--type', 'FYI', '--body=' + body,
+        ]
+        with self.subTest(token='right'):
+            before, _requests = self.store_rows()
+            code, out, err = self.run_as(holder, post)
+            self.assert_ok(code, out, err, self.secrets_of(holder, other))
+            path = self.store / 'currierforge.sqlite3'
+            uri = path.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                stored = db.execute(
+                    'SELECT sender, thread, body FROM events ORDER BY sequence'
+                ).fetchall()
+            self.assertEqual(
+                stored[len(before):],
+                [('ALPHA', '--from=OTHER', body)],
+            )
+        with self.subTest(token='none'):
+            before = self.store_rows()
+            code, out, err = self.identity(['run', '--', *post])
+            self.assert_refused(code, out, err, before, 'option words without a token')
+        with self.subTest(token='wrong'):
+            before = self.store_rows()
+            code, out, err = self.run_as(other, post)
+            self.assert_refused(
+                code, out, err, before, 'option words with the wrong token',
+                self.secrets_of(holder, other),
+            )
+        spaced = '--token=in-body --code=in-body and more words'
+        spaced_post = [
+            'post', '--from', 'ALPHA', '--to', 'SENDER',
+            '--thread', 'work', '--type', 'FYI', '--body', spaced,
+        ]
+        with self.subTest(form='spaced body', token='right'):
+            before, _requests = self.store_rows()
+            code, out, err = self.run_as(holder, spaced_post)
+            self.assert_ok(code, out, err, self.secrets_of(holder, other))
+            path = self.store / 'currierforge.sqlite3'
+            uri = path.resolve().as_uri() + '?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                stored = db.execute(
+                    'SELECT sender, thread, body FROM events ORDER BY sequence'
+                ).fetchall()
+            self.assertEqual(stored[len(before):], [('ALPHA', 'work', spaced)])
+        with self.subTest(form='spaced body', token='none'):
+            before = self.store_rows()
+            code, out, err = self.identity(['run', '--', *spaced_post])
+            self.assert_refused(code, out, err, before, 'spaced body without a token')
+        with self.subTest(form='spaced body', token='wrong'):
+            before = self.store_rows()
+            code, out, err = self.run_as(other, spaced_post)
+            self.assert_refused(
+                code, out, err, before, 'spaced body with the wrong token',
+                self.secrets_of(holder, other),
+            )
+        separate = [
+            (
+                'separate thread',
+                [
+                    'post', '--from', 'ALPHA', '--to', 'SENDER',
+                    '--thread', '--from=OTHER', '--type', 'FYI', '--body', 'plain',
+                ],
+            ),
+            (
+                'separate body',
+                [
+                    'post', '--from', 'ALPHA', '--to', 'SENDER',
+                    '--thread', 'work', '--type', 'FYI', '--body', '--token=in-body',
+                ],
+            ),
+        ]
+        for label, argv in separate:
+            with self.subTest(form=label, token='none'):
+                before = self.store_rows()
+                code, out, err = self.identity(['run', '--', *argv])
+                self.assert_refused(code, out, err, before, label + ' without a token')
+            with self.subTest(form=label, token='right'):
+                before = self.store_rows()
+                code, out, err = self.run_as(holder, argv)
+                self.assert_refused(
+                    code, out, err, before, label + ' with a token',
+                    self.secrets_of(holder),
+                )
+
+    def test_revoke_clears_an_assigned_name_that_was_never_claimed(self):
+        code_path, secret = self.assign_name('ALPHA')
+        code, out, err = self.identity(['revoke', 'ALPHA', '--by', 'OWNER-1'])
+        self.assert_ok(code, out, err, [secret])
+        recorded = any(b'OWNER-1' in path.read_bytes() for path in self.sidecar_files())
+        self.assertTrue(recorded, 'revoke did not record who ended the assignment')
+        self.assertTrue(
+            any(STAMP.search(path.read_text(encoding='utf-8', errors='replace'))
+                for path in self.sidecar_files()),
+            'revoke did not record when the assignment ended',
+        )
+        token_path = self.root / 'ALPHA.token'
+        before = self.store_rows()
+        code, out, err = self.identity([
+            'claim', 'ALPHA', '--code-file', str(code_path), '--token-file', str(token_path),
+        ])
+        self.assert_refused(code, out, err, before, 'claim with the revoked code', [secret])
+        self.assertFalse(token_path.exists(), 'refused claim created a token file')
+        again = self.root / 'ALPHA-again.code'
+        code, out, err = self.identity(['assign', 'ALPHA', '--code-file', str(again)])
+        renewed = again.read_bytes() if again.is_file() else b''
+        self.assert_ok(code, out, err, [secret, renewed])
+        self.assertNotEqual(renewed, secret)
+        self.claim_name('ALPHA', again, renewed, self.root / 'ALPHA-next.token')
+
+    def test_seen_is_guarded_like_ack_and_done(self):
+        holder = self.enroll('ALPHA')
+        other = self.enroll('BETA')
+        message = self.seed_to('ALPHA')
+        argv = ['seen', message, '--from', 'ALPHA']
+        before = self.store_rows()
+        code, out, err = self.identity(['run', '--', *argv])
+        self.assert_refused(code, out, err, before, 'seen without a token')
+        code, out, err = self.run_as(other, argv)
+        self.assert_refused(
+            code, out, err, before, 'seen with the wrong token', self.secrets_of(holder, other),
+        )
+        code, out, err = self.run_as(holder, argv)
+        self.assert_ok(code, out, err, self.secrets_of(holder, other))
+        events, _requests = self.store_rows()
+        self.assertTrue(
+            any(row[0] == 'seen' and row[1] == 'ALPHA' and row[3] == message for row in events),
+            'seen with the holding token stored nothing',
+        )
+
+    def test_inline_secret_on_a_guard_option_is_refused(self):
+        sentinel = b'inline-sentinel-0123456789'
+        text = sentinel.decode()
+        holder = self.enroll('ALPHA')
+        before = self.store_rows()
+        cases = [
+            ['run', f'--token={text}', '--', 'post', '--from', 'ALPHA', '--to', 'SENDER',
+             '--thread', 'work', '--type', 'FYI', '--body', 'no'],
+            ['run', f'--code={text}', '--', 'read', '--to', 'ALPHA'],
+            ['assign', 'BETA', '--code-file', str(self.root / 'BETA.code'), f'--code={text}'],
+            ['claim', 'ALPHA', '--code-file', str(self.root / 'missing.code'),
+             '--token-file', str(self.root / 'missing.token'), f'--code={text}', f'--token={text}'],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv[0]):
+                code, out, err = self.identity(argv)
+                self.assert_refused(code, out, err, before, 'inline secret', [sentinel, holder['token']])
+
+    def test_missing_bus_dir_is_refused(self):
+        os.environ.pop('BUS_DIR', None)
+        before = self.store_rows()
+        code, out, err = self.identity(['status'])
+        self.assert_refused(code, out, err, before, 'missing BUS_DIR')
+
+    def test_read_given_a_token_file_is_refused(self):
+        holder = self.enroll('ALPHA')
+        before = self.store_rows()
+        code, out, err = self.identity([
+            'run', '--token-file', str(holder['token_path']), '--', 'read', '--to', 'ALPHA',
+        ])
+        self.assert_refused(code, out, err, before, 'read with a token', self.secrets_of(holder))
+
+    def test_claim_clears_the_stored_code_hash(self):
+        self.enroll('ALPHA')
+        path = self.store / 'identity.sqlite3'
+        uri = path.resolve().as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            row = db.execute("SELECT code_hash FROM names WHERE name = 'ALPHA'").fetchone()
+        self.assertIsNotNone(row)
+        self.assertTrue(row[0] is None, 'claim left the enrollment code hash stored')
+
+    def test_bus_dir_expands_a_leading_tilde(self):
+        home = self.root / 'home'
+        bus = home / 'bus'
+        bus.mkdir(parents=True)
+        saved = {key: os.environ.get(key) for key in ('HOME', 'USERPROFILE')}
+        def restore():
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+        self.addCleanup(restore)
+        os.environ['HOME'] = str(home)
+        os.environ['USERPROFILE'] = str(home)
+        os.environ['BUS_DIR'] = '~/bus'
+        self.assertEqual(pathlib.Path('~/bus').expanduser(), bus)
+        code, out, err = self.identity(['status'])
+        self.assert_ok(code, out, err)
+        self.assertEqual(out, '')
+
+    def test_claim_succeeds_when_the_code_file_cannot_be_removed(self):
+        folder = self.root / 'codes'
+        folder.mkdir()
+        code_path = folder / 'ALPHA.code'
+        code, out, err = self.identity(['assign', 'ALPHA', '--code-file', str(code_path)])
+        secret = code_path.read_bytes() if code_path.is_file() else b''
+        self.assert_ok(code, out, err, [secret])
+        token_path = self.root / 'ALPHA.token'
+        if os.name == 'posix':
+            folder.chmod(0o555)
+            self.addCleanup(lambda: folder.chmod(0o755))
+        else:
+            self.hold_code_file(code_path)
+        try:
+            code, out, err = self.identity([
+                'claim', 'ALPHA', '--code-file', str(code_path), '--token-file', str(token_path),
+            ])
+        except OSError:
+            self.fail('claim failed because the code file could not be removed')
+        token = token_path.read_bytes() if token_path.is_file() else b''
+        self.assert_ok(code, out, err, [secret, token])
+        self.assertRegex(out, r'^\S+\n$')
+        self.assertGreaterEqual(len(token), 16)
+
+    def hold_code_file(self, path):
+        """Keep a Windows handle that allows reading but not deleting."""
+        import ctypes
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateFileW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ]
+        kernel.CreateFileW.restype = ctypes.c_void_p
+        kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = kernel.CreateFileW(
+            str(path), 0x80000000, 0x00000001, None, 3, 0x80, None,
+        )
+        invalid = ctypes.c_void_p(-1).value
+        self.assertNotEqual(handle, invalid, 'could not hold the code file open')
+        self.addCleanup(lambda: kernel.CloseHandle(handle))
 
 
 if __name__ == '__main__':

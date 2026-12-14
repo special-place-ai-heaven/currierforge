@@ -1,45 +1,55 @@
-Green run after the guard was frozen.
-Branch fix/sender-identity, base beb0d64, uncommitted. The seven frozen file hashes matched before and after the runs.
+Green round 2, frozen guard. A green check is not a ship verdict.
+
+Branch fix/sender-identity, revision 7aed58c8, plus the frozen uncommitted files.
 Windows Python 3.12.10. Linux Python 3.14.4.
-Linux used a private directory on ext4, with temp stores on that same filesystem. Process exits are the suite exits.
-The deployment command was run again on an untouched extract of beb0d64, on that same ext4 filesystem, separate from the candidate copy. The candidate copy includes the uncommitted guard. The base extract does not.
-A green check is not a ship verdict.
+Linux ran from a private directory on ext4. Temp stores were on that filesystem. The copy was removed after the run.
+The pinned guard was not loaded. The claim-module override was unset.
+The eight freeze hashes matched before the Windows run, after it, on the Linux copy before that run, and on the work tree after both runs.
 
-Windows, native. Every command exit 0.
-test_claim: ran 7, pass 7, fail 0, error 0, skip 0
-test_currierforge: ran 47, pass 38, fail 0, error 0, skip 9
-debian-adapter: ran 36, pass 0, fail 0, error 0, skip 36
-wake: ran 12, pass 12, fail 0, error 0, skip 0
-deployment: ran 117, pass 116, fail 0, error 0, skip 1
-wake-waiter: ran 32, pass 31, fail 0, error 0, skip 1
+Counts are ran/pass/fail/error/skip. Each suite exit is 0.
+The Windows runner returns the first non-zero suite code and itself exited 0, so each Windows command exit is 0.
+Linux suite exits are the exit files. Each file is 0.
 
-Linux candidate, ext4. Every command exit 0.
-test_claim: ran 7, pass 7, fail 0, error 0, skip 0
-test_currierforge: ran 47, pass 43, fail 0, error 0, skip 4
-debian-adapter: ran 36, pass 36, fail 0, error 0, skip 0
-wake: ran 12, pass 12, fail 0, error 0, skip 0
-deployment: ran 117, pass 116, fail 0, error 0, skip 1
-wake-waiter: ran 32, pass 31, fail 0, error 0, skip 1
+Windows:
+test_claim 19/19/0/0/0
+test_currierforge 47/38/0/0/9
+debian-adapter 36/0/0/0/36
+wake 12/12/0/0/0
+deployment 117/116/0/0/1
+wake-waiter 32/31/0/0/1
 
-Linux base beb0d64, deployment command only, ext4. Exit 0.
-deployment: ran 117, pass 116, fail 0, error 0, skip 1
-The 27 relay errors in the earlier Linux baseline came from a tmpfs temp directory. They are not in this run.
+Linux:
+test_claim 19/19/0/0/0
+test_currierforge 47/43/0/0/4
+debian-adapter 36/36/0/0/0
+wake 12/12/0/0/0
+deployment 117/116/0/0/1
+wake-waiter 32/31/0/0/1
 
-Covered by the identity file, 7 tests, both systems:
-a. A second session's ack, post, and done under a held label are refused, and the core store gains no rows.
-b. The wrong session acts before the claim. Those writes are refused. After the right session claims, the task is still open and unconfirmed, then its ack, reply, and done succeed.
-c. A valid token for one held name cannot use another held name.
-d. An unassigned name is refused. Reads need no token.
-e. After revoke, the old token is refused and its file still exists unchanged. Claiming onto that same path is refused and leaves the code file and the token file unchanged. A later claim uses a new token path. Session IDs are not reused.
-f. Giving one enrollment code to two sessions is a known limit, not prevention. The first claim wins. The second is refused with the holder's session ID.
-g. The enrollment code and the token do not appear in stdout, stderr, or the sidecar in clear text.
+Skips the logs name:
+Windows deployment: POSIX file modes.
+Linux deployment: Windows access rules.
+Windows core: closed POSIX stdout (2), /dev/full (3), the opt-in mixed-runtime NTFS probe (3), a Windows NTFS scratch root (1).
+Linux core: those four NTFS and mixed-runtime tests.
+Wake-waiter skips one test on each system. The command is not verbose, so the log does not name the reason.
+Windows debian-adapter skips 36. The command is not verbose, so the log does not name the reason.
 
-Not covered:
-Cases h through s are outside this pull request.
-No native Debian run. On Windows the Debian adapter suite is entirely skipped. On Linux it ran under WSL.
-No live store and no live delivery.
-The five handoff commands regress the existing tree. They do not add identity cases.
-Windows skips the POSIX file-mode deployment test. Linux skips the Windows access-rules deployment test, on both the candidate and the base.
-Windows core skips 9 tests (closed POSIX stdout, a full output device, the opt-in mixed-runtime probe, and an NTFS scratch root). Linux core skips the 4 mixed-runtime and NTFS scratch tests.
-Wake-waiter has one platform skip on each system.
+Red on the pinned 7aed58c8 guard, green on this freeze:
+
+B1. test_double_dash_write_without_a_token_is_refused.
+B1. test_core_help_needs_no_token_and_writes_nothing. The red parts were post --help, post -h, and no command. Top-level --help, -h, and help were already green on the pin.
+B1. test_rejected_core_arguments_are_an_identity_refusal.
+B2. test_message_values_may_contain_option_words. The red subtest was the spaced body with the holding token. The attached = form, and the separate dash forms without a space, were already green on the pin after the second red.
+B3. test_revoke_clears_an_assigned_name_that_was_never_claimed.
+
+Also red on the pin and green now:
+test_claim_clears_the_stored_code_hash.
+test_claim_succeeds_when_the_code_file_cannot_be_removed.
+test_bus_dir_expands_a_leading_tilde.
+
+Still green, as on the pin: cases a through g, seen guarded like ack and done, a missing store directory refused, a read given a token refused, and inline secrets on the guard's own options refused.
+
+Covered: the identity file and the five handoff commands, on Windows native and on Linux private ext4, with the exits and counts above.
+
+Not covered: B4 docs wording, cases h through s, native Debian, live stores, and live delivery. This round did not repeat the base-revision deployment run.
 A green check is not a ship verdict.
