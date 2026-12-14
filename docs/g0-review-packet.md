@@ -20,6 +20,10 @@ Decided by the owner on 2026-12-14:
 - None of them is an author of the work under review. The authors are the build lead, the implementer and the test author of the candidate.
 - Each reviewer works on a fresh checkout of the candidate.
 
+## What counts as Debian 13
+
+Decided by the owner on 2026-12-14: a Debian 13 container counts as the Debian 13 platform for this gate. The contract says "native Debian 13 installations". For G0 that wording is met by a disposable Debian 13 container with its own Python 3 and a fresh checkout. The record states that a container was used and names the Debian and Python versions. This ruling applies to this gate only. The later release gates in the deployment proposal keep their own platform requirements.
+
 ## The candidate
 
 One commit is reviewed. Every reviewer checks out that commit and nothing else.
@@ -30,10 +34,10 @@ One commit is reviewed. Every reviewer checks out that commit and nothing else.
 | File | Git blob ID |
 | --- | --- |
 | `tests/deployment/fixtures/v1.json` | `849a89f49d6c6d5e6bf675383172e951ded2cb98` |
-| `tests/deployment/fixtures/v2.json` | `e6c96324d6f55f0e60f2c917054e1e71eefce0d9` |
-| `tests/deployment/contract.py` | `b276283ccc30e67dd618db3c118f1072ce33c2cd` |
+| `tests/deployment/fixtures/v2.json` | `6ac6c71da2a94296973561c8541efccadc7831d0` |
+| `tests/deployment/contract.py` | `0324287cc4c9a19dabc2164d9bb7fe072c1551f4` |
 | `tests/deployment/scenario.py` | `30f9c20788ff8c5b1c8b7a60ec6813fb821828be` |
-| `tests/deployment/test_offline.py` | `348a3d112f1712ed0a73db428ff6954f07c394d6` |
+| `tests/deployment/test_offline.py` | `f862a562c1c443860e7eeab0852d6f87af3854ff` |
 | `currierforge.py` | `f015b3a551d9245e812583c78d4a937d24d901a6` |
 
 - **Fixture digests.** The contract names a fixture digest and gives no procedure. The digest is the SHA-256 of the bytes that Git stores for each fixture at the candidate. Hash the stored bytes, not the checked-out file, because a checkout may change line endings. Use the Python command below on every system, with `python3` on Debian. A shell pipe is not safe: Windows PowerShell re-encodes piped output and gives a different value.
@@ -46,7 +50,7 @@ python -c "import hashlib, subprocess; print(hashlib.sha256(subprocess.check_out
 | Fixture | Expected digest |
 | --- | --- |
 | `v1.json` | `80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb` |
-| `v2.json` | `3eac80798cb1cca5b40ac6d5bbc9aca3744af89d94704075346454c1eb25573a` |
+| `v2.json` | `6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954` |
 
 - **Expected results.** From the repository root, with Python 3.11 or newer:
 
@@ -55,7 +59,7 @@ python -c "import hashlib, subprocess; print(hashlib.sha256(subprocess.check_out
 | `python -B -m tests.deployment.scenario A0` | Exit 0, and JSON fields `"case":"A0"` and `"status":"pass"` |
 | `python -B -m tests.deployment.scenario A1` | Exit 0, and JSON fields `"case":"A1"` and `"status":"pass"` |
 | `python -B -m tests.deployment.scenario V2` | Exit 0, and JSON fields `"case":"V2"` and `"status":"pass"` |
-| `python -B -m unittest -v tests.deployment.test_offline` | Exit 0, 98 tests, no failure and no error |
+| `python -B -m unittest -v tests.deployment.test_offline` | Exit 0, 103 tests, no failure and no error |
 
 The recorded runs that state these results are in the pull request that added the version 2 vectors. Those runs are not a review. Skips are platform dependent: each reviewer records every skipped case by name, and a skip is never counted as a pass.
 
@@ -63,7 +67,7 @@ The recorded runs that state these results are in the pull request that added th
 
 Each reviewer works alone and sends one record. The record leaves out message text, local paths and generated IDs, as the contract requires.
 
-1. Start from a disposable installation: Windows, and native Debian 13. A container or a Linux subsystem on Windows is not native Debian 13.
+1. Start from a disposable installation: Windows, and Debian 13. A Debian 13 container counts as the Debian 13 platform for this gate, by the owner's decision below. A Linux subsystem on Windows running another distribution does not.
 2. Clone, check out the candidate, and record the commit ID, the tree ID, the blob IDs and both fixture digests.
 3. Run the four commands above on each system. Record the interpreter version, each command, each exit code, the status field and every skipped case.
 4. Review the subjects below against the contract text and the fixtures, not against the test results alone.
@@ -88,8 +92,9 @@ Subjects the version 2 vectors add. They belong to the same seven subjects and a
 | Several seats on one device | Each seat sends only as its own labels and receives only its own deliveries; a label on two receiving seats is refused; a revoked seat is refused while its sibling works; a revoked device stops all its seats | `registration`, `routes`, `inbox` |
 | Seat scope | A page or confirmation for one seat, presented by another seat on the same device, is refused and moves nothing. Version 1 ordering and limits hold per seat | Seat page and confirmation tests |
 | Sessions | A client never names its session ID; an ended or revoked session is refused; a session is refused on a revoked seat or device, from another seat and in another project; an ID is never reused; finishing needs an acknowledgement; an acknowledged task stays with its session until the owner reassigns it, and the old holder is then refused | `sessions`, `session_cases`, `readings` |
-| Handover body | Repository, branch, pushed commit and uncommitted flag, with a summary that is message text and may span lines; a malformed body is invalid; a commit that is not on the branch is held for reconciliation and changes nothing; the body rides inside a version 1 task | `handover` |
+| Handover body | Repository, branch, pushed commit and uncommitted flag, with a summary that is message text and may span lines; a malformed body is invalid; a branch name that git's ref-format rules refuse is invalid, never a missing commit; a commit that is not on the branch is held for reconciliation and changes nothing; the body rides inside a version 1 task | `handover` |
 | Scenario V2 bites | With a checker that accepts every case swapped in, scenario V2 exits 1 with status `fail` | `test_an_accept_everything_stand_in_fails_scenario_v2` |
+| Routes fail closed | A project with devices and no routes listed is refused with the fixed error, never an exception | `test_a_project_with_devices_and_no_edges_is_forbidden` |
 | Envelope stays version 1 | No message carries a seat or session field; only page and confirmation records are version 2 | `events` |
 
 ## Pass criteria
@@ -105,7 +110,6 @@ Subjects the version 2 vectors add. They belong to the same seven subjects and a
 | --- | --- | --- |
 | What "independent tests" means | It can mean the repository's tests run independently, or tests each reviewer writes | Each reviewer runs the repository's tests and adds at least one check of their own for a subject they choose |
 | A threshold below five | None is given | Keep five of five |
-| Access to native Debian 13 | The contract requires it and a subsystem does not satisfy it | The owner provides disposable Debian 13 systems or runs that part |
 | The readings in `v2.json` | The plan text is short on unfinished work. The fixture states its reading in `readings`: work is bound to a session by ACK, `seen` does not bind it, and a missing commit is `reconcile`. A reassignment in the vectors names a session of the same actor on the same seat; reassignment across seats is not modelled | Reviewers accept or reject the readings explicitly |
 
 ## What this review does not cover

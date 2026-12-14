@@ -1,0 +1,18 @@
+RED on archive 53d5ae0cb9cbe4f77a160d3e00a09aee5fe69796.
+Windows Python 3.12.10 and Ubuntu 24.04 ext4 Python 3.14.4 agreed.
+git check-ref-format --branch: Windows git 2.53.0.windows.1 and Ubuntu git 2.53.0 agreed.
+Not a ship verdict. This was not a full-suite run.
+
+test_offline ran 103, fail 31, error 4, skip 0.
+30 branch subtests failed, plus the real half of the accept-everything branch check (ValueError not raised).
+4 errors, all KeyError: a project in devices and absent from edges ('A'); a missing edges key; a missing devices key; registered_principal with no devices key.
+
+feature//work, feat/a..b, and @ decoded. on_branch true returned the body. on_branch false returned reconcile.
+@ is the deliberate difference: both gits accept it and print @. The fixture requires invalid. That commit still accepted it.
+HEAD and -feature: both gits refuse them (exit 128). That commit still accepted them.
+The known edge stayed accepted. Unknown project Z stayed forbidden. The v2 digest pin passed. Scenario V2 exited 0 with status pass.
+
+v1.json 80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb length 19903, 0 CR.
+v2.json 6ffa0fd6c06d976fa87eafc3c439815d5bd0100e1d459b4a03f45c611d27a954 length 27794, 0 CR.
+
+Not covered here: the other suites, network, authentication, pairing, the relay store, native Debian.
