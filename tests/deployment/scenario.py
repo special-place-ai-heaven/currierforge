@@ -1,4 +1,4 @@
-"""Run the offline A0 or A1 scenario with disposable local data."""
+"""Run the offline A0, A1, or V2 scenario with disposable local data."""
 
 import ast
 import base64
@@ -14,9 +14,10 @@ import tempfile
 from .contract import (
     DEFAULT_SCOPE, ENVELOPE_BYTES, MAX_POSITION, PAGE_BYTES, RETRY_SECONDS,
     canonical, check_argv, confirm_result, cursor_position,
-    decode_confirmation, decode_envelope, decode_error, decode_page, decode_receipt,
-    page_bytes, page_limit, page_prefix,
+    decode_confirmation, decode_envelope, decode_error, decode_page,
+    decode_receipt, handover_result, page_bytes, page_limit, page_prefix,
     registered_principal, request_key, retry_result, route_result,
+    seat_confirm, seat_inbox, seat_route, session_result,
 )
 
 
@@ -2175,39 +2176,88 @@ def _simulated_flow(fixture, messages, observed):
     require(summary == fixture["expected"], "final_state")
 
 
+def _version_two(fixture, observed):
+    registration = fixture["registration"]
+    events = fixture["events"]
+    sessions = fixture["sessions"]
+    builder = ("A", "seat-builder")
+    observed["own_inbox"] = [
+        item["id"] for item in seat_inbox(fixture["deliveries"], builder, registration)
+    ]
+    observed["wrong_seat"] = seat_route(events["lead-task"], builder, registration)
+    observed["ambiguous_receive"] = seat_route(
+        events["to-auditor"], ("A", "seat-lead"), registration)
+    observed["revoked_seat"] = seat_route(events["old-note"], ("A", "seat-old"), registration)
+    observed["sibling_live"] = seat_route(events["builder-note"], builder, registration)
+    observed["revoked_device"] = seat_route(events["gone-note"], ("A", "seat-gone"), registration)
+    observed["other_project"] = seat_route(events["lead-task"], ("B", "seat-b"), registration)
+    scope = {"relay_id": "r1", "project": "A", "seat": "seat-builder", "generation": 1}
+    observed["cross_seat_confirm"] = seat_confirm(
+        {"v": 2, "scope": dict(scope, seat="seat-lead"), "through": 1},
+        scope=scope, confirmed=0, applied=1,
+    )
+    note = events["builder-note"]
+    receipt = {"v": 1, "project": "A", "event": "task-1", "recipient": "BUILDER", "action": "DONE"}
+    base = {"project": "A", "seat": "seat-builder"}
+    unbound = {"event": "task-1", "session": None}
+    observed["ended_session"] = session_result(
+        "send", dict(base, session="s-ended", event=note), sessions, unbound)["result"]
+    observed["reused_session"] = session_result(
+        "new", dict(base, session="s-old"), sessions, unbound)["result"]
+    observed["later_done"] = session_result(
+        "DONE", dict(base, session="s-next", event=receipt), sessions,
+        {"event": "task-1", "session": "s-live"})["result"]
+    observed["reassigned_done"] = session_result(
+        "DONE", dict(base, session="s-next", event=receipt), sessions,
+        {"event": "task-1", "session": "s-live", "reassigned": "s-next"})["result"]
+    observed["unacked_ack"] = session_result(
+        "ACK", dict(base, session="s-live", event=dict(receipt, action="ACK")), sessions,
+        unbound)["result"]
+    forms = fixture["handover"]
+    receiver = dict(forms["receiver"])
+    observed["missing_commit"] = handover_result(
+        canonical(forms["valid"]), receiver, on_branch=False)["error"]
+    observed["uncommitted_first"] = handover_result(
+        canonical(forms["uncommitted"]), dict(receiver), on_branch=True)["notice"][0]
+
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
-    case = args[0] if len(args) == 1 and args[0] in ("A0", "A1") else None
+    case = args[0] if len(args) == 1 and args[0] in ("A0", "A1", "V2") else None
     result = {"case": case, "status": "invalid", "real": {}, "simulated": {}}
     if case is None:
         result["error"] = "case_required"
         print(canonical(result).decode("utf-8"))
         return 2
     try:
-        fixture = json.loads(FIXTURE.read_bytes())
-        task = decode_envelope(canonical(fixture["task"]))
-        body = base64.b64decode(task["body_b64"])
-        if not (ROOT / "currierforge.py").is_file():
-            raise OSError("missing core CLI")
-        with tempfile.TemporaryDirectory(prefix="currierforge offline ") as scratch:
-            _local_stores(Path(scratch), task, body, result["real"])
+        if case == "V2":
+            fixture = json.loads(FIXTURE.with_name("v2.json").read_bytes())
+            _version_two(fixture, result["simulated"])
+        else:
+            fixture = json.loads(FIXTURE.read_bytes())
+            task = decode_envelope(canonical(fixture["task"]))
+            body = base64.b64decode(task["body_b64"])
+            if not (ROOT / "currierforge.py").is_file():
+                raise OSError("missing core CLI")
+            with tempfile.TemporaryDirectory(prefix="currierforge offline ") as scratch:
+                _local_stores(Path(scratch), task, body, result["real"])
+                if case == "A1":
+                    _portable_headers(Path(scratch), task, fixture, result["real"])
+                    _max_local_envelope(Path(scratch), task, result["real"])
             if case == "A1":
-                _portable_headers(Path(scratch), task, fixture, result["real"])
-                _max_local_envelope(Path(scratch), task, result["real"])
-        if case == "A1":
-            messages = {name: event for name, event in fixture.items()
-                        if isinstance(event, dict) and "v" in event}
-            simulated = result["simulated"]
-            _wire_vectors(fixture, messages, simulated)
-            _wire_field_limits(task, fixture["receipts"]["seen"], simulated)
-            _page_vectors(fixture["pages"], simulated)
-            _limits(task, fixture["boundaries"], simulated)
-            _confirm_vectors(fixture, simulated)
-            _retention(task, fixture["boundaries"], simulated)
-            _simulated_flow(fixture, messages, simulated)
-            _authority_checks(fixture, messages, simulated)
-            _review_checks(fixture, messages, simulated)
-            _restoration_checks(fixture, messages, simulated)
+                messages = {name: event for name, event in fixture.items()
+                            if isinstance(event, dict) and "v" in event}
+                simulated = result["simulated"]
+                _wire_vectors(fixture, messages, simulated)
+                _wire_field_limits(task, fixture["receipts"]["seen"], simulated)
+                _page_vectors(fixture["pages"], simulated)
+                _limits(task, fixture["boundaries"], simulated)
+                _confirm_vectors(fixture, simulated)
+                _retention(task, fixture["boundaries"], simulated)
+                _simulated_flow(fixture, messages, simulated)
+                _authority_checks(fixture, messages, simulated)
+                _review_checks(fixture, messages, simulated)
+                _restoration_checks(fixture, messages, simulated)
     except Difference as exc:
         result.update(status="fail", error=str(exc))
         code = 1

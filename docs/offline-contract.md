@@ -11,6 +11,7 @@ Use Python 3.11 or newer with SQLite and a writable private local temporary dire
 ```powershell
 python -B -m tests.deployment.scenario A0
 python -B -m tests.deployment.scenario A1
+python -B -m tests.deployment.scenario V2
 python -B -m unittest -v tests.deployment.test_offline
 ```
 
@@ -19,6 +20,7 @@ python -B -m unittest -v tests.deployment.test_offline
 ```bash
 python3 -B -m tests.deployment.scenario A0
 python3 -B -m tests.deployment.scenario A1
+python3 -B -m tests.deployment.scenario V2
 python3 -B -m unittest -v tests.deployment.test_offline
 ```
 
@@ -83,7 +85,7 @@ Reopen A1 before changing hosts, trusting a different kind of operator or requir
 
 All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile. The rule above still holds for this version. The relay will register several actors on one device, each on its own paired seat, as the [deployment proposal](deployment-plan.md#4-seats-actors-and-sessions) describes. That authenticates a seat to the relay. It does not isolate two agents that can write the same local profile.
 
-**Not in the version 1 fixture.** The fixture gives every actor one device and no two actors share a device. It has no seat, no session ID and no handover envelope. Those are decided design, described in the deployment proposal, and they are outside what A1 checks. Adding them changes the fixture and its expected results, so it reopens A1 and the review below for the affected cases.
+**Version 1 fixture scope.** The version 1 fixture still gives every actor one device, and no two actors share a device. It has no seat, no session ID and no handover envelope. Those checks are in the version 2 vectors. A1 and its expected results stay unchanged.
 
 The fixture registration supplies the project, device and permitted actor independently of the submitted message. Compare the claimed project and sender against that registration. Check the recipient on a receipt the same way. Reject forged labels, even if an identically named actor exists in another project. These are policy examples with synthetic principals. No device credential is issued or authenticated.
 
@@ -215,11 +217,31 @@ For multiple recipients, the retry window starts when the last recipient first c
 | Reverse the direction with a direct QUESTION | Apply the same parent and audience rules. |
 | Reject a malformed, unauthorized, conflicting or stale request | Preserve the last safe position and all earlier accepted work. Require reconciliation for stale identity or missing history. |
 
+## Version 2 · Seats, sessions and handover
+
+`tests/deployment/fixtures/v2.json` sits beside the version 1 fixture. The vectors cover two actors on one device who each receive only their own deliveries, a sender label the authenticated seat is not registered for, a label registered to receive on two seats, a revoked seat beside a live sibling, a revoked device, the same labels in another project, and a cursor or confirmation presented by another seat. They also cover session issue and reuse, an ended or revoked session, ACK binding, and a later session after an owner reassignment. The fixture's session IDs are readable placeholders, and a real relay issues unpredictable IDs. A handover body round-trips. A well-formed handover whose commit is not on the named branch is reconcile. An uncommitted flag is shown before anything else, and the body carries no changes.
+
+Run case V2 from the repository root.
+
+### Windows PowerShell
+
+```powershell
+python -B -m tests.deployment.scenario V2
+```
+
+### Debian
+
+```bash
+python3 -B -m tests.deployment.scenario V2
+```
+
+V2 is still offline. It proves nothing about network delivery or authentication.
+
 ## Decisions before implementation
 
 - **Local transport.** The 1 MiB wire ceiling is independent of OS command-line limits. The Debian adapter also caps TASK, QUESTION and ANSWER bodies at 3,000 bytes and normalizes body files. Use the core's byte-preserving file input and raw fetch for the entire fixture range. Keep remote-sized composition and retrieval out of the adapter until its compatibility is resolved. Before exchange, verify the wire version, core schema, local adapter capabilities and sync-state version. Refuse incompatible peers before consuming work. Local-only use must remain available.
 - **Device and cursor checks.** Define how certificates map to authorized actors and how to verify cursor integrity before accepting traffic. Fixture registration and base64 encoding cannot perform these jobs. The decided mapping is one device certificate, one key per paired seat, and a registration per seat that lists its actor labels. A cursor is then scoped to the project, seat and server generation. The exact certificate fields and the cursor integrity check are still open.
-- **Handover envelope.** A handover between computers is an ordinary task whose body carries the repository identifier, branch, pushed commit and an uncommitted flag. It needs no new wire field or operation. Decide the body's exact encoding and add fixture vectors for it before any client reads it.
+- **Handover envelope.** A handover between computers is an ordinary task whose body carries the repository identifier, branch, pushed commit and an uncommitted flag. It needs no new wire field or operation. The version 2 vectors fix that body's encoding. No client reads it until the review accepts the fixture.
 - **Recovery.** Define the durable storage, backup coverage and capacity for retired keys. If restoring a snapshot would lose later confirmations or retired identities, keep replay paused until the missing state is reconciled. A rollback must not move the final confirmation forward or reopen an expired retry window.
 
 ## Independent review before integration

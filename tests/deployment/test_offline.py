@@ -2416,3 +2416,195 @@ class ContractTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+V2_FIXTURE = Path(__file__).with_name("fixtures") / "v2.json"
+V1_DIGEST = "80fa939f5654fa0c22b9c83d57755b798ff9dc702b18c9a110a4306cedf9f9bb"
+
+
+class VersionTwoTests(unittest.TestCase):
+    """Pins the version 2 checker. A missing function is missing behaviour."""
+
+    def setUp(self):
+        from tests.deployment import contract
+
+        self.contract = contract
+        self.v2 = json.loads(V2_FIXTURE.read_bytes())
+        self.registration = self.v2["registration"]
+
+    def need(self, *names):
+        missing = [name for name in names if not callable(getattr(self.contract, name, None))]
+        if missing:
+            self.fail(
+                ", ".join(missing)
+                + " is missing: version 2 is not implemented, not a defect in shipped code"
+            )
+        found = [getattr(self.contract, name) for name in names]
+        return found[0] if len(found) == 1 else found
+
+    def test_v1_fixture_matches_the_published_digest(self):
+        raw = FIXTURE.read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), V1_DIGEST)
+
+    def test_version_2_envelopes_stay_on_version_1_without_a_seat_or_session(self):
+        self.assertEqual(self.v2["readings"]["missing_commit"], "reconcile")
+        self.assertIn("seen does not bind", self.v2["readings"]["unfinished"])
+        for name, event in self.v2["events"].items():
+            with self.subTest(event=name):
+                self.assertEqual(event["v"], 1)
+                self.assertNotIn("seat", event)
+                self.assertNotIn("session", event)
+                self.assertEqual(self.contract.decode_envelope(wire(event)), event)
+
+    def test_each_seat_routes_and_receives_only_its_own_labels(self):
+        route, inbox = self.need("seat_route", "seat_inbox")
+        seats = self.registration
+        for name, principal, event_name, expected in self.v2["routes"]:
+            with self.subTest(route=name):
+                before = deepcopy(seats)
+                event = self.v2["events"][event_name]
+                self.assertEqual(route(event, tuple(principal), seats), expected)
+                self.assertEqual(seats, before)
+                self.assertNotIn("seat", event)
+                self.assertNotIn("session", event)
+        entries = self.v2["deliveries"]
+        for principal, ids in self.v2["inbox"]:
+            with self.subTest(inbox=principal[1]):
+                before = deepcopy(entries)
+                visible = inbox(entries, tuple(principal), seats)
+                self.assertEqual([item["id"] for item in visible], ids)
+                self.assertEqual(entries, before)
+
+    def _seat_frame(self, entries, *, after, scope):
+        last = entries[-1]["position"] if entries else after
+        fields = [scope["relay_id"], scope["project"], scope["seat"], scope["generation"], last]
+        cursor = base64.urlsafe_b64encode(wire(fields)).rstrip(b"=").decode("ascii")
+        return {"v": 2, "scope": scope, "after": after, "entries": entries, "cursor": cursor}
+
+    def test_a_cursor_or_confirmation_from_another_seat_moves_nothing(self):
+        decode, confirm = self.need("decode_seat_page", "seat_confirm")
+        builder = {"relay_id": "r1", "project": "A", "seat": "seat-builder", "generation": 1}
+        lead = dict(builder, seat="seat-lead")
+        entry = {
+            "position": 1, "delivery_id": "d-builder", "event_id": "task-1",
+            "kind": "message", "payload": self.v2["events"]["lead-task"],
+        }
+        page = self._seat_frame([entry], after=0, scope=builder)
+        self.assertEqual(decode(wire(page), scope=builder, after=0), page)
+        state = {"confirmed": 0}
+
+        def apply(record, *, applied=1, active=True):
+            before = state["confirmed"]
+            result = confirm(
+                record, scope=builder, confirmed=before, applied=applied, active=active,
+            )
+            if result == "confirmed":
+                state["confirmed"] = record["through"]
+            self.assertEqual(
+                state["confirmed"], record["through"] if result == "confirmed" else before,
+            )
+            return result
+
+        record = {"v": 2, "scope": builder, "through": 1}
+        self.assertEqual(apply(record), "confirmed")
+        self.assertEqual(apply(record), "replay")
+        self.assertEqual(apply(dict(record, through=2)), "gap")
+        self.assertEqual(apply({"v": 2, "scope": lead, "through": 1}), "forbidden")
+        with self.assertRaises(ValueError):
+            decode(wire(self._seat_frame([entry], after=0, scope=lead)), scope=builder, after=0)
+        self.assertEqual(state["confirmed"], 1)
+        stale = {"v": 2, "scope": dict(builder, generation=2), "through": 1}
+        self.assertEqual(apply(stale), "stale")
+        self.assertEqual(apply({"v": 2, "scope": lead, "through": 1}, active=False), "forbidden")
+        with self.assertRaises(ValueError):
+            decode(b"x" * (PAGE_MAX + 1), scope=builder, after=0)
+        self.assertEqual(state["confirmed"], 1)
+
+    def test_sessions_bind_ack_and_do_not_reuse_an_id(self):
+        issue, decide = self.need("issue_session", "session_result")
+        sessions = self.v2["sessions"]
+        original = deepcopy(sessions)
+        first = issue("seat-builder", sessions)
+        self.assertEqual(sessions, original)
+        self.assertIsInstance(first, str)
+        self.assertNotIn(first, sessions)
+        extended = dict(sessions)
+        extended[first] = {"seat": "seat-builder", "actor": "BUILDER", "state": "live"}
+        second = issue("seat-builder", extended)
+        self.assertEqual(sessions, original)
+        self.assertIsInstance(second, str)
+        self.assertNotEqual(first, second)
+        self.assertNotIn(second, extended)
+        for name, kind, context, binding, expected in self.v2["session_cases"]:
+            with self.subTest(session=name):
+                ctx = deepcopy(context)
+                held = deepcopy(binding)
+                table = deepcopy(sessions)
+                before = (deepcopy(ctx), deepcopy(held), deepcopy(table))
+                if kind == "new" and "session" not in ctx:
+                    issued = issue(ctx["seat"], table)
+                    self.assertNotIn(issued, before[2])
+                    self.assertEqual(expected, {"result": "accepted", "session": issued})
+                elif kind == "new":
+                    self.assertEqual(expected, {"result": "forbidden"})
+                self.assertEqual(decide(kind, ctx, table, held), expected)
+                self.assertEqual((ctx, held, table), before)
+                if "event" in ctx:
+                    self.assertNotIn("session", ctx["event"])
+
+    def test_handover_body_round_trips_and_a_missing_commit_changes_nothing(self):
+        decode, decide = self.need("decode_handover", "handover_result")
+        forms = self.v2["handover"]
+        valid = wire(forms["valid"])
+        self.assertEqual(self.contract.canonical(decode(valid)), valid)
+        self.assertEqual(set(decode(valid)), set(forms["valid"]))
+        for name, change in forms["invalid"]:
+            with self.subTest(handover=name):
+                bad = dict(forms["valid"])
+                if "drop" in change:
+                    bad.pop(change["drop"])
+                else:
+                    bad.update(change)
+                raw = wire(bad)
+                with self.assertRaises(ValueError):
+                    decode(raw)
+                state = dict(forms["receiver"])
+                before = dict(state)
+                self.assertEqual(
+                    decide(raw, state, on_branch=True),
+                    {"error": "invalid", "changed": False},
+                )
+                self.assertEqual(state, before)
+        for name, body_name, on_branch, expected in forms["results"]:
+            with self.subTest(handover=name):
+                raw = wire(forms[body_name])
+                state = dict(forms["receiver"])
+                before = dict(state)
+                result = decide(raw, state, on_branch=on_branch)
+                self.assertEqual(state, before)
+                want = dict(expected)
+                if "error" not in want:
+                    want["body"] = raw
+                self.assertEqual(result, want)
+                if forms[body_name]["uncommitted"]:
+                    self.assertEqual(result["notice"][0], "uncommitted")
+                    self.assertNotIn("changes", decode(raw))
+                    self.assertNotIn("patch", decode(raw))
+
+    def test_scenario_v2_reports_the_seat_session_and_handover_checks(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            private = Path(scratch) / "private"
+            private.mkdir()
+            proc = subprocess.run(
+                [sys.executable, "-B", "-m", "tests.deployment.scenario", "V2"],
+                cwd=ROOT, env=child_env(private, private / "store"),
+                check=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        self.assertEqual(
+            proc.returncode, 0,
+            "scenario V2 is missing: version 2 is not implemented, not a defect in shipped code",
+        )
+        result = json.loads(proc.stdout)
+        self.assertEqual((result["case"], result["status"]), ("V2", "pass"))
+        self.assertEqual(result["simulated"], self.v2["scenario"])

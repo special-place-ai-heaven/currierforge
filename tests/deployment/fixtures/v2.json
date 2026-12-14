@@ -1,0 +1,906 @@
+{
+  "v": 2,
+  "readings": {
+    "unfinished": "Work a session has ACKed and not finished. seen does not bind the delivery.",
+    "unacked": "No ACK means no session. Any live session of the receiving seat's actor may ACK once.",
+    "later_session": "A later session cannot DONE that work. The named live session can after the owner reassigns it.",
+    "missing_commit": "reconcile"
+  },
+  "registration": {
+    "devices": {
+      "A": {
+        "desk": false,
+        "gone": true
+      },
+      "B": {
+        "far": false
+      }
+    },
+    "seats": {
+      "A": {
+        "seat-lead": {
+          "device": "desk",
+          "send": [
+            "LEAD"
+          ],
+          "receive": [
+            "LEAD"
+          ],
+          "revoked": false
+        },
+        "seat-builder": {
+          "device": "desk",
+          "send": [
+            "BUILDER"
+          ],
+          "receive": [
+            "BUILDER"
+          ],
+          "revoked": false
+        },
+        "seat-old": {
+          "device": "desk",
+          "send": [
+            "OLD"
+          ],
+          "receive": [
+            "OLD"
+          ],
+          "revoked": true
+        },
+        "seat-auditor-1": {
+          "device": "desk",
+          "send": [
+            "AUDITOR"
+          ],
+          "receive": [
+            "AUDITOR"
+          ],
+          "revoked": false
+        },
+        "seat-auditor-2": {
+          "device": "desk",
+          "send": [
+            "SCRIBE"
+          ],
+          "receive": [
+            "AUDITOR"
+          ],
+          "revoked": false
+        },
+        "seat-gone": {
+          "device": "gone",
+          "send": [
+            "GONE"
+          ],
+          "receive": [
+            "GONE"
+          ],
+          "revoked": false
+        }
+      },
+      "B": {
+        "seat-b": {
+          "device": "far",
+          "send": [
+            "LEAD"
+          ],
+          "receive": [
+            "LEAD"
+          ],
+          "revoked": false
+        }
+      }
+    }
+  },
+  "events": {
+    "lead-task": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "BUILDER"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "task-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "builder-note": {
+      "v": 1,
+      "project": "A",
+      "sender": "BUILDER",
+      "to": [
+        "LEAD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "note-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "to-auditor": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "AUDITOR"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "audit-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "to-nobody": {
+      "v": 1,
+      "project": "A",
+      "sender": "LEAD",
+      "to": [
+        "NOBODY"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "none-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "old-note": {
+      "v": 1,
+      "project": "A",
+      "sender": "OLD",
+      "to": [
+        "LEAD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "old-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "gone-note": {
+      "v": 1,
+      "project": "A",
+      "sender": "GONE",
+      "to": [
+        "LEAD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "gone-1",
+      "body_b64": "U2FtcGxlLgo="
+    },
+    "bee": {
+      "v": 1,
+      "project": "B",
+      "sender": "LEAD",
+      "to": [
+        "LEAD"
+      ],
+      "type": "TASK",
+      "thread": "demo",
+      "priority": "normal",
+      "status": "OPEN",
+      "parent": null,
+      "request_id": "bee-1",
+      "body_b64": "U2FtcGxlLgo="
+    }
+  },
+  "deliveries": [
+    {
+      "id": "d-lead",
+      "project": "A",
+      "recipient": "LEAD"
+    },
+    {
+      "id": "d-builder",
+      "project": "A",
+      "recipient": "BUILDER"
+    },
+    {
+      "id": "d-old",
+      "project": "A",
+      "recipient": "OLD"
+    },
+    {
+      "id": "d-auditor",
+      "project": "A",
+      "recipient": "AUDITOR"
+    },
+    {
+      "id": "d-gone",
+      "project": "A",
+      "recipient": "GONE"
+    },
+    {
+      "id": "d-b",
+      "project": "B",
+      "recipient": "LEAD"
+    }
+  ],
+  "routes": [
+    [
+      "own-send",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "lead-task",
+      "accepted"
+    ],
+    [
+      "wrong-seat-label",
+      [
+        "A",
+        "seat-builder"
+      ],
+      "lead-task",
+      "forbidden"
+    ],
+    [
+      "ambiguous-receive",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "to-auditor",
+      "forbidden"
+    ],
+    [
+      "unknown-recipient",
+      [
+        "A",
+        "seat-lead"
+      ],
+      "to-nobody",
+      "forbidden"
+    ],
+    [
+      "revoked-seat",
+      [
+        "A",
+        "seat-old"
+      ],
+      "old-note",
+      "forbidden"
+    ],
+    [
+      "sibling-still-works",
+      [
+        "A",
+        "seat-builder"
+      ],
+      "builder-note",
+      "accepted"
+    ],
+    [
+      "revoked-device",
+      [
+        "A",
+        "seat-gone"
+      ],
+      "gone-note",
+      "forbidden"
+    ],
+    [
+      "other-project-event",
+      [
+        "B",
+        "seat-b"
+      ],
+      "lead-task",
+      "forbidden"
+    ],
+    [
+      "same-labels-in-other-project",
+      [
+        "B",
+        "seat-b"
+      ],
+      "bee",
+      "accepted"
+    ]
+  ],
+  "inbox": [
+    [
+      [
+        "A",
+        "seat-lead"
+      ],
+      [
+        "d-lead"
+      ]
+    ],
+    [
+      [
+        "A",
+        "seat-builder"
+      ],
+      [
+        "d-builder"
+      ]
+    ],
+    [
+      [
+        "A",
+        "seat-old"
+      ],
+      []
+    ],
+    [
+      [
+        "A",
+        "seat-auditor-1"
+      ],
+      []
+    ],
+    [
+      [
+        "A",
+        "seat-auditor-2"
+      ],
+      []
+    ],
+    [
+      [
+        "A",
+        "seat-gone"
+      ],
+      []
+    ],
+    [
+      [
+        "B",
+        "seat-b"
+      ],
+      [
+        "d-b"
+      ]
+    ]
+  ],
+  "sessions": {
+    "s-live": {
+      "seat": "seat-builder",
+      "actor": "BUILDER",
+      "state": "live"
+    },
+    "s-next": {
+      "seat": "seat-builder",
+      "actor": "BUILDER",
+      "state": "live"
+    },
+    "s-other": {
+      "seat": "seat-lead",
+      "actor": "LEAD",
+      "state": "live"
+    },
+    "s-ended": {
+      "seat": "seat-builder",
+      "actor": "BUILDER",
+      "state": "ended"
+    },
+    "s-revoked": {
+      "seat": "seat-builder",
+      "actor": "BUILDER",
+      "state": "revoked"
+    },
+    "s-old": {
+      "seat": "seat-builder",
+      "actor": "BUILDER",
+      "state": "ended"
+    }
+  },
+  "session_cases": [
+    [
+      "ended-send",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-ended",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "BUILDER",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "revoked-send",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-revoked",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "BUILDER",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "issued-id",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-builder"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "accepted",
+        "session": "seat-builder-1"
+      }
+    ],
+    [
+      "reused-id",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-old"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "unknown-id",
+      "new",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-unknown"
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "send-records-session",
+      "send",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "sender": "BUILDER",
+          "to": [
+            "LEAD"
+          ],
+          "type": "TASK",
+          "thread": "demo",
+          "priority": "normal",
+          "status": "OPEN",
+          "parent": null,
+          "request_id": "note-1",
+          "body_b64": "U2FtcGxlLgo="
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "accepted",
+        "session": "s-live"
+      }
+    ],
+    [
+      "seen-does-not-bind",
+      "seen",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "seen"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "accepted",
+        "session": "s-live"
+      }
+    ],
+    [
+      "first-ack",
+      "ACK",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "ACK"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "accepted",
+        "session": "s-live",
+        "binding": {
+          "event": "task-1",
+          "session": "s-live"
+        }
+      }
+    ],
+    [
+      "other-seat-cannot-ack",
+      "ACK",
+      {
+        "project": "A",
+        "seat": "seat-lead",
+        "session": "s-other",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "ACK"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": null
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "same-ack-again",
+      "ACK",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "ACK"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live"
+      },
+      {
+        "result": "replay",
+        "session": "s-live"
+      }
+    ],
+    [
+      "second-session-ack",
+      "ACK",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-next",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "ACK"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live"
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "owner-session-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-live",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live"
+      },
+      {
+        "result": "accepted",
+        "session": "s-live"
+      }
+    ],
+    [
+      "later-session-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-next",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live"
+      },
+      {
+        "result": "forbidden"
+      }
+    ],
+    [
+      "reassigned-done",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-next",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live",
+        "reassigned": "s-next"
+      },
+      {
+        "result": "accepted",
+        "session": "s-next"
+      }
+    ],
+    [
+      "reassigned-ended",
+      "DONE",
+      {
+        "project": "A",
+        "seat": "seat-builder",
+        "session": "s-ended",
+        "event": {
+          "v": 1,
+          "project": "A",
+          "event": "task-1",
+          "recipient": "BUILDER",
+          "action": "DONE"
+        }
+      },
+      {
+        "event": "task-1",
+        "session": "s-live",
+        "reassigned": "s-ended"
+      },
+      {
+        "result": "forbidden"
+      }
+    ]
+  ],
+  "handover": {
+    "valid": {
+      "v": 1,
+      "repository": "demo-repo",
+      "branch": "main",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "uncommitted": false,
+      "summary": "Sample check."
+    },
+    "uncommitted": {
+      "v": 1,
+      "repository": "demo-repo",
+      "branch": "main",
+      "commit": "0123456789abcdef0123456789abcdef01234567",
+      "uncommitted": true,
+      "summary": "Sample check."
+    },
+    "invalid": [
+      [
+        "missing_field",
+        {
+          "drop": "branch"
+        }
+      ],
+      [
+        "unknown_field",
+        {
+          "note": "left behind"
+        }
+      ],
+      [
+        "short_commit",
+        {
+          "commit": "abc1234"
+        }
+      ],
+      [
+        "non_hex_commit",
+        {
+          "commit": "gggggggggggggggggggggggggggggggggggggggg"
+        }
+      ],
+      [
+        "non_boolean",
+        {
+          "uncommitted": "yes"
+        }
+      ],
+      [
+        "path_repository",
+        {
+          "repository": "../demo"
+        }
+      ],
+      [
+        "url_repository",
+        {
+          "repository": "https://example.com/demo"
+        }
+      ],
+      [
+        "host_repository",
+        {
+          "repository": "git.example.com"
+        }
+      ]
+    ],
+    "receiver": {
+      "checked_out": "old",
+      "applied": false
+    },
+    "results": [
+      [
+        "on-branch",
+        "valid",
+        true,
+        {
+          "changed": false
+        }
+      ],
+      [
+        "missing-commit",
+        "valid",
+        false,
+        {
+          "error": "reconcile",
+          "changed": false
+        }
+      ],
+      [
+        "uncommitted",
+        "uncommitted",
+        true,
+        {
+          "uncommitted": true,
+          "changed": false,
+          "notice": [
+            "uncommitted",
+            "summary"
+          ]
+        }
+      ],
+      [
+        "uncommitted-and-missing",
+        "uncommitted",
+        false,
+        {
+          "error": "reconcile",
+          "changed": false,
+          "uncommitted": true,
+          "notice": [
+            "uncommitted",
+            "summary"
+          ]
+        }
+      ]
+    ]
+  },
+  "scenario": {
+    "own_inbox": [
+      "d-builder"
+    ],
+    "wrong_seat": "forbidden",
+    "ambiguous_receive": "forbidden",
+    "revoked_seat": "forbidden",
+    "sibling_live": "accepted",
+    "revoked_device": "forbidden",
+    "other_project": "forbidden",
+    "cross_seat_confirm": "forbidden",
+    "ended_session": "forbidden",
+    "reused_session": "forbidden",
+    "later_done": "forbidden",
+    "reassigned_done": "accepted",
+    "unacked_ack": "accepted",
+    "missing_commit": "reconcile",
+    "uncommitted_first": "uncommitted"
+  }
+}

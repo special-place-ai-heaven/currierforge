@@ -48,7 +48,7 @@ def _unique_fields(pairs):
     return fields
 
 
-def _decode(raw, fields, *, maximum=ENVELOPE_BYTES):
+def _decode(raw, fields, *, maximum=ENVELOPE_BYTES, version=1):
     if type(raw) is not bytes or len(raw) > maximum:
         raise ValueError("invalid wire size or input type")
     try:
@@ -57,7 +57,7 @@ def _decode(raw, fields, *, maximum=ENVELOPE_BYTES):
             raise ValueError("invalid fields or noncanonical JSON")
     except (UnicodeError, RecursionError) as exc:
         raise ValueError("invalid JSON encoding") from exc
-    if type(obj["v"]) is not int or obj["v"] != 1:
+    if type(obj["v"]) is not int or obj["v"] != version:
         raise ValueError("unsupported version")
     return obj
 
@@ -328,3 +328,178 @@ def registered_principal(registration, routes):
     if device in routes["devices"].get(project, {}).get(actor, []):
         return project, actor
     return None
+
+
+SEAT_SCOPE = ("relay_id", "project", "seat", "generation")
+HANDOVER_FIELDS = {"v", "repository", "branch", "commit", "uncommitted", "summary"}
+
+
+def _seat_scope(scope):
+    if (type(scope) is not dict or set(scope) != set(SEAT_SCOPE)
+            or not _text(scope["relay_id"]) or not _label(scope["project"])
+            or not _text(scope["seat"]) or not _position(scope["generation"], minimum=1)):
+        raise ValueError("invalid scope")
+    return scope
+
+
+def _device_scope(scope):
+    """Reuse the version 1 cursor by putting the seat id in the device position."""
+    return {
+        "relay_id": scope["relay_id"], "project": scope["project"],
+        "device": scope["seat"], "generation": scope["generation"],
+    }
+
+
+def _live_seat(registration, project, seat_id):
+    row = registration.get("seats", {}).get(project, {}).get(seat_id)
+    if type(row) is not dict or row.get("revoked") is not False:
+        return None
+    if registration.get("devices", {}).get(project, {}).get(row.get("device")) is not False:
+        return None
+    return row
+
+
+def _receivers(registration, project, label):
+    return [
+        seat_id for seat_id, row in registration.get("seats", {}).get(project, {}).items()
+        if label in row.get("receive", []) and _live_seat(registration, project, seat_id) is not None
+    ]
+
+
+def seat_route(event, principal, registration):
+    project, seat_id = principal
+    row = _live_seat(registration, project, seat_id)
+    audience = event.get("to")
+    if (row is None or event.get("project") != project or event.get("sender") not in row.get("send", [])
+            or type(audience) is not list or not audience
+            or any(len(_receivers(registration, project, label)) != 1 for label in audience)):
+        return "forbidden"
+    return "accepted"
+
+
+def seat_inbox(entries, principal, registration):
+    project, seat_id = principal
+    row = _live_seat(registration, project, seat_id)
+    if row is None:
+        return []
+    visible = []
+    for entry in entries:
+        label = entry.get("recipient")
+        if (entry.get("project") == project and label in row.get("receive", [])
+                and _receivers(registration, project, label) == [seat_id]):
+            visible.append(entry)
+    return visible
+
+
+def decode_seat_page(raw: bytes, *, scope, after, limit=50) -> dict:
+    record = _decode(raw, PAGE_FIELDS, maximum=PAGE_BYTES, version=2)
+    expected = _seat_scope(scope)
+    if (type(record["scope"]) is not dict or _seat_scope(record["scope"]) != expected
+            or not _position(after) or not _position(record["after"]) or record["after"] != after):
+        raise ValueError("wrong delivery scope or start")
+    device_scope = _device_scope(expected)
+    entries = record["entries"]
+    if (type(entries) is not list or len(entries) > page_limit(limit)
+            or page_prefix(entries, limit, after=after, scope=device_scope) != entries
+            or cursor_position(record["cursor"], scope=device_scope) != after + len(entries)):
+        raise ValueError("invalid delivery page")
+    return record
+
+
+def seat_confirm(record, *, scope, confirmed, applied, active=True) -> str:
+    if (type(record) is not dict or set(record) != CONFIRM_FIELDS
+            or type(record["v"]) is not int or record["v"] != 2
+            or type(record["scope"]) is not dict):
+        raise ValueError("invalid confirmation")
+    requested = _seat_scope(record["scope"])
+    expected = _seat_scope(scope)
+    if type(active) is not bool:
+        raise ValueError("invalid confirmation state")
+    if not active or requested["seat"] != expected["seat"]:
+        return "forbidden"
+    mapped = {"v": 1, "scope": _device_scope(requested), "through": record["through"]}
+    return confirm_result(
+        mapped, scope=_device_scope(expected), confirmed=confirmed, applied=applied, active=True,
+    )
+
+
+def issue_session(seat, sessions):
+    number = 1
+    while True:
+        candidate = f"{seat}-{number}"
+        if candidate not in sessions:
+            return candidate
+        number += 1
+
+
+def session_result(kind, ctx, table, held):
+    session_id = ctx.get("session")
+    if kind == "new":
+        if session_id is not None:
+            return {"result": "forbidden"}
+        return {"result": "accepted", "session": issue_session(ctx.get("seat"), table)}
+    row = table.get(session_id)
+    if row is None or row.get("state") != "live" or row.get("seat") != ctx.get("seat"):
+        return {"result": "forbidden"}
+    event = ctx.get("event") or {}
+    if kind == "send":
+        if event.get("project") != ctx.get("project") or event.get("sender") != row.get("actor"):
+            return {"result": "forbidden"}
+        return {"result": "accepted", "session": session_id}
+    if (event.get("project") != ctx.get("project") or event.get("recipient") != row.get("actor")
+            or event.get("action") != kind or event.get("event") != held.get("event")):
+        return {"result": "forbidden"}
+    if kind == "seen":
+        return {"result": "accepted", "session": session_id}
+    if kind == "ACK":
+        bound = held.get("session")
+        if bound is None:
+            return {
+                "result": "accepted", "session": session_id,
+                "binding": {"event": held.get("event"), "session": session_id},
+            }
+        if bound == session_id:
+            return {"result": "replay", "session": session_id}
+        return {"result": "forbidden"}
+    if kind == "DONE":
+        owner = held["reassigned"] if "reassigned" in held else held.get("session")
+        if held.get("session") is None or owner != session_id:
+            return {"result": "forbidden"}
+        return {"result": "accepted", "session": session_id}
+    return {"result": "forbidden"}
+
+
+def _repository_id(value):
+    return _text(value) and not any(char in value for char in "/\\:@.")
+
+
+def _commit_id(value):
+    return type(value) is str and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value) is not None
+
+
+def decode_handover(raw: bytes) -> dict:
+    body = _decode(raw, HANDOVER_FIELDS)
+    if (not _repository_id(body["repository"]) or not _text(body["branch"])
+            or not _text(body["summary"]) or type(body["uncommitted"]) is not bool
+            or not _commit_id(body["commit"])):
+        raise ValueError("invalid handover")
+    return body
+
+
+def handover_result(raw, state, *, on_branch):
+    del state
+    if type(on_branch) is not bool:
+        raise ValueError("invalid branch state")
+    try:
+        body = decode_handover(raw)
+    except (TypeError, ValueError):
+        return {"error": "invalid", "changed": False}
+    result = {"changed": False}
+    if body["uncommitted"]:
+        result["uncommitted"] = True
+        result["notice"] = ["uncommitted", "summary"]
+    if not on_branch:
+        result["error"] = "reconcile"
+        return result
+    result["body"] = raw
+    return result
