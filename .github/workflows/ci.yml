@@ -6,11 +6,64 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Explain skipped Linux CI
+        env:
+          LINUX_ELIGIBLE: &linux_eligible >-
+            ${{
+              github.repository == 'special-place-ai-heaven/currierforge' &&
+              github.actor != 'dependabot[bot]' &&
+              github.triggering_actor != 'dependabot[bot]' &&
+              (
+                (github.event_name == 'push' &&
+                  github.event.pusher.name != 'dependabot[bot]' &&
+                  github.event.head_commit.author.username != 'dependabot[bot]' &&
+                  github.event.head_commit.committer.username != 'dependabot[bot]' &&
+                  !startsWith(github.ref, 'refs/heads/dependabot/')) ||
+                (github.event_name == 'pull_request' &&
+                  github.event.pull_request.head.repo.full_name == github.repository &&
+                  github.event.pull_request.head.ref != '' &&
+                  github.event.pull_request.user.login != '' &&
+                  github.event.pull_request.user.login != 'dependabot[bot]' &&
+                  !startsWith(github.event.pull_request.head.ref, 'dependabot/'))
+              )
+            }}
+          LINUX_SKIP_REASON: >-
+            ${{
+              (github.repository != 'special-place-ai-heaven/currierforge' &&
+                'This is outside the upstream repository.') ||
+              (github.event_name == 'pull_request' &&
+                (github.event.pull_request.head.repo.full_name == '' ||
+                  github.event.pull_request.head.ref == '' ||
+                  github.event.pull_request.user.login == '') &&
+                'Required pull request metadata is missing.') ||
+              (github.event_name == 'pull_request' &&
+                github.event.pull_request.head.repo.full_name != github.repository &&
+                'Fork pull requests cannot use the private runner.') ||
+              'Dependabot activity cannot use the private runner.'
+            }}
+        shell: pwsh
+        run: |
+          if ($env:LINUX_ELIGIBLE -ne 'true') {
+            Write-Output "::notice title=Linux CI skipped::$env:LINUX_SKIP_REASON"
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "Linux CI skipped. $env:LINUX_SKIP_REASON"
+          }
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: python -B -m unittest -v test_currierforge
+
+  test-linux:
+    if: *linux_eligible
+    runs-on:
+      group: aap-crrr
+      labels: [self-hosted, Linux, X64, fresh]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
