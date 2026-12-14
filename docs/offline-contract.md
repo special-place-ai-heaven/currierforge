@@ -81,7 +81,9 @@ Pass body bytes to the core through a private file with `--body-file`. Keep them
 
 Reopen A1 before changing hosts, trusting a different kind of operator or requiring confidentiality from the server. Reassess envelope size, recipient changes, key rotation, recovery and compatibility before extending the design.
 
-All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile. How several actors could share a profile later, and why that still needs a broker or separate accounts, is drafted in [Sender identity](proposals/sender-identity.md). The rule above still holds for this version.
+All agents with access to one writable profile share one trust domain. Separate mutually untrusted actors by OS account or a trusted broker before using this design. Neither an inbox filter nor a label isolates writers on the same profile. The rule above still holds for this version. The relay will register several actors on one device, each on its own paired seat, as the [deployment proposal](deployment-plan.md#4-seats-actors-and-sessions) describes. That authenticates a seat to the relay. It does not isolate two agents that can write the same local profile.
+
+**Not in the version 1 fixture.** The fixture gives every actor one device and no two actors share a device. It has no seat, no session ID and no handover envelope. Those are decided design, described in the deployment proposal, and they are outside what A1 checks. Adding them changes the fixture and its expected results, so it reopens A1 and the review below for the affected cases.
 
 The fixture registration supplies the project, device and permitted actor independently of the submitted message. Compare the claimed project and sender against that registration. Check the recipient on a receipt the same way. Reject forged labels, even if an identically named actor exists in another project. These are policy examples with synthetic principals. No device credential is issued or authenticated.
 
@@ -216,11 +218,14 @@ For multiple recipients, the retry window starts when the last recipient first c
 ## Decisions before implementation
 
 - **Local transport.** The 1 MiB wire ceiling is independent of OS command-line limits. The Debian adapter also caps TASK, QUESTION and ANSWER bodies at 3,000 bytes and normalizes body files. Use the core's byte-preserving file input and raw fetch for the entire fixture range. Keep remote-sized composition and retrieval out of the adapter until its compatibility is resolved. Before exchange, verify the wire version, core schema, local adapter capabilities and sync-state version. Refuse incompatible peers before consuming work. Local-only use must remain available.
-- **Device and cursor checks.** Define how certificates map to authorized actors and how to verify cursor integrity before accepting traffic. Fixture registration and base64 encoding cannot perform these jobs.
+- **Device and cursor checks.** Define how certificates map to authorized actors and how to verify cursor integrity before accepting traffic. Fixture registration and base64 encoding cannot perform these jobs. The decided mapping is one device certificate, one key per paired seat, and a registration per seat that lists its actor labels. A cursor is then scoped to the project, seat and server generation. The exact certificate fields and the cursor integrity check are still open.
+- **Handover envelope.** A handover between computers is an ordinary task whose body carries the repository identifier, branch, pushed commit and an uncommitted flag. It needs no new wire field or operation. Decide the body's exact encoding and add fixture vectors for it before any client reads it.
 - **Recovery.** Define the durable storage, backup coverage and capacity for retired keys. If restoring a snapshot would lose later confirmations or retired identities, keep replay paused until the missing state is reconciled. A rollback must not move the final confirmation forward or reopen an expired retry window.
 
 ## Independent review before integration
 
 The G0 review requires five independent reviewers to accept the same commit, tree, fixture digest and expected results. Run the offline examples and independent tests on disposable Windows and native Debian 13 installations. Record commit, tree, interpreter, commands, exit codes, skipped cases and redacted results. Review the byte representation, replay ordering, clean setup, both directions, per-recipient completion, project isolation and denied routes. Resolve disagreements and rerun affected cases against the same candidate. Missing checks or skipped platforms stay open.
+
+The [G0 review packet](g0-review-packet.md) names the candidate, the checks for each reviewer and the pass criteria. It also lists what this section leaves undefined.
 
 This gate precedes relay and sync development. Later integration tests must repeat the scenario with real delivery and recovery. No part of this fixture enables pairing, changes the installed CLI or authorizes a deployment.
