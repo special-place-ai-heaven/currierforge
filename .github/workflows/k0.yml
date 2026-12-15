@@ -1,0 +1,166 @@
+name: K0 account identity
+
+on:
+  push:
+    paths: ["tools/k0/**", "_relay_store*.py", ".github/workflows/k0.yml"]
+  pull_request:
+    paths: ["tools/k0/**", "_relay_store*.py", ".github/workflows/k0.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: openssl version
+      # The runner account is an elevated administrator, which the identity store refuses.
+      # Every test therefore runs under a throwaway standard account with its own profile.
+      - name: Two standard accounts, k0a stores and k0b is refused
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+          $tests = "$env:GITHUB_WORKSPACE\tools\k0\test_identity.py"
+          $shared = 'C:\k0-shared'
+          New-Item -ItemType Directory -Path $shared | Out-Null
+          # Both accounts may read the code and the interpreter and may write results. Nothing else is shared.
+          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+          icacls $env:GITHUB_WORKSPACE /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          icacls (Split-Path $python) /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+
+          $accounts = @{}
+          foreach ($name in 'k0a', 'k0b') {
+            $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
+            # /y answers the question that net user asks for a password longer than 14 characters.
+            net user $name $password /add /y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "account $name was not created" }
+            $accounts[$name] = [pscredential]::new($name, (ConvertTo-SecureString $password -AsPlainText -Force))
+          }
+          if ((net localgroup Administrators) -match '^k0[ab]$') { throw 'a test account is an administrator' }
+
+          # Start-Process hands the runner's own USERPROFILE and TEMP to the new process. The first sign-in
+          # creates each profile and shows that inherited environment. The profile folder is then read from
+          # the registry, and every later run gets the account's own paths.
+          Set-Content -LiteralPath "$shared\where.py" -Value (
+            'import os, tempfile; print("USERPROFILE", os.environ.get("USERPROFILE"), "temp", tempfile.gettempdir())')
+          $folders = @{}
+          foreach ($name in 'k0a', 'k0b') {
+            Start-Process -FilePath $python -ArgumentList '-B', "$shared\where.py" -Credential $accounts[$name] `
+              -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden -Wait `
+              -RedirectStandardOutput "$shared\where-$name.out" -RedirectStandardError "$shared\where-$name.log"
+            Write-Output "inherited by ${name}: $(Get-Content "$shared\where-$name.out", "$shared\where-$name.log")"
+            $sid = ([System.Security.Principal.NTAccount]"$env:COMPUTERNAME\$name").Translate(
+              [System.Security.Principal.SecurityIdentifier]).Value
+            $folder = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+            if (-not (Test-Path -LiteralPath "$folder\AppData\Local\Temp")) { throw "account $name has no profile at $folder" }
+            Write-Output "profile of ${name}: $folder"
+            $folders[$name] = $folder
+          }
+
+          function Invoke-As([string]$Name, [string]$Log, [hashtable]$Environment, [string[]]$Arguments) {
+            $folder = $folders[$Name]
+            $own = @{
+              USERNAME = $Name; USERPROFILE = $folder; HOMEDRIVE = $folder.Substring(0, 2); HOMEPATH = $folder.Substring(2)
+              APPDATA = "$folder\AppData\Roaming"; LOCALAPPDATA = "$folder\AppData\Local"
+              TEMP = "$folder\AppData\Local\Temp"; TMP = "$folder\AppData\Local\Temp"
+            }
+            $process = Start-Process -FilePath $python -ArgumentList (@('-B', $tests) + $Arguments) `
+              -Credential $accounts[$Name] -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
+              -Environment ($own + $Environment) -Wait -PassThru `
+              -RedirectStandardOutput "$shared\$Log.out" -RedirectStandardError "$shared\$Log.log"
+            Write-Output "--- $Log as $Name, exit code $($process.ExitCode)"
+            Get-Content "$shared\$Log.out", "$shared\$Log.log"
+            if ($process.ExitCode -ne 0) { throw "$Log failed" }
+            if (Select-String -Path "$shared\$Log.log" -Pattern 'skipped' -Quiet) { throw "$Log skipped a test" }
+          }
+          function Assert-Ran([string]$Log) {
+            if (-not (Select-String -Path "$shared\$Log.log" -Pattern '^OK$' -Quiet)) { throw "$Log ran no test" }
+          }
+
+          Invoke-As k0a same @{} @('-v', 'SameAccount')
+          Assert-Ran same
+          $store = "$($folders['k0a'])\k0-store"
+          Write-Output "provision target: $store"
+          for ($above = Split-Path $store; $above; $above = Split-Path $above) {
+            $owner = try { (Get-Acl -LiteralPath $above).Owner } catch { "unreadable: $($_.Exception.Message)" }
+            Write-Output "owner of ${above}: $owner"
+          }
+          Invoke-As k0a provision @{} @('provision', $store, "$shared\certificate.pem", "$shared\copy")
+          if ((Get-Content "$shared\provision.out" -Tail 1).Trim() -ne $store) { throw "the identity was not stored at $store" }
+
+          # A new sign-in session of the same account. This is not a restart of Windows.
+          Invoke-As k0a persisted @{ K0_PERSISTED_STORE = $store; K0_PERSISTED_CERTIFICATE = "$shared\certificate.pem" } `
+            @('-v', 'PersistedIdentity')
+          Assert-Ran persisted
+          Invoke-As k0b other @{ K0_FOREIGN_STORE = $store; K0_FOREIGN_COPY = "$shared\copy" } @('-v', 'OtherAccount')
+          Assert-Ran other
+      - name: Remove the accounts
+        if: always()
+        shell: pwsh
+        run: net user k0a /delete; net user k0b /delete; exit 0
+
+  debian-13:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Start Debian 13 with two accounts and one volume
+        shell: bash
+        run: |
+          docker volume create k0-store
+          docker run -d --name k0 -v k0-store:/shared -v "$PWD":/src:ro debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 sleep infinity
+          docker exec k0 sh -ec '
+            apt-get update -q
+            apt-get install -qy --no-install-recommends python3 openssl
+            useradd -m k0a
+            useradd -m k0b
+            install -d -o k0a -g k0a -m 0755 /shared/a
+            install -d -o k0a -g k0a -m 0700 /shared/a/tmp
+            install -d -o k0b -g k0b -m 0700 /shared/b
+            install -d -o root -g root -m 0700 /shared/root
+            cat /etc/os-release
+            python3 --version
+            openssl version
+          '
+      - name: Same account and every wrong file or directory
+        shell: bash
+        run: |
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 \
+            python3 -B /src/tools/k0/test_identity.py -v SameAccount DebianFiles 2>&1 | tee same.log
+          ! grep -q skipped same.log
+      - name: Wrong owner, as root
+        shell: bash
+        run: |
+          docker exec -e TMPDIR=/shared/root k0 python3 -B /src/tools/k0/test_identity.py -v WrongOwner 2>&1 | tee owner.log
+          ! grep -q skipped owner.log
+      - name: Store, restart the container, load again
+        shell: bash
+        run: |
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 python3 -B /src/tools/k0/test_identity.py \
+            provision /shared/a/store /shared/a/certificate.pem /shared/a/copy
+          docker stop k0
+          docker start k0
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp \
+            -e K0_PERSISTED_STORE=/shared/a/store -e K0_PERSISTED_CERTIFICATE=/shared/a/certificate.pem \
+            k0 python3 -B /src/tools/k0/test_identity.py -v PersistedIdentity 2>&1 | tee persisted.log
+          ! grep -q skipped persisted.log
+      - name: Second account is refused
+        shell: bash
+        run: |
+          docker exec -u k0b -e TMPDIR=/shared/b -e K0_FOREIGN_STORE=/shared/a/store -e K0_FOREIGN_COPY=/shared/a/copy \
+            k0 python3 -B /src/tools/k0/test_identity.py -v OtherAccount 2>&1 | tee other.log
+          ! grep -q skipped other.log
+      - name: Stop Debian 13
+        if: always()
+        shell: bash
+        run: docker rm -f k0; docker volume rm k0-store; exit 0
