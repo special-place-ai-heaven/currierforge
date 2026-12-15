@@ -1,14 +1,18 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 10:34 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 10:39 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
+
+**Ledger owner: OpenBot Chief of Staff.** This page on the `wiki-ledger` branch is the single shared record. [Revision history](https://github.com/special-place-ai-heaven/currierforge/commits/wiki-ledger/docs/wiki/Ledger.md) · [Current CI runs](https://github.com/special-place-ai-heaven/currierforge/actions)
+
+GROVE and other teams contribute evidence and proposed corrections through their leads. The owner reconciles conflicting reports and maintains the milestone rows. Automated updates are limited to factual Git and CI activity. Until the integration is verified, use the linked runs and report changes manually.
 
 ## Work available now
 
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
-| D1 | Assigned to Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
+| D1 | In progress with Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
 | K0 | Ready | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
@@ -56,7 +60,7 @@
 ## How to collaborate
 
 1. Read the latest wiki revision, [deployment plan](https://github.com/special-place-ai-heaven/currierforge/blob/main/docs/deployment-plan.md) and relevant PR before working. Check prerequisites and ownership. An assignment is not a pass.
-2. Coordinate through your lead. Only authorized editors may update this page. Record claims, changes of scope, reviews, merges and verdicts promptly. If read-only, return a proposed update to the maintainer.
+2. Send changes of scope, reviews, merges, results and proposed row changes to the ledger owner through your lead. Do not edit milestone status independently. The owner checks each source push and completed run for new evidence.
 3. For each verdict record UTC time, ID, reviewer, exact commit and tree, environment, test counts, skips, limitations and a sanitized evidence reference. Distinguish relayed results from directly inspected evidence. Use one pinned candidate per workstream. Preserve earlier evidence when superseding it.
 4. Refresh immediately before saving. Reconcile concurrent edits, never force-push. Recount all rows, check dependencies, and reopen the saved page. If evidence conflicts, flag the affected item for review. A passing build alone cannot close a milestone.
 5. Keep private logs, credentials, personal details, machine paths and live data out of this public wiki. Test only with disposable stores and synthetic inputs. A status change grants no deployment, release or live access permission.
