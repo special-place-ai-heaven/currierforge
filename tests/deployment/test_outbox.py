@@ -738,6 +738,32 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(relay_state(relay), before)
         self.assertEqual(self.history(), ([], []))
 
+    def test_admission_after_a_poll_stays_recoverable_behind_a_later_hold(self):
+        relay, (lead,) = self.relay("LEAD")
+        first_raw, second_raw = wire(self.fixture["task"]), wire(self.fixture["next_task"])
+        with self.box("LEAD") as box, self.box("LEAD") as rival:
+            first, second = box.enqueue(first_raw), box.enqueue(second_raw)
+            self.assertEqual(box.pending(), [(first, first_raw), (second, second_raw)])
+            box.accept(first, lead.submit(first_raw))
+            box.materialize(first)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                rival.accept(first, "event-other")
+            event_id = lead.submit(second_raw)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(second, event_id)
+        relay_before, core_before, resent = relay_state(relay), self.history(), []
+        with self.box("LEAD") as box:
+            self.assertEqual(box.uncertain(), [(second, second_raw)])
+            self.assertEqual(box.pending(), [])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.submit(second, resent.append)
+            self.assertEqual(box.recover(second, lead.lookup), event_id)
+            self.assertEqual(box.uncertain(), [])
+            self.assertEqual(box.pending(), [])
+        self.assertEqual(resent, [])
+        self.assertEqual(relay_state(relay), relay_before)
+        self.assertEqual(self.history(), core_before)
+
     def test_verification_does_not_rescan_all_keys_for_each_identical_candidate(self):
         counts = []
         for size in (3, 6):

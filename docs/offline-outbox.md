@@ -30,7 +30,7 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 - If `lookup` is unavailable or fails, keep the position as it is and report it. Do not send it again past a hold.
 - `send` and `lookup` run while the outbox is locked. The outbox does not limit how long they take, so each needs its own timeout. Do not call the same outbox from inside them. Their own errors reach you unchanged.
 - If the relay refuses a send, the mark stays and the position remains in `uncertain()`. No call clears it. Only a saved event ID removes the position from that list.
-- **`pending()` with `accept()`** does not protect against a hold that is added between reading and sending. Use `accept()` only to record an event ID that you already have.
+- **`pending()` with `accept()`** does not protect against a hold that is added between reading and sending. Because it hands out bytes that can be sent, `pending()` marks every position it returns as possibly sent before it returns. If the relay accepted one and a hold then blocks `accept()`, the position stays in `uncertain()`, and `recover()` can save its event ID. So `uncertain()` can also list positions that were only read. Use `accept()` only to record an event ID that you already have.
 
 With the local relay, pass `session.submit` and `session.lookup`. `session.lookup(raw)` reads only. It answers for the session's own actor, device and exact original bytes, and returns `stale` once the relay has recorded that the request expired.
 

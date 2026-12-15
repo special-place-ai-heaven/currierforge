@@ -570,7 +570,7 @@ class Outbox:
         return position
 
     def pending(self):
-        """Return positions and exact bytes without an accepted event, up to the first one on hold."""
+        """Return positions and exact bytes to send, up to the first one on hold. Mark each as possibly sent."""
         with self._session():
             items = []
             for item in self._db.execute("SELECT * FROM outgoing ORDER BY position"):
@@ -578,6 +578,8 @@ class Outbox:
                     break
                 if item["event_id"] is None:
                     items.append((item["position"], item["payload"]))
+            self._db.executemany("UPDATE outgoing SET submitted = 1 WHERE position = ?",
+                                 [(position,) for position, _ in items])
         return items
 
     def _outgoing(self, position):
