@@ -70,6 +70,7 @@ jobs:
               if [ "$kind" = remapped ]; then
                 flags="--remap-path-prefix=$RUNNER_TEMP/src$n=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
                 flags="$flags --remap-path-prefix=$RUNNER_TEMP/target-$kind$n=/target"
+                flags="$flags --remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
               fi
               (cd "$RUNNER_TEMP/src$n/rust" && rustup target add "$TRIPLE" && \
                 CARGO_TARGET_DIR="$RUNNER_TEMP/target-$kind$n" RUSTFLAGS="$flags" \
@@ -81,10 +82,10 @@ jobs:
           table="$GITHUB_WORKSPACE/spike/localsetup/harness/table.py"
           for row in debian13 alpine; do
             python3 -I -B "$table" build --row "$row-$ARCH" --language go --toolchain "$go_version" \
-              --first "$out/go-1" --second "$out/go-2" --out "$out/results/build-$row-$ARCH-go.json"
+              --first "$out/go-1" --second "$out/go-2" --home "$HOME" --out "$out/results/build-$row-$ARCH-go.json"
             python3 -I -B "$table" build --row "$row-$ARCH" --language rust --toolchain "$rust_version" \
               --first "$out/rust-plain1" --second "$out/rust-plain2" \
-              --remapped "$out/rust-remapped1" "$out/rust-remapped2" --out "$out/results/build-$row-$ARCH-rust.json"
+              --remapped "$out/rust-remapped1" "$out/rust-remapped2" --home "$HOME" --out "$out/results/build-$row-$ARCH-rust.json"
           done
           sha256sum "$out"/go-* "$out"/rust-*
       - name: Sections A and B in Debian 13 and Alpine, offline, as a user without a profile
@@ -102,7 +103,7 @@ jobs:
             work="$RUNNER_TEMP/row-$name"
             mkdir -p "$work/bin" "$work/results"
             cp "$out/go-1" "$work/bin/cf-go"
-            cp "$out/rust-plain1" "$work/bin/cf-rust"
+            cp "$out/rust-remapped1" "$work/bin/cf-rust"
             chmod 0755 "$work/bin/cf-go" "$work/bin/cf-rust"
             # A clean image, no network, nothing installed. The test user is this runner's numeric user,
             # so the harness outside the container and the prototype inside it own the same files.
@@ -174,9 +175,12 @@ jobs:
               rustup toolchain install
               $env:CARGO_TARGET_DIR = "C:\cf-target-$kind$n"
               if ($kind -eq 'remapped') {
-                # RUSTFLAGS replaces the flags of .cargo/config.toml, so the static C runtime is repeated here.
-                $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=C:\cf-src$n=C:\src " +
-                  "--remap-path-prefix=$cargoHome=C:\cargo --remap-path-prefix=C:\cf-target-$kind$n=C:\target"
+                # RUSTFLAGS replaces the flags of .cargo/config.toml, so the static C runtime and /Brepro are repeated here.
+                $commit = (rustc -vV | Select-String '^commit-hash: (.+)$').Matches[0].Groups[1].Value
+                $std = "$(rustc --print sysroot)\lib/rustlib/src/rust"
+                $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=C:\cf-src$n=C:\src " +
+                  "--remap-path-prefix=$cargoHome=C:\cargo --remap-path-prefix=C:\cf-target-$kind$n=C:\target " +
+                  "--remap-path-prefix=$std=/rustc/$commit"
               } else {
                 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
               }
@@ -191,15 +195,15 @@ jobs:
 
           $table = "$env:GITHUB_WORKSPACE\spike\localsetup\harness\table.py"
           python -I -B $table build --row windows-x64 --language go --toolchain "$goVersion" `
-            --first C:\cf-build\go-1.exe --second C:\cf-build\go-2.exe --out "$shared\results\build-windows-x64-go.json"
+            --first C:\cf-build\go-1.exe --second C:\cf-build\go-2.exe --home $env:USERPROFILE --out "$shared\results\build-windows-x64-go.json"
           if ($LASTEXITCODE -ne 0) { throw 'the Go build record was not written' }
           python -I -B $table build --row windows-x64 --language rust --toolchain "$rustVersion" `
             --first C:\cf-build\rust-plain1.exe --second C:\cf-build\rust-plain2.exe `
             --remapped C:\cf-build\rust-remapped1.exe C:\cf-build\rust-remapped2.exe `
-            --out "$shared\results\build-windows-x64-rust.json"
+            --home $env:USERPROFILE --out "$shared\results\build-windows-x64-rust.json"
           if ($LASTEXITCODE -ne 0) { throw 'the Rust build record was not written' }
           Copy-Item C:\cf-build\go-1.exe "$shared\bin\cf-go.exe"
-          Copy-Item C:\cf-build\rust-plain1.exe "$shared\bin\cf-rust.exe"
+          Copy-Item C:\cf-build\rust-remapped1.exe "$shared\bin\cf-rust.exe"
           Get-FileHash C:\cf-build\*.exe | Format-Table Hash, Path -AutoSize
       # The runner account is an elevated administrator. Each start runs under a new standard account with its
       # own fresh profile: two accounts for each prototype, one for A1 and one for A2 and B.
@@ -314,7 +318,8 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          python3 -I -B spike/localsetup/harness/table.py merge results > table.md
+          local=spike/localsetup/harness/local-checksums.json
+          python3 -I -B spike/localsetup/harness/table.py merge results $( [ -f "$local" ] && echo --local "$local" ) > table.md
           missing=$?
           cat table.md >> "$GITHUB_STEP_SUMMARY"
           cat table.md

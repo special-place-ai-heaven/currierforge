@@ -61,6 +61,27 @@ Compare only the exit code and the prefix for wrong command lines, file errors, 
 - `CF_SPIKE_TRACE=FILE`: `post`, `ack` and `done` append one JSON line right after `BEGIN IMMEDIATE` succeeds and before any write. Keys: `application_id`, `user_version`, `journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout_ms`, `begin`. The values are read from that connection. `begin` is the statement that was executed.
 - `CF_SPIKE_STOP=before_commit` or `after_commit`: the process ends there with code 70, without cleanup and output. This applies only when the command writes a new event, not to a replay. Any other value is refused with code 1.
 
+## Large messages for a crash test
+
+SQLite keeps changed pages in memory until its cache of about 2 MiB is full. Only then does it write to the database file before the commit. So a crash test needs a large body, posted with `--body-file`. The prototypes set no limit on the size.
+
+Measured on Windows x64 and Linux x64, with equal results for both prototypes:
+
+| Body | Written to the database file before the commit |
+| --- | --- |
+| Up to 1.5 MiB | Nothing |
+| 2 MiB | 0.3 MiB |
+| 8 MiB | 6.3 MiB |
+| 32 MiB | 30.4 MiB |
+| 64 MiB | 62.4 MiB |
+
+Use 8 to 32 MiB. One whole post of 32 MiB, with the start of the program, took about 0.1 s on both systems, so kill at random times from 0 to about 0.15 s. Kill the process from outside. `CF_SPIKE_STOP` is not for this test.
+
+- **Acknowledged** means that the complete message ID and its line feed arrived on stdout. Such a post must exist exactly once.
+- **Not acknowledged** means that the post may exist once or not at all. Retry it with the same `--request-id`. After that it must exist exactly once.
+- The pages written early are new pages at the end of the file. Existing pages change at the commit itself. To damage those too, the kill must also fall into the last part of the run.
+- The exit code of a killed process is set by the killer. Do not expect 70.
+
 ## Known differences from the reference
 
 - Arguments must be valid UTF-8. Otherwise the code is 1, also for a file name.

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import shutil
 import sqlite3
@@ -49,6 +50,12 @@ NOT_MEASURED = (
     "A: fresh standard-user profile, offline, without admin rights",
     "A: settings, aliases, listeners and scheduled services unchanged by setup",
     "A: manual actions to first reply",
+    "decision step 4: first launch against warm launches, with sample count, median and p95",
+    "decision step 4: recurring update work",
+    "A3: journal file permissions while a journal exists",
+    "B: error output (exit code, stdout, stderr) of refused commands against the reference",
+    "B: inbox paging with cursors beyond one page",
+    "bundling: network denied on Windows (only the Linux containers run without a network)",
 )
 
 
@@ -71,6 +78,10 @@ class Target:
         return finish(self._start(["/bin/sh", "-c", script, *arguments], store, extra))
 
     def _start(self, argv, store, extra):
+        return subprocess.Popen([*self.prefix, *argv], env=self.environment(store, extra), stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=HIDE)
+
+    def environment(self, store, extra):
         if store is None:
             environment = {key: value for key, value in os.environ.items() if key != "BUS_DIR"}
         else:
@@ -81,8 +92,7 @@ class Target:
             if os.name == "nt":
                 environment["SystemRoot"] = os.environ["SystemRoot"]
         environment.update(extra or {})
-        return subprocess.Popen([*self.prefix, *argv], env=environment, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=HIDE)
+        return environment
 
     def run(self, *arguments, store, extra=None):
         return finish(self.start(arguments, store=store, extra=extra))
@@ -110,7 +120,8 @@ class Record:
     def check(self, name, function):
         try:
             observed = function()
-            status = "not measured" if "not_measured" in observed else "fail" if "fail" in observed else "pass"
+            status = ("not applicable" if "not_applicable" in observed else "not measured" if "not_measured" in observed
+                      else "fail" if "fail" in observed else "pass")
         except Exception as error:  # one broken check must not hide the others
             status, observed = "error", {"error": f"{type(error).__name__}: {error}"}
         self.rows.append({"criterion": name, "status": status, "observed": observed})
@@ -274,12 +285,11 @@ def private_access(store):
     return expect(good, "another account has access, or a grant is inherited", access=listed)
 
 
-def console_count():
+def console_window():
     if os.name != "nt":
-        return None
-    listed = subprocess.run(["tasklist", "/FI", "IMAGENAME eq OpenConsole.exe", "/FO", "CSV", "/NH"],
-                            capture_output=True, timeout=SECONDS, creationflags=HIDE, text=True).stdout
-    return sum(1 for line in listed.splitlines() if line.lower().startswith('"openconsole.exe"'))
+        return {"not_applicable": "Linux opens no console window for a program"}
+    return {"not_measured": "the harness starts every child with CREATE_NO_WINDOW, so this run cannot show the "
+                            "window that a user's own start would open"}
 
 
 def section_a(arguments):
@@ -287,7 +297,6 @@ def section_a(arguments):
     record = Record("A", target)
     body_file = Path(arguments.out).resolve().parent / f"body {arguments.label} caf\u00e9.txt"
     body_file.write_bytes(BODIES["utf-8"])
-    consoles = console_count()
 
     def tools():
         """Look where the target runs, with the test user's PATH. Python is one of the excluded tools."""
@@ -323,8 +332,7 @@ def section_a(arguments):
     record.check("A1: one documented setup command creates a per-user store", setup)
     record.check("A2: handoff, restart and retry keep one task, one answer, one ACK and one DONE", hand)
     record.check("A3: owner-only access to the store", lambda: private_access(target.store))
-    record.check("A3: no new console window", lambda: expect(
-        console_count() == consoles, "the OpenConsole count changed", before=consoles, after=console_count()))
+    record.check("A3: no new console window", console_window)
     return record.write(arguments.out, label=arguments.label, deviation=DEVIATION)
 
 
@@ -494,18 +502,174 @@ def running_sqlite(candidate, work):
                   exit=code, reported=reported)
 
 
+def without_stdout(target, arguments, store):
+    """Windows has no closed descriptor. The nearest equal case: STARTF_USESTDHANDLES with NULL handles."""
+    import _winapi
+    info = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESTDHANDLES, hStdInput=0, hStdOutput=0, hStdError=0)
+    handle, thread, _, _ = _winapi.CreateProcess(
+        None, subprocess.list2cmdline([*target.prefix, *target.command, *arguments]), None, None, False, HIDE,
+        target.environment(store, None), None, info)
+    _winapi.CloseHandle(thread)
+    try:
+        if _winapi.WaitForSingleObject(handle, SECONDS * 1000) != _winapi.WAIT_OBJECT_0:
+            _winapi.TerminateProcess(handle, 1)
+            return None
+        return _winapi.GetExitCodeProcess(handle)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 def closed_stdout(reference, candidate, work):
     """A post whose output cannot be written. The reference refuses it and commits nothing."""
-    if os.name == "nt":
-        return {"not_measured": "a closed standard output is not passed to a Windows process by this harness"}
-    observed = {}
+    observed = {"how": "NULL standard handles" if os.name == "nt" else "descriptor 1 closed"}
+    arguments = ["post", "--from=ALICE", "--to=BOB", "--request-id=closed", "--body", "x"]
     for role, target in (("reference", reference), ("candidate", candidate)):
         store = fresh(work, f"closed stdout {role}")
-        code, _, _ = target.shell('exec "$0" "$@" >&-', *target.command, "post", "--from=ALICE", "--to=BOB",
-                                  "--request-id=closed", "--body", "x", store=store)
+        if os.name == "nt":
+            code = without_stdout(target, arguments, store)
+        else:
+            code, _, _ = target.shell('exec "$0" "$@" >&-', *target.command, *arguments, store=store)
         observed[role] = {"exit": code, "committed": counts(store)["posts"] if (store / STORE_NAME).exists() else 0}
     return expect(observed["candidate"] == observed["reference"],
                   "with standard output closed the candidate does not behave like the reference", **observed)
+
+
+MIB = 1024 * 1024
+JOURNAL_MAGIC = bytes.fromhex("d9d505f920a163d7")
+
+
+def big_bodies(work):
+    """Four ASCII bodies of 8 to 32 MiB. From 2 MiB on, SQLite writes pages to the file before the commit."""
+    folder = Path(work) / "big bodies"
+    folder.mkdir(exist_ok=True)
+    bodies = []
+    for size in (8, 16, 24, 32):
+        path = folder / f"{size} MiB.txt"
+        path.write_bytes((hashlib.sha256(str(size).encode()).hexdigest().encode() * (size * MIB // 64 + 1))[:size * MIB])
+        bodies.append(path)
+    return bodies
+
+
+def big_post(target, store, key, file, *, pid=False):
+    """Start one post of a large body. With pid=True a shell prints the post's own process ID first, then
+    becomes the post, so that a killer inside the same container can reach it."""
+    arguments = ["post", "--from=ALICE", "--to=BOB", "--type=TASK", "--thread=spike", "--re=-",
+                 f"--request-id={key}", "--body-file", str(file)]
+    if not pid:
+        return target.start(arguments, store=store), None
+    process = target._start(["/bin/sh", "-c", 'echo $$; exec "$0" "$@"', *target.command, *arguments], store, None)
+    return process, process.stdout.readline().strip().decode("ascii")
+
+
+def acknowledged(out):
+    return out.endswith(b"\n") and MESSAGE_ID.fullmatch(out.strip()) is not None
+
+
+def stored(store, key):
+    return rows(store, "SELECT e.message_id, length(e.body), e.body FROM post_requests AS r "
+                       "JOIN events AS e ON e.message_id = r.message_id WHERE r.request_id = ?", (key,))
+
+
+def kill_rounds(reference, candidate, work, rounds, seed):
+    """Kill a large post from outside at a random moment, many times. Reopen with the Python reference."""
+    chance = random.Random(seed)
+    bodies = big_bodies(work)
+    inside = bool(candidate.prefix)
+    killer = None
+    if inside:
+        if candidate.prefix[1:2] != ["exec"]:
+            raise AssertionError("a prefixed target must start with '<engine> exec'")
+        killer = subprocess.Popen([candidate.prefix[0], "exec", "-i", *candidate.prefix[2:], "/bin/sh", "-c",
+                                   'while read p; do kill -9 "$p"; echo killed; done'],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, creationflags=HIDE)
+    try:
+        window = {}
+        for file in bodies:
+            store = fresh(work, f"kill calibration {file.stem}")
+            message_id(post(candidate, store, "ALICE", "BOB", "TASK", "seed", b"seed"))
+            started = time.monotonic()
+            process, _ = big_post(candidate, store, "calibration", file, pid=inside)
+            message_id(finish(process))
+            window[file] = min(2.0, time.monotonic() - started)
+            shutil.rmtree(store.parent)
+        tally = dict.fromkeys(("acknowledged", "kept unacknowledged", "absent unacknowledged",
+                               "finished before the kill", "hot journal left"), 0)
+        failures = []
+        for number in range(rounds):
+            store = fresh(work, f"kill {number}")
+            message_id(post(candidate, store, "ALICE", "BOB", "TASK", "seed", b"seed"))
+            file, key = chance.choice(bodies), f"kill-{number}"
+            process, pid = big_post(candidate, store, key, file, pid=inside)
+            time.sleep(chance.uniform(0, window[file]))
+            if process.poll() is not None:
+                tally["finished before the kill"] += 1
+            elif inside:
+                killer.stdin.write(f"{pid}\n".encode())
+                killer.stdin.flush()
+                killer.stdout.readline()
+            else:
+                process.kill()
+            out, _ = process.communicate(timeout=SECONDS)
+            journal = store / (STORE_NAME + "-journal")
+            if journal.exists() and journal.read_bytes()[:8] == JOURNAL_MAGIC:
+                tally["hot journal left"] += 1
+            reopened = reference.run("read", "--to", "BOB", "--all-hours", store=store)
+            found = stored(store, key)
+            size = len(file.read_bytes())
+            problem = None
+            if reopened[0] != 0 or rows(store, "PRAGMA integrity_check")[0][0] != "ok":
+                problem = f"reopen exit {reopened[0]} or integrity not ok"
+            elif len(stored(store, "seed")) != 1:
+                problem = "the earlier post is gone or doubled"
+            elif acknowledged(out) and [row[0] for row in found] != [out.strip().decode("ascii")]:
+                problem = f"an acknowledged post is not stored exactly once: {len(found)}"
+            elif len(found) > 1 or any(row[1] != size or row[2].encode() != file.read_bytes() for row in found):
+                problem = "a partial or doubled post"
+            else:
+                retried = post(candidate, store, "ALICE", "BOB", "TASK", key, b"", file=file)
+                again = stored(store, key)
+                if retried[0] != 0 or len(again) != 1 or (found and again[0][0] != found[0][0]):
+                    problem = f"the retry did not leave exactly one post: exit {retried[0]}, {len(again)} rows"
+            tally["acknowledged" if acknowledged(out) else "kept unacknowledged" if found
+                  else "absent unacknowledged"] += 1
+            if problem:
+                failures.append({"round": number, "body MiB": size // MIB, "problem": problem})
+            if not problem or len(failures) > 3:
+                shutil.rmtree(store.parent)
+    finally:
+        if killer:
+            killer.stdin.close()
+            killer.wait(SECONDS)
+    return expect(not failures, "a kill from outside lost, doubled or damaged a post",
+                  rounds=rounds, seed=seed, failures=failures,
+                  kill_window_ms={f"{path.stem}": round(seconds * 1000) for path, seconds in window.items()},
+                  kill=("SIGKILL inside the container" if inside else "TerminateProcess" if os.name == "nt"
+                        else "SIGKILL"),
+                  limit="a process kill, not a power loss: the operating system still writes what the process "
+                        "handed over", **tally)
+
+
+def rival_lock(reference, candidate, work, rounds):
+    """The Python reference and the candidate post large bodies at the same moment into one store."""
+    store = fresh(work, "rival lock")
+    file = big_bodies(work)[0]
+    message_id(post(candidate, store, "ALICE", "BOB", "TASK", "seed", b"seed"))
+    outcomes, retried = [], 0
+    for number in range(rounds):
+        pair = [(name, target, f"{name}-{number}") for name, target in (("reference", reference), ("candidate",
+                                                                                                   candidate))]
+        started = [(name, target, key, big_post(target, store, key, file)[0]) for name, target, key in pair]
+        for name, target, key, process in started:
+            code, out, err = finish(process)
+            if code != 0:
+                retried += 1
+                code = post(target, store, "ALICE", "BOB", "TASK", key, b"", file=file)[0]
+            outcomes.append((name, key, code, len(stored(store, key))))
+    wrong = [item for item in outcomes if item[2] != 0 or item[3] != 1]
+    found = counts(store)
+    return expect(not wrong and found["integrity"] == "ok" and found["posts"] == 2 * rounds + 1,
+                  "a post was lost or doubled, or the store was damaged, with the reference as rival",
+                  rounds=rounds, refused_then_retried=retried, wrong=wrong[:5], store=found)
 
 
 def section_b(arguments):
@@ -532,7 +696,12 @@ def section_b(arguments):
     record.check("B: actual writer settings", lambda: writer_settings(candidate, work))
     record.check("B: invalid stores are refused unchanged", lambda: invalid_stores(reference, candidate, work))
     record.check("B: contention", lambda: contention(candidate, work))
-    record.check("B: interrupted writes", lambda: interrupted(candidate, work))
+    record.check("B: voluntary exit at a hook just before or after COMMIT (not a kill)",
+                 lambda: interrupted(candidate, work))
+    record.check("B: kill from outside at random moments during large posts, reopened by the reference",
+                 lambda: kill_rounds(reference, candidate, work, arguments.kill_rounds, arguments.seed))
+    record.check("B: large posts at the same moment as the reference, one store",
+                 lambda: rival_lock(reference, candidate, work, arguments.rival_rounds))
     record.check("B: closed standard output behaves like the reference",
                  lambda: closed_stdout(reference, candidate, work))
     record.check("bundling: SQLite version, source ID and compile options reported by the running file",
@@ -550,6 +719,9 @@ def main():
     sections.choices["a"].add_argument("--label", required=True, choices=("A1", "A2"))
     sections.choices["b"].add_argument("--reference", required=True)
     sections.choices["b"].add_argument("--work", required=True, help="a new directory for synthetic stores")
+    sections.choices["b"].add_argument("--kill-rounds", type=int, default=100)
+    sections.choices["b"].add_argument("--rival-rounds", type=int, default=20)
+    sections.choices["b"].add_argument("--seed", type=int, default=random.SystemRandom().randrange(2**32))
     arguments = parser.parse_args()
     return (section_a if arguments.section == "a" else section_b)(arguments)
 

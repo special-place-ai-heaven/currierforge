@@ -62,6 +62,36 @@ SQLite 3.54.1, the same source ID as in the Rust prototype. The compile options 
 
 `go.sum` pins the content of each module.
 
+## SQLite as Go code
+
+`modernc.org/sqlite` is SQLite's C code translated to Go by a program. The questions below decide how much that matters.
+
+**Which SQLite tests run against the translated code?** The translation is made in a separate project, `modernc.org/libsqlite3`. Its test file runs SQLite's public Tcl test suite, by default the part named `full`, and `mptest`, SQLite's test with several processes. 18 memory statistics cases and one file listing case are expected to fail on Windows. A comment there mentions about 1,011,500 cases in one run. The maintainer lists Windows x64, Linux x64 and Linux ARM64 among the systems that are tested. Sources: [`all_test.go` at v1.15.2](https://gitlab.com/cznic/libsqlite3/-/blob/v1.15.2/all_test.go), [its changelog](https://gitlab.com/cznic/libsqlite3/-/blob/v1.15.2/CHANGELOG.md) and `builder.json` in `modernc.org/sqlite` 1.64.0.
+
+- **Unknown:** the result of that suite for exactly this version. No public log was found or checked.
+- **Unknown:** whether TH3, SQLite's private test suite, was ever run on it. Nothing found mentions it.
+- **Unknown:** whether the suite's crash tests run on every system.
+
+**How fast do SQLite updates arrive?**
+
+| SQLite | Released | First `modernc.org/sqlite` with it | Days |
+| --- | --- | --- | --- |
+| 3.55.0 | 2026-12-07 | None yet on 15 December | 8 so far |
+| 3.54.1 | 2026-10-16 | 1.61.0, 2026-10-21 | 5 |
+| 3.54.0 | 2026-10-09 | None. 3.54.1 followed after 7 days. | |
+| 3.53.4 | 2026-07-24 | 1.58.0, 2026-09-01 | 39 |
+| 3.53.3 | 2026-06-26 | 1.54.0, 2026-07-15 | 19 |
+| 3.53.2 | 2026-06-03 | 1.52.0, 2026-06-06 | 3 |
+
+SQLite 3.53.3 had a fault that could damage data when a transaction is rolled back from its journal. 3.53.4 fixed it. This package shipped its own patch earlier, in 1.56.0 on 2026-08-03. Sources: [SQLite release dates](https://sqlite.org/chronology.html) and `CHANGELOG.md` in version 1.64.0.
+
+**Can the stop at startup on a missing standard stream come back?** From reading `modernc.org/libc` 1.80.1, two places on Windows stop with `no console`:
+
+1. At startup, for stdin, stdout and stderr. These are the three cases that the `stdio` package covers. They would come back if Windows cannot open `NUL`, or if the start order of the packages changes, for example after `stdio` is renamed to something that sorts after `modernc.org`.
+2. When translated C code calls the Windows function `GetStdHandle` itself. SQLite's code in version 1.64.0 does not contain such a call. A later version could.
+
+Linux does not have this code. Whether a stream that is closed after the start causes trouble is unknown.
+
 ## Open
 
 - No file has run on native Debian 13 or Alpine. The ARM64 file has not run at all.

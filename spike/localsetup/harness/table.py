@@ -32,6 +32,12 @@ def build(arguments):
     for name, pair in pairs.items():
         hashes = [digest(path) for path in pair]
         record[name] = {"sha256": hashes, "reproducible": hashes[0] == hashes[1]}
+    tested = record["remapped" if arguments.remapped else "plain"]
+    record["tested"] = {"build": "remapped" if arguments.remapped else "plain", "sha256": tested["sha256"][0]}
+    if arguments.home:
+        data = Path(arguments.remapped[0] if arguments.remapped else arguments.first).read_bytes()
+        record["tested"]["home path present"] = any(
+            form in data for form in (arguments.home.encode(), arguments.home.encode("utf-16-le")))
     Path(arguments.out).write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return 0
 
@@ -104,6 +110,18 @@ def merge(arguments):
             MISSING if column not in builds else "not measured" if name not in builds[column]
             else "reproducible" if builds[column][name]["reproducible"] else "not reproducible"
             for column in columns])
+    local = json.loads(Path(arguments.local).read_text(encoding="utf-8")) if arguments.local else {}
+
+    def tested(column, key):
+        return builds[column].get("tested", {}).get(key) if column in builds else None
+
+    add("tested file equals the build on another computer", [
+        MISSING if column not in builds else "not measured" if " ".join(column) not in local
+        else "same file" if local[" ".join(column)] == tested(column, "sha256") else "DIFFERENT FILES"
+        for column in columns])
+    add("builder home path in the tested file", [
+        MISSING if column not in builds else "not measured" if tested(column, "home path present") is None
+        else "yes" if tested(column, "home path present") else "no" for column in columns])
     add("artifact bytes", [str(builds[column]["bytes"]) if column in builds else MISSING for column in columns])
     add("toolchain", [builds[column]["toolchain"] or "not recorded" if column in builds else MISSING
                       for column in columns])
@@ -113,7 +131,18 @@ def merge(arguments):
     absent += [f"{row} {language} build record" for row, language in columns if (row, language) not in builds]
     notes = sorted({result["deviation"] for result in results.values() if result.get("deviation")})
     lines += ["", "## Deviation", "", *(notes or ["No section A result states the harness deviation."]),
-              "", "## Missing results", "", *([f"- {name}" for name in absent] or ["None."]), ""]
+              "", "## Notes", "",
+              "- The Debian 13 and Alpine rows of one CPU run in two containers on one runner: one kernel, one file "
+              "system and, where the same-file row says so, one static file. They are close to one test, not two "
+              "independent platforms.",
+              "- The kill rows end the process from outside: TerminateProcess on Windows, SIGKILL on Linux. Neither "
+              "simulates a power loss, because the operating system still writes what the process handed over.",
+              "- Every comparison row tests the remapped Rust file and the -trimpath Go file.",
+              "- `not applicable` means the criterion has no meaning on that platform. It is not a pass.",
+              "", "## Missing result files", "",
+              *([f"- {name}" for name in absent] or [
+                  "None: every expected result file exists. That does not mean everything was measured; every "
+                  "`not measured` row above is a plan item without a measurement."]), ""]
     sys.stdout.write("\n".join(lines))
     return int(bool(absent))
 
@@ -128,8 +157,11 @@ def main():
     made.add_argument("--second", required=True)
     made.add_argument("--remapped", nargs=2)
     made.add_argument("--toolchain", default="")
+    made.add_argument("--home", help="the build user's home folder, searched for in the tested file")
     made.add_argument("--out", required=True)
-    commands.add_parser("merge").add_argument("directory")
+    merged = commands.add_parser("merge")
+    merged.add_argument("directory")
+    merged.add_argument("--local", help='JSON {"<row> <language>": "<sha256 of the tested file>"} built elsewhere')
     arguments = parser.parse_args()
     return (build if arguments.command == "build" else merge)(arguments)
 

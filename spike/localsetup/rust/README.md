@@ -4,35 +4,75 @@ One program with SQLite inside, for the LOCALSETUP comparison. It follows [the s
 
 ## Build
 
-Needs Rust 1.99.1 with Cargo, which `rust-toolchain.toml` selects, and a C compiler, because SQLite is compiled from C. Run in this folder. Set `CARGO_TARGET_DIR` to a folder outside the checkout.
+Needs Rust 1.99.1 with Cargo, which `rust-toolchain.toml` selects, and a C compiler, because SQLite is compiled from C. Run in this folder. `BASE` is an empty folder outside the checkout for the build output.
 
-Windows x64, with the Visual Studio C++ build tools. `BASE` is the folder that holds this checkout and `OUT`:
+These commands are the default build. They replace every local path, as `-trimpath` does for Go. Cargo's own `trim-paths` setting is not yet stable in 1.99.1.
+
+Windows x64, with the Visual Studio C++ build tools:
 
 ```powershell
-$env:CARGO_TARGET_DIR = "BASE\OUT"
-cargo build --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=BASE=/build','--remap-path-prefix=$HOME\.cargo=/cargo']"
+$env:CARGO_TARGET_DIR = "BASE\target"
+$commit = (rustc -vV | Select-String '^commit-hash: (.+)$').Matches[0].Groups[1].Value
+$std = "$(rustc --print sysroot)\lib/rustlib/src/rust"
+$flags = "'--remap-path-prefix=$PWD=/src','--remap-path-prefix=$HOME\.cargo=/cargo','--remap-path-prefix=BASE\target=/target','--remap-path-prefix=$std=/rustc/$commit'"
+cargo build --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=[$flags]"
 ```
 
-`.cargo/config.toml` links the C runtime into the file, so the target computer does not need the Visual C++ package.
+`.cargo/config.toml` adds two flags for Windows. `+crt-static` links the C runtime into the file, so the target computer does not need the Visual C++ package. `/Brepro` makes the linker write a checksum in place of the time. **The `RUSTFLAGS` variable switches both off.** If you use it, add `-C target-feature=+crt-static -C link-arg=/Brepro` yourself.
 
-Linux x64, with the `x86_64-unknown-linux-musl` target and `musl-gcc`:
+Linux, with `musl-gcc` and the Rust target `x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl` on a computer of the same CPU:
 
 ```sh
-CARGO_TARGET_DIR=BASE/OUT cargo build --release --locked --target x86_64-unknown-linux-musl \
-  --config "target.x86_64-unknown-linux-musl.rustflags=['--remap-path-prefix=BASE=/build','--remap-path-prefix=$HOME/.cargo=/cargo']"
+target=x86_64-unknown-linux-musl
+std="$(rustc --print sysroot)/lib/rustlib/src/rust"
+commit="$(rustc -vV | sed -n 's/^commit-hash: //p')"
+flags="'--remap-path-prefix=$PWD=/src','--remap-path-prefix=$HOME/.cargo=/cargo','--remap-path-prefix=BASE/target=/target','--remap-path-prefix=$std=/rustc/$commit'"
+CARGO_TARGET_DIR=BASE/target cargo build --release --locked --target $target --config "target.$target.rustflags=[$flags]"
 ```
 
-| Artifact | Toolchain | Build time | Bytes | Linking |
+| Artifact | Compiler | Build time | Bytes | Linking |
 | --- | --- | --- | --- | --- |
-| Windows x64 | MSVC | 25.0 s | 2,310,144 | Imports Windows system DLLs only |
-| Linux x64 | musl, in WSL Ubuntu | 12.7 s | 2,903,808 | Static, no interpreter |
-| Linux ARM64 | | | | Not built |
+| Windows x64 | MSVC | 12.9 s | 2,309,632 | Imports Windows system DLLs only |
+| Linux x64 | GCC 15.2 with musl, in WSL Ubuntu 26.04.1 | 4.3 s | 2,903,808 | Static, no interpreter |
+| Linux ARM64 | Only built in the cloud, see below | | | |
 
 Measured once each on 15 December 2026, on the same computer, with an empty target folder and the crates already downloaded. Build times of the two systems are not comparable.
 
-**Reproducible: Linux yes, Windows no.** Builds in two different folders gave identical Linux files. The Windows files differ in 20 bytes: the linker's timestamp in four places and a debug ID. The linker option `/Brepro` should remove both. It was not tried.
+**Reproducible on one computer: yes.** Two builds in two different folders gave identical files, on Windows and on Linux x64.
 
-**The Windows file contains the builder's user folder name**, in paths of the Rust standard library under `.rustup`. The remapping above does not cover that folder. Add it before anyone publishes a file.
+| File | SHA-256 |
+| --- | --- |
+| Windows x64 | `454087dbbf6ee8cb6478d7b34165ee91bbcccef4eea6cf1fc891db741b80f166` |
+| Linux x64 | `5b9ff65cabcfc26bdf12dc2c0ebcc59bace623d81dc7be801114d880883cc3fc` |
+
+**Reproducible across computers: not shown.** The remapped Linux x64 file of cloud run 49552983594 starts with `a6664abe`. The C compiler and musl come from the operating system and differ between the two. That is the likely cause. It was not proven. A release needs one pinned build image.
+
+**Private paths.** The Windows file contained the builder's user folder name 10 times before the last mapping was added, in paths of the Rust standard library. It now contains it 0 times.
+
+### What a release needs
+
+Three files serve the five targets. Each Linux file is static and is used on Debian and Alpine. Times are from cloud run 49552983594, for the first build and for later builds in new folders.
+
+| File | Runner | C compiler | Rust target | Build time |
+| --- | --- | --- | --- | --- |
+| Windows x64 | `windows-latest` | Visual Studio C++ build tools, already on the runner | `x86_64-pc-windows-msvc` | 68 s, then 29 s |
+| Linux x64 | `ubuntu-latest` | `musl-gcc` from the package `musl-tools` | `x86_64-unknown-linux-musl` | 56 s, then 53 to 54 s |
+| Linux ARM64 | `ubuntu-24.04-arm` | `musl-gcc` from the package `musl-tools` | `aarch64-unknown-linux-musl` | 60 s, then 51 to 52 s |
+
+So a release needs three runners and two C compilers. Go builds its three files on one computer without a C compiler.
+
+### How fast SQLite updates arrive
+
+| SQLite | Released | First `libsqlite3-sys` with it | Days |
+| --- | --- | --- | --- |
+| 3.55.0 | 2026-12-07 | 0.41.0, 2026-12-10 | 3 |
+| 3.54.1 | 2026-10-16 | 0.39.1, 2026-10-25 | 9 |
+| 3.54.0 | 2026-10-09 | 0.39.0, 2026-10-24 | 15 |
+| 3.53.4 | 2026-07-24 | None. The next version had 3.54.0. | 92 until that one |
+| 3.53.3 | 2026-06-26 | None | |
+| 3.53.2 | 2026-06-03 | 0.38.1, 2026-06-06 | 3 |
+
+Sources: [SQLite release dates](https://sqlite.org/chronology.html), the [versions on crates.io](https://crates.io/crates/libsqlite3-sys/versions) and the `sqlite3.h` inside each crate. A project can also build with its own copy of SQLite and not wait. Whether the crate's authors run SQLite's own test suite against their build is unknown.
 
 `src/main.rs` looks at stdout before `main` on Linux, because the Rust runtime replaces a closed stdout with `/dev/null`.
 
