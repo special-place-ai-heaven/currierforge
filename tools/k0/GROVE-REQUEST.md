@@ -47,20 +47,24 @@ cat /etc/os-release; python3 --version; openssl version; findmnt -T /var/lib/k0
 
 | Step | Command | Expected |
 |---|---|---|
-| 1. Same account | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp python3 -B $SRC/tools/k0/test_identity.py -v` | Exit 0. Last line `OK (skipped=2)`. The two skips are `PersistedIdentity` and `OtherAccount`. |
-| 2. Store | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp python3 -B $SRC/tools/k0/test_identity.py provision /var/lib/k0/store /var/lib/k0/certificate.pem` | Exit 0, no output. `/var/lib/k0/store` has mode 0700 and its files have mode 0600, all owned by `k0a`. |
-| 3. Restart | `systemctl reboot` | The host comes back. |
-| 4. Load after restart | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp K0_PERSISTED_STORE=/var/lib/k0/store K0_PERSISTED_CERTIFICATE=/var/lib/k0/certificate.pem python3 -B $SRC/tools/k0/test_identity.py -v PersistedIdentity` | Exit 0. `Ran 1 test`, `OK`, no `skipped`. |
-| 5. Other account | `runuser -u k0b -- env TMPDIR=/var/lib/k0-b K0_FOREIGN_STORE=/var/lib/k0/store python3 -B $SRC/tools/k0/test_identity.py -v OtherAccount` | Exit 0. `Ran 1 test`, `OK`, no `skipped`. |
-| 6. Other account, by hand | `runuser -u k0b -- cat /var/lib/k0/store/key.pem` | `Permission denied`. |
+| 1. Same account | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp python3 -B $SRC/tools/k0/test_identity.py -v SameAccount DebianFiles` | Exit 0. Last line `OK`, no `skipped`. |
+| 2. Wrong owner, as root | `install -d -m 0700 /var/lib/k0-root && env TMPDIR=/var/lib/k0-root python3 -B $SRC/tools/k0/test_identity.py -v WrongOwner` | Exit 0. `Ran 1 test`, `OK`, no `skipped`. |
+| 3. Store | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp python3 -B $SRC/tools/k0/test_identity.py provision /var/lib/k0/store /var/lib/k0/certificate.pem /var/lib/k0/copy` | Exit 0, prints `/var/lib/k0/store`. That directory has mode 0700 and its files have mode 0600, all owned by `k0a`. |
+| 4. Restart | `systemctl reboot` | The host comes back. |
+| 5. Load after restart | `runuser -u k0a -- env TMPDIR=/var/lib/k0/tmp K0_PERSISTED_STORE=/var/lib/k0/store K0_PERSISTED_CERTIFICATE=/var/lib/k0/certificate.pem python3 -B $SRC/tools/k0/test_identity.py -v PersistedIdentity` | Exit 0. `Ran 1 test`, `OK`, no `skipped`. |
+| 6. Other account | `runuser -u k0b -- env TMPDIR=/var/lib/k0-b K0_FOREIGN_STORE=/var/lib/k0/store K0_FOREIGN_COPY=/var/lib/k0/copy python3 -B $SRC/tools/k0/test_identity.py -v OtherAccount` | Exit 0. `Ran 1 test`, `OK`, no `skipped`. |
+| 7. Other account, by hand | `runuser -u k0b -- cat /var/lib/k0/store/key.pem` | `Permission denied`. |
 
 Send back the complete output of each step, the output of the prepare block, and the two confirmation outputs.
 
-Clean up afterwards, as root: `userdel -r k0a; userdel -r k0b; rm -r /var/lib/k0 /var/lib/k0-b`.
+Clean up afterwards, as root: `userdel -r k0a; userdel -r k0b; rm -r /var/lib/k0 /var/lib/k0-b /var/lib/k0-root`.
+
+`/var/lib/k0/copy` is a copy of the stored files that every account can read. Step 6 uses it to prove that the second account is refused even when it holds the files.
 
 ## What this does not cover
 
-- **Windows restart.** The Windows job proves a new process and a new sign-in session of a second account. It does not restart Windows. A real restart of a Windows machine with the store in place is still open.
+- **Windows restart.** The Windows job proves a new process and a new sign-in session, under throwaway standard accounts. It does not restart Windows. `tools/k0/reboot_check.py store`, then `verify` after the next real restart, closes that gap; until its output exists the restart is open.
+- **Administrator on Windows.** The store refuses an elevated administrator session. The Windows job therefore tests standard accounts only.
 - **Root.** On Debian the passphrase is kept readable in a file that only the account can open. Root, and anyone who reads a backup of that directory, can open the key.
 - **Same account.** Every program that runs under the account can load the identity. Separate agents need separate OS accounts.
 - **A skip is not a pass.** If a step reports a skipped test, the step failed.

@@ -21,47 +21,60 @@ jobs:
         with:
           python-version: "3.12"
       - run: openssl version
-      - name: Same account
-        run: python -B tools/k0/test_identity.py -v
-      - name: New process, then a second local account
+      # The runner account is an elevated administrator, which the identity store refuses.
+      # Every test therefore runs under a throwaway standard account with its own profile.
+      - name: Two standard accounts, k0a stores and k0b is refused
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+          $tests = "$env:GITHUB_WORKSPACE\tools\k0\test_identity.py"
           $shared = 'C:\k0-shared'
           New-Item -ItemType Directory -Path $shared | Out-Null
-          python -B tools/k0/test_identity.py provision "$shared\store" "$shared\certificate.pem"
-          if ($LASTEXITCODE -ne 0) { throw 'provision failed' }
-
-          $env:K0_PERSISTED_STORE = "$shared\store"
-          $env:K0_PERSISTED_CERTIFICATE = "$shared\certificate.pem"
-          python -B tools/k0/test_identity.py -v PersistedIdentity 2> "$shared\persisted.log"
-          $persisted = $LASTEXITCODE
-          Get-Content "$shared\persisted.log"
-          if ($persisted -ne 0 -or (Select-String -Path "$shared\persisted.log" -Pattern 'skipped' -Quiet)) {
-            throw 'the stored identity did not load in a new process'
-          }
-
-          # Let the second account read the code and the first account's store, so that only the protector refuses.
-          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          # Both accounts may read the code and the interpreter and may write results. Nothing else is shared.
+          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
           icacls $env:GITHUB_WORKSPACE /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
-          $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
-          net user k0other $password /add | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw 'the second account was not created' }
-          $credential = [pscredential]::new('k0other', (ConvertTo-SecureString $password -AsPlainText -Force))
-          $process = Start-Process -FilePath (Get-Command python).Source `
-            -ArgumentList '-B', "`"$env:GITHUB_WORKSPACE\tools\k0\test_identity.py`"", '-v', 'OtherAccount' `
-            -Credential $credential -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
-            -Environment @{ K0_FOREIGN_STORE = "$shared\store" } `
-            -RedirectStandardOutput "$shared\other.out" -RedirectStandardError "$shared\other.log" -Wait -PassThru
-          Get-Content "$shared\other.out", "$shared\other.log"
-          if ($process.ExitCode -ne 0 -or (Select-String -Path "$shared\other.log" -Pattern 'skipped' -Quiet) -or
-              -not (Select-String -Path "$shared\other.log" -Pattern '^OK' -Quiet)) {
-            throw 'the second account check did not pass'
+          icacls (Split-Path $python) /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+
+          $accounts = @{}
+          foreach ($name in 'k0a', 'k0b') {
+            $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
+            net user $name $password /add | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "account $name was not created" }
+            $accounts[$name] = [pscredential]::new($name, (ConvertTo-SecureString $password -AsPlainText -Force))
           }
-      - name: Remove the second account
+          if ((net localgroup Administrators) -match '^k0[ab]$') { throw 'a test account is an administrator' }
+
+          function Invoke-As([string]$Name, [string]$Log, [hashtable]$Environment, [string[]]$Arguments) {
+            $process = Start-Process -FilePath $python -ArgumentList (@('-B', $tests) + $Arguments) `
+              -Credential $accounts[$Name] -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
+              -Environment $Environment -Wait -PassThru `
+              -RedirectStandardOutput "$shared\$Log.out" -RedirectStandardError "$shared\$Log.log"
+            Write-Output "--- $Log as $Name, exit code $($process.ExitCode)"
+            Get-Content "$shared\$Log.out", "$shared\$Log.log"
+            if ($process.ExitCode -ne 0) { throw "$Log failed" }
+            if (Select-String -Path "$shared\$Log.log" -Pattern 'skipped' -Quiet) { throw "$Log skipped a test" }
+          }
+          function Assert-Ran([string]$Log) {
+            if (-not (Select-String -Path "$shared\$Log.log" -Pattern '^OK$' -Quiet)) { throw "$Log ran no test" }
+          }
+
+          Invoke-As k0a same @{} @('-v', 'SameAccount')
+          Assert-Ran same
+          Invoke-As k0a provision @{} @('provision', '~/k0-store', "$shared\certificate.pem", "$shared\copy")
+          $store = (Get-Content "$shared\provision.out" -Tail 1).Trim()
+          if (-not $store.StartsWith('C:\Users\')) { throw "the store is not under the account profile: $store" }
+
+          # A new sign-in session of the same account. This is not a restart of Windows.
+          Invoke-As k0a persisted @{ K0_PERSISTED_STORE = $store; K0_PERSISTED_CERTIFICATE = "$shared\certificate.pem" } `
+            @('-v', 'PersistedIdentity')
+          Assert-Ran persisted
+          Invoke-As k0b other @{ K0_FOREIGN_STORE = $store; K0_FOREIGN_COPY = "$shared\copy" } @('-v', 'OtherAccount')
+          Assert-Ran other
+      - name: Remove the accounts
         if: always()
         shell: pwsh
-        run: net user k0other /delete; exit 0
+        run: net user k0a /delete; net user k0b /delete; exit 0
 
   debian-13:
     runs-on: ubuntu-latest
@@ -83,18 +96,27 @@ jobs:
             install -d -o k0a -g k0a -m 0755 /shared/a
             install -d -o k0a -g k0a -m 0700 /shared/a/tmp
             install -d -o k0b -g k0b -m 0700 /shared/b
+            install -d -o root -g root -m 0700 /shared/root
             cat /etc/os-release
             python3 --version
             openssl version
           '
-      - name: Same account
-        shell: bash
-        run: docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 python3 -B /src/tools/k0/test_identity.py -v
-      - name: Store, restart the container, load again
+      - name: Same account and every wrong file or directory
         shell: bash
         run: |
           docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 \
-            python3 -B /src/tools/k0/test_identity.py provision /shared/a/store /shared/a/certificate.pem
+            python3 -B /src/tools/k0/test_identity.py -v SameAccount DebianFiles 2>&1 | tee same.log
+          ! grep -q skipped same.log
+      - name: Wrong owner, as root
+        shell: bash
+        run: |
+          docker exec -e TMPDIR=/shared/root k0 python3 -B /src/tools/k0/test_identity.py -v WrongOwner 2>&1 | tee owner.log
+          ! grep -q skipped owner.log
+      - name: Store, restart the container, load again
+        shell: bash
+        run: |
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 python3 -B /src/tools/k0/test_identity.py \
+            provision /shared/a/store /shared/a/certificate.pem /shared/a/copy
           docker stop k0
           docker start k0
           docker exec -u k0a -e TMPDIR=/shared/a/tmp \
@@ -104,7 +126,7 @@ jobs:
       - name: Second account is refused
         shell: bash
         run: |
-          docker exec -u k0b -e TMPDIR=/shared/b -e K0_FOREIGN_STORE=/shared/a/store \
+          docker exec -u k0b -e TMPDIR=/shared/b -e K0_FOREIGN_STORE=/shared/a/store -e K0_FOREIGN_COPY=/shared/a/copy \
             k0 python3 -B /src/tools/k0/test_identity.py -v OtherAccount 2>&1 | tee other.log
           ! grep -q skipped other.log
       - name: Stop Debian 13

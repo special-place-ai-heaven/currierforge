@@ -2,11 +2,12 @@
 
 Run all tests with `python -B tools/k0/test_identity.py`. Two classes need a prepared store and run in CI:
 
-    python -B tools/k0/test_identity.py provision STORE CERTIFICATE
+    python -B tools/k0/test_identity.py provision STORE CERTIFICATE COPY
     K0_PERSISTED_STORE=STORE K0_PERSISTED_CERTIFICATE=CERTIFICATE python -B tools/k0/test_identity.py PersistedIdentity
-    K0_FOREIGN_STORE=STORE python -B tools/k0/test_identity.py OtherAccount
+    K0_FOREIGN_STORE=STORE K0_FOREIGN_COPY=COPY python -B tools/k0/test_identity.py OtherAccount
 
-The last command runs under a second OS account.
+The last command runs under a second OS account. STORE may start with `~`. `provision` prints the store path
+and leaves in COPY a copy of the stored files that every account can read. On Debian, WrongOwner runs as root.
 """
 
 import base64
@@ -67,12 +68,12 @@ def openssl(work, *arguments, passphrase):
     return process.stdout
 
 
-def new_identity(work):
+def new_identity(work, kind=("EC", "ec_paramgen_curve:P-256")):
     """Make a disposable identity. The plaintext key exists only in memory and gives the search patterns."""
     work.mkdir(parents=True)
     (work / "openssl.cnf").write_text(OPENSSL_CONFIG, encoding="ascii")
     passphrase = secrets.token_hex(24)
-    key = openssl(work, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+    key = openssl(work, "genpkey", "-algorithm", kind[0], "-pkeyopt", kind[1],
                   "-aes-256-cbc", "-pass", "stdin", passphrase=passphrase)
     (work / "key.pem").write_bytes(key)
     certificate = openssl(work, "req", "-new", "-x509", "-config", "openssl.cnf", "-key", "key.pem",
@@ -84,9 +85,11 @@ def new_identity(work):
         if form == "PEM":
             key_needles.update(line.strip() for line in plain.splitlines() if line.strip() and b"-----" not in line)
         else:
+            key_needles.add(plain)
+        if form == "DER" and kind[0] == "EC":
             start = plain.index(b"\x02\x01\x01\x04\x20") + 5
             scalar = plain[start:start + 32]
-            key_needles.update((plain, scalar, scalar.hex().encode("ascii"), scalar.hex().upper().encode("ascii"),
+            key_needles.update((scalar, scalar.hex().encode("ascii"), scalar.hex().upper().encode("ascii"),
                                 base64.b64encode(scalar)))
     passphrase_needles = {passphrase.encode("ascii"), passphrase.encode("utf-16-le")}
     return dict(certificate=certificate, key=key, passphrase=passphrase, work=work,
@@ -161,13 +164,21 @@ def child(command, directory, *rest):
     return 0
 
 
-def provision(directory, certificate_file):
-    """Store a new disposable identity for this account. Write only its public certificate beside it."""
+def provision(directory, certificate_file, copy=None):
+    """Store a new disposable identity for this account and print where. Write its public certificate.
+
+    `copy` receives the stored files, readable by every account, so that a second account can try them.
+    """
+    directory = Path(directory).expanduser()
     with tempfile.TemporaryDirectory(prefix="k0 provision ") as work:
         made = new_identity(Path(work) / "made")
-        identity.store(Path(directory), certificate=made["certificate"], key=made["key"],
-                       passphrase=made["passphrase"])
+        identity.store(directory, certificate=made["certificate"], key=made["key"], passphrase=made["passphrase"])
     Path(certificate_file).write_bytes(made["certificate"])
+    if copy:
+        shutil.copytree(directory, copy)
+        for path in [Path(copy), *Path(copy).iterdir()]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+    print(directory)
     return 0
 
 
@@ -344,28 +355,87 @@ class SameAccount(IdentityCase):
                             path.write_bytes(original)
         self.assert_handshake(self.store, self.made["certificate"])
 
-    @unittest.skipIf(os.name == "nt", "file modes protect the store on Debian only")
-    def test_wider_mode_is_refused(self):
+    def test_file_with_a_second_hard_link_is_refused(self):
         self.save(self.made)
-        self.assertEqual(self.store.stat().st_mode & 0o777, 0o700)
         for path in self.files(self.store):
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
-        for path, private in [(self.store, 0o700), *((path, 0o600) for path in self.files(self.store))]:
-            for wider in (private | 0o040, private | 0o004, private | 0o020):
-                with self.subTest(path=path.name, mode=oct(wider)):
-                    path.chmod(wider)
-                    try:
-                        self.assert_refused(self.store, self.made["needles"])
-                    finally:
-                        path.chmod(private)
+            with self.subTest(file=path.name):
+                second = self.work / "account" / f"second name of {path.name}"
+                os.link(path, second)
+                try:
+                    self.assert_refused(self.store, self.made["needles"])
+                finally:
+                    second.unlink()
         self.assert_handshake(self.store, self.made["certificate"])
 
-    @unittest.skipIf(os.name == "nt", "a symbolic link to the store is a Debian check")
-    def test_store_reached_through_a_link_is_refused(self):
+    def test_directory_in_place_of_a_file_is_refused(self):
         self.save(self.made)
-        link = self.work / "account" / "link"
-        link.symlink_to(self.store, target_is_directory=True)
-        self.assert_refused(link, self.made["needles"])
+        aside = self.work / "aside"
+        for path in self.files(self.store):
+            with self.subTest(file=path.name):
+                path.rename(aside)
+                path.mkdir(mode=0o700)
+                try:
+                    self.assert_refused(self.store, self.made["needles"])
+                finally:
+                    path.rmdir()
+                    aside.rename(path)
+        self.assert_refused(self.files(self.store)[0], self.made["needles"])
+        self.assert_handshake(self.store, self.made["certificate"])
+
+    def test_damaged_rsa_key_is_refused_at_load(self):
+        made = new_identity(self.work / "rsa", ("RSA", "rsa_keygen_bits:2048"))
+        self.assertEqual(self.save(made)["result"], "ok")
+        self.assert_handshake(self.store, made["certificate"])
+        key = self.store / identity.KEY
+        original = key.read_bytes()
+        lines = original.splitlines(keepends=True)
+        body = [index for index, line in enumerate(lines) if b"-----" not in line]
+        for share in (0.1, 0.3, 0.5, 0.7, 0.9):
+            with self.subTest(position=share):
+                changed = list(lines)
+                target = body[int(len(body) * share)]
+                changed[target] = (b"B" if lines[target][:1] == b"A" else b"A") + lines[target][1:]
+                key.write_bytes(b"".join(changed))
+                try:
+                    self.assert_refused(self.store, made["needles"])
+                finally:
+                    key.write_bytes(original)
+        self.assert_handshake(self.store, made["certificate"])
+
+    def test_reboot_check_stores_then_verifies_and_prints_no_secret(self):
+        home = self.work / "home"
+        home.mkdir()
+        environment = dict(os.environ, HOME=str(home), USERPROFILE=str(home), TMP=str(self.temporary),
+                           TEMP=str(self.temporary), TMPDIR=str(self.temporary),
+                           PATH=os.pathsep.join((str(Path(find_openssl()).parent), os.environ.get("PATH", ""))))
+
+        def check(command):
+            process = subprocess.run([sys.executable, "-I", "-B", str(HERE / "reboot_check.py"), command],
+                                     capture_output=True, timeout=2 * SECONDS, cwd=self.work, env=environment,
+                                     stdin=subprocess.DEVNULL, creationflags=HIDE)
+            output = process.stdout + process.stderr
+            self.assertRegex(output, rb"\A(pass|refuse) boot \d{4}-\d\d-\d\dT\d\d:\d\dZ\r?\n\Z",
+                             "the check printed more than its result and the boot time")
+            return process.returncode, output.split()[0]
+
+        for command in ("store", "verify", "verify"):
+            with self.subTest(command=command):
+                self.assertEqual(check(command), (0, b"pass"))
+        kept = home / ".currierforge-k0-reboot-check"
+        before = {path: path.read_bytes() for path in self.files(kept)}
+        self.assertEqual(sorted(path.name for path in before), sorted(identity._FILES))
+        for path, content in before.items():
+            self.assertFalse(any(marker in content for marker in PLAIN_KEY_MARKERS), path.name)
+        self.assertEqual(self.files(self.temporary), [])
+        self.assertEqual(check("store"), (1, b"refuse"))
+        self.assertEqual({path: path.read_bytes() for path in self.files(kept)}, before)
+        key = kept / identity.KEY
+        key.write_bytes(before[key][:len(before[key]) // 2])
+        try:
+            self.assertEqual(check("verify"), (1, b"refuse"))
+        finally:
+            key.write_bytes(before[key])
+        self.assertEqual(check("verify"), (0, b"pass"))
 
     def test_storing_again_never_replaces_an_identity(self):
         self.save(self.made)
@@ -389,6 +459,96 @@ class SameAccount(IdentityCase):
                 self.assert_no_secret_in_files(self.made, self.temporary)
 
 
+if os.name != "nt":
+    class DebianFiles(IdentityCase):
+        """Each way in which the owner-only directory and files can be wrong on Debian, one test each."""
+
+        def setUp(self):
+            super().setUp()
+            self.made = new_identity(self.work / "made")
+            self.save(self.made)
+
+        def assert_refused_then_restored(self, path, modes, private):
+            for mode in modes:
+                with self.subTest(path=path.name, mode=oct(mode)):
+                    path.chmod(mode)
+                    try:
+                        self.assert_refused(self.store, self.made["needles"])
+                    finally:
+                        path.chmod(private)
+            self.assert_handshake(self.store, self.made["certificate"])
+
+        def test_store_is_created_with_owner_only_modes(self):
+            self.assertEqual(self.store.stat().st_mode & 0o7777, 0o700)
+            for path in self.files(self.store):
+                self.assertEqual((path.name, path.stat().st_mode & 0o7777), (path.name, 0o600))
+                self.assertEqual((path.stat().st_uid, path.stat().st_nlink), (os.geteuid(), 1))
+
+        def test_directory_with_group_or_world_access_is_refused(self):
+            self.assert_refused_then_restored(self.store, (0o710, 0o750, 0o770, 0o701, 0o705, 0o707), 0o700)
+
+        def test_directory_mode_other_than_0700_is_refused(self):
+            self.assert_refused_then_restored(self.store, (0o500, 0o300), 0o700)
+
+        def test_file_with_group_or_world_access_is_refused(self):
+            for path in self.files(self.store):
+                self.assert_refused_then_restored(path, (0o640, 0o620, 0o604, 0o602, 0o660, 0o606), 0o600)
+
+        def test_file_mode_other_than_0600_is_refused(self):
+            for path in self.files(self.store):
+                self.assert_refused_then_restored(path, (0o400, 0o700), 0o600)
+
+        def test_store_reached_through_a_link_is_refused(self):
+            link = self.work / "account" / "link"
+            link.symlink_to(self.store, target_is_directory=True)
+            self.assert_refused(link, self.made["needles"])
+            self.assert_handshake(self.store, self.made["certificate"])
+
+        def test_symlinked_file_is_refused(self):
+            for path in self.files(self.store):
+                with self.subTest(file=path.name):
+                    real = self.work / "account" / f"real {path.name}"
+                    path.rename(real)
+                    path.symlink_to(real)
+                    try:
+                        self.assert_refused(self.store, self.made["needles"])
+                    finally:
+                        path.unlink()
+                        real.rename(path)
+            self.assert_handshake(self.store, self.made["certificate"])
+
+        def test_pipe_in_place_of_a_file_is_refused_without_waiting(self):
+            aside = self.work / "aside"
+            for path in self.files(self.store):
+                with self.subTest(file=path.name):
+                    path.rename(aside)
+                    os.mkfifo(path, 0o600)
+                    try:
+                        self.assert_refused(self.store, self.made["needles"])
+                    finally:
+                        path.unlink()
+                        aside.rename(path)
+            self.assert_handshake(self.store, self.made["certificate"])
+
+    class WrongOwner(IdentityCase):
+        """Only root can give a file to another account. The CI container runs this class as root."""
+
+        def test_directory_or_file_owned_by_another_account_is_refused(self):
+            if os.geteuid() != 0:
+                self.skipTest("changing an owner needs root; the second-account run covers this otherwise")
+            made = new_identity(self.work / "made")
+            self.save(made)
+            self.assert_handshake(self.store, made["certificate"])
+            for path in (self.store, *self.files(self.store)):
+                with self.subTest(path=path.name):
+                    os.chown(path, 65534, -1)
+                    try:
+                        self.assert_refused(self.store, made["needles"])
+                    finally:
+                        os.chown(path, 0, -1)
+            self.assert_handshake(self.store, made["certificate"])
+
+
 class PersistedIdentity(IdentityCase):
     """A store made by an earlier process, or before a container restart, still loads."""
 
@@ -396,7 +556,7 @@ class PersistedIdentity(IdentityCase):
         store, certificate = os.environ.get("K0_PERSISTED_STORE"), os.environ.get("K0_PERSISTED_CERTIFICATE")
         if not store or not certificate:
             self.skipTest("set K0_PERSISTED_STORE and K0_PERSISTED_CERTIFICATE to a provisioned store")
-        self.assert_handshake(Path(store), Path(certificate).read_bytes())
+        self.assert_handshake(Path(store).expanduser(), Path(certificate).read_bytes())
 
 
 class OtherAccount(IdentityCase):
@@ -410,11 +570,11 @@ class OtherAccount(IdentityCase):
         self.assertEqual(self.save(own)["result"], "ok")
         self.assert_handshake(self.store, own["certificate"])
         self.assert_refused(Path(foreign))
-        copy = self.work / "account" / "copy of foreign store"
-        try:
-            shutil.copytree(foreign, copy)
-        except OSError:
-            return
+        copy = os.environ.get("K0_FOREIGN_COPY")
+        if not copy:
+            self.skipTest("set K0_FOREIGN_COPY to a readable copy of the files in that store")
+        copy = Path(copy)
+        self.assertEqual(sorted(path.name for path in self.files(copy)), sorted(identity._FILES))
         self.assert_refused(copy)
         originals = {path: path.read_bytes() for path in self.files(self.store)}
         names = sorted(path.relative_to(self.store) for path in originals)
