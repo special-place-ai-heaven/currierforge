@@ -1069,6 +1069,41 @@ class InstallerTests(unittest.TestCase):
             backup: hashlib.sha256(original).hexdigest(),
         })
 
+    def test_apply_retry_and_undo_preserve_user_backups(self):
+        for scenario in ("manual_copy", "edited_backup", "no_upgrade_intent"):
+            with self.subTest(scenario=scenario):
+                module, case, profile, state, original, updated = self._upgrade()
+                rel = "previous/" + MANAGED
+                backup = state / rel
+                if scenario == "edited_backup":
+                    code, result = self._invoke(module, case, profile, "apply")
+                    self.assertEqual(code, 0, result)
+                    self._check_upgrade(state, original, updated)
+                    backup.write_bytes(updated)
+                else:
+                    backup.parent.mkdir(parents=True)
+                    backup.write_bytes(original)
+                    if scenario == "no_upgrade_intent":
+                        (state / MANAGED).write_bytes(updated)
+
+                before = backup.stat()
+                contents = backup.read_bytes()
+                manifest = state / "manifest.json"
+                recorded = json.loads(manifest.read_bytes())["files"].get(rel)
+                self.assertNotEqual(recorded, hashlib.sha256(contents).hexdigest())
+                for step in ("apply", "retry", "undo"):
+                    with self.subTest(step=step):
+                        command = "undo" if step == "undo" else "apply"
+                        _, result = self._invoke(self._with_source(updated), case, profile, command)
+                        self.assertEqual(result["command"], command)
+                        self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
+                        self.assertTrue(backup.is_file())
+                        self.assertEqual(backup.read_bytes(), contents)
+                        if step != "undo":
+                            self.assertEqual(json.loads(manifest.read_bytes())["files"].get(rel), recorded)
+                        self.assertTrue(os.path.samestat(before, backup.stat()))
+                        self.assertEqual(backup.stat().st_mtime_ns, before.st_mtime_ns)
+
     def test_upgrade_preserves_existing_stage_siblings(self):
         module, case, profile, state, original, updated = self._upgrade()
         siblings = [state / (rel + ".new") for rel in (MANAGED, "previous/" + MANAGED, "manifest.json")]
@@ -1096,19 +1131,162 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotEqual(code, 0)
                 self.assertFalse(state.exists(), self._names(state))
 
+    def _inventory(self, root):
+        return fingerprint(root), {
+            path.relative_to(root): (path.stat().st_mode, path.stat().st_ino, path.stat().st_mtime_ns)
+            for path in root.rglob("*")
+        }
+
+    def _refuse_unchanged(self, module, case, profile, state, command):
+        before = self._inventory(state)
+        code, result = self._invoke(module, case, profile, command)
+        self.assertEqual(self._inventory(state), before)
+        self.assertNotEqual(code, 0, result)
+        self.assertIn(result.get("reason"), ("existing_store", "foreign_owner"))
+
+    def test_documented_commands_leave_clone_clean(self):
+        case = self.begin()
+        clone = case.root / "clone"
+        shutil.copytree(ROOT / "deploy", clone / "deploy",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        shutil.copy2(CORE, clone / "currierforge.py")
+        profile = self.profile(case, case.root / "state")
+        before = self._inventory(clone)
+        for command in ("plan", "apply", "doctor", "undo"):
+            with self.subTest(command=command):
+                args = [sys.executable, "deploy/setup.py", command, "--profile", str(profile)]
+                if command == "doctor":
+                    args.append("--local")
+                proc = subprocess.run(
+                    args, cwd=clone, env=case.env(), capture_output=True,
+                    timeout=60, creationflags=HIDDEN,
+                )
+                result, _, _ = self.parsed(case, proc)
+                self.expect_ok(result)
+                after = self._inventory(clone)
+                self.assertEqual(sorted(set(after[0]) - set(before[0])), [])
+                self.assertEqual(after, before)
+
+    def test_failed_final_removal_keeps_undo_recoverable(self):
+        for late in (False, True):
+            with self.subTest(late=late):
+                module, case, profile, state = self._installed()
+                manifest = state / "manifest.json"
+                saved = manifest.read_bytes()
+                note = state / "late.txt"
+                remove = os.rmdir
+                hit = []
+
+                def fail(path, *args, **kwargs):
+                    if Path(path) == state and not hit:
+                        hit.append(True)
+                        if late:
+                            note.write_bytes(b"late data")
+                        else:
+                            raise PermissionError("directory busy")
+                    return remove(path, *args, **kwargs)
+
+                with mock.patch.object(os, "rmdir", fail):
+                    code, result = self._invoke(module, case, profile, "undo")
+                self.assertTrue(hit)
+                if late:
+                    self.assertEqual(note.read_bytes(), b"late data")
+                with self.subTest(check="failure"):
+                    self.assertNotEqual(code, 0, result)
+                    self.assertNotIn("manifest.json", result.get("removed", []))
+                with self.subTest(check="manifest"):
+                    self.assertTrue(manifest.is_file())
+                    self.assertEqual(manifest.read_bytes(), saved)
+                code, result = self._invoke(self._load_setup(), case, profile, "undo")
+                self.assertEqual(code, 0, result)
+                if late:
+                    self.assertIn("late.txt", result["kept"])
+                    self.assertEqual(note.read_bytes(), b"late data")
+                    self.assertEqual(manifest.read_bytes(), saved)
+                else:
+                    self.assertFalse(state.exists())
+
+    def test_doctor_excludes_concurrent_undo(self):
+        module, case, profile, state = self._installed()
+        trip = module._round_trip
+        attempts = []
+        before = self._inventory(state)
+
+        def overlap(*args, **kwargs):
+            # A separate process avoids recursive acquisition of the Windows mutex.
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c",
+                 "import _state_lock, setup, sys; _state_lock.WAIT_SECONDS = 1; "
+                 "sys.exit(setup.main(sys.argv[1:]))", "undo", "--profile", str(profile)],
+                cwd=ROOT / "deploy", env=case.env(), capture_output=True,
+                timeout=10, creationflags=HIDDEN,
+            )
+            attempts.append(proc)
+            return trip(*args, **kwargs)
+
+        with mock.patch.object(module, "_round_trip", overlap):
+            code, result = self._invoke(module, case, profile, "doctor")
+        self.assertEqual(len(attempts), 1)
+        self.parsed(case, attempts[0])
+        self.assertNotEqual(attempts[0].returncode, 0)
+        self.assertEqual(self._inventory(state), before)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(self._invoke(module, case, profile, "undo")[0], 0)
+        self.assertFalse(state.exists())
+
+    def _check_retained_privacy(self, case, profile, state, updated, rel, issue):
+        module = self._with_source(updated)
+        path = state / rel
+        if issue == "owner":
+            with mock.patch.object(sys, "path", [str(ROOT / "deploy"), *sys.path]):
+                acl = module._acl()
+            owner = acl.acceptable_owner
+
+            def check_owner(item):
+                return False if Path(item) == path else owner(item)
+
+            with mock.patch.object(acl, "acceptable_owner", check_owner):
+                self._refuse_unchanged(module, case, profile, state, "apply")
+        elif os.name == "nt":
+            self._grant_world(path, ["/grant", "*S-1-1-0:R"])
+            try:
+                self.assertFalse(self._owner_only(path))
+                self._refuse_unchanged(module, case, profile, state, "apply")
+                self.assertFalse(self._owner_only(path))
+            finally:
+                self._grant_world(path, ["/remove:g", "*S-1-1-0"])
+            self.assertTrue(self._owner_only(path))
+        else:
+            path.chmod(0o644)
+            try:
+                self._refuse_unchanged(module, case, profile, state, "apply")
+            finally:
+                path.chmod(0o600)
+
     def test_upgrade_retries_each_publication_boundary(self):
         class Interrupted(BaseException):
             pass
 
-        for rel in ("previous/" + MANAGED, MANAGED, "manifest.json"):
-            for interrupted in (False, True):
-                with self.subTest(destination=rel, interrupted=interrupted):
+        for rel in ("pending", "previous/" + MANAGED, MANAGED, "manifest.json"):
+            destination = "manifest.json" if rel == "pending" else rel
+            cases = [(False, None, None), (True, None, None)]
+            if rel == MANAGED:
+                for retained in (MANAGED, "previous/" + MANAGED):
+                    cases.append((True, retained, "privacy"))
+                    if os.name == "nt":
+                        cases.append((True, retained, "owner"))
+            for interrupted, retained, issue in cases:
+                with self.subTest(destination=rel, interrupted=interrupted, retained=retained, issue=issue):
                     module, case, profile, state, original, updated = self._upgrade()
                     replace = os.replace
                     hit = []
 
                     def publish(src, dst, *args, **kwargs):
-                        if Path(dst) == state / rel and not hit:
+                        if Path(dst) == state / destination and not hit:
+                            if destination == "manifest.json":
+                                staged = json.loads(Path(src).read_bytes())
+                                if ("pending" in staged) != (rel == "pending"):
+                                    return replace(src, dst, *args, **kwargs)
                             hit.append(rel)
                             if interrupted:
                                 replace(src, dst, *args, **kwargs)
@@ -1125,9 +1303,24 @@ class InstallerTests(unittest.TestCase):
                             self.assertNotEqual(code, 0)
                     self.assertEqual(hit, [rel])
                     self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
+                    if rel == "pending":
+                        self.assertFalse((state / "previous" / MANAGED).exists())
+                        self.assertEqual((state / MANAGED).read_bytes(), original)
+                        manifest = json.loads((state / "manifest.json").read_bytes())
+                        self.assertEqual("pending" in manifest, interrupted)
+                        if interrupted:
+                            self._refuse_unchanged(module, case, profile, state, "undo")
+                            other = self._with_source(updated + b"# different\n")
+                            self._refuse_unchanged(other, case, profile, state, "apply")
+                    if issue:
+                        self._check_retained_privacy(case, profile, state, updated, retained, issue)
                     code, result = self._invoke(self._with_source(updated), case, profile, "apply")
                     self.assertEqual(code, 0, result)
                     self._check_upgrade(state, original, updated)
+                    self.assertNotIn("pending", json.loads((state / "manifest.json").read_bytes()))
+                    if interrupted:
+                        code, result = self._invoke(module, case, profile, "doctor")
+                        self.assertEqual(code, 0, result)
 
     def _with_source(self, data):
         module = self._load_setup()
@@ -1197,6 +1390,7 @@ class InstallerTests(unittest.TestCase):
         note = state / "notes"
         note.write_bytes(b"unmanaged")
         manifest = (state / "manifest.json").read_bytes()
+        before = self._inventory(state)
         scan = os.scandir
         hit = []
 
@@ -1209,6 +1403,7 @@ class InstallerTests(unittest.TestCase):
         with mock.patch.object(os, "scandir", unreadable):
             code, result = self._invoke(module, case, profile, "undo")
         self.assertTrue(hit)
+        self.assertEqual(self._inventory(state), before)
         self.assertEqual(note.read_bytes(), b"unmanaged")
         self.assertTrue((state / "manifest.json").is_file())
         self.assertEqual((state / "manifest.json").read_bytes(), manifest)

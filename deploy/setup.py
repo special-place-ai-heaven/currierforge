@@ -357,13 +357,24 @@ def _load_manifest(state):
 
 
 def _exact(manifest, project):
-    """True only for a manifest this installer writes for this project."""
+    """True only for a manifest this installer writes for this project.
+
+    "pending" records an upgrade in progress: the digests that "files" will hold.
+    """
     files = manifest["files"]
     previous = "previous/" + MANAGED
+    digests = list(files.values())
+    if "pending" in manifest:
+        pending = manifest["pending"]
+        if not isinstance(pending, dict) or set(pending) != {MANAGED, previous}:
+            return False
+        if pending[previous] != files.get(MANAGED) or pending[MANAGED] == files.get(MANAGED):
+            return False
+        digests.extend(pending.values())
     return (
         manifest.get("project") == project
         and set(files) in ({MANAGED}, {MANAGED, previous})
-        and all(isinstance(digest, str) and _DIGEST.fullmatch(digest) for digest in files.values())
+        and all(isinstance(digest, str) and _DIGEST.fullmatch(digest) for digest in digests)
         and manifest.get("directories") == _dirs(project, previous in files)
     )
 
@@ -416,33 +427,52 @@ def _source():
     return data
 
 
-def _decide(state, source, manifest):
-    """Return the choice, the path it keeps, and the checked bytes previous/ must hold.
+def _private_file(path):
+    if os.name == "nt":
+        acl = _acl()
+        return acl.acceptable_owner(path) and path.stat().st_nlink == 1 and acl.restricted(path) is True
+    info = path.lstat()
+    return info.st_uid == os.geteuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
 
-    "finish" completes an upgrade that was killed before its manifest was written.
-    """
+
+def _resume(state, source, manifest, seen):
+    """Return the backup bytes of the recorded upgrade. Refuse any state it cannot have left."""
+    previous = "previous/" + MANAGED
+    files, pending = manifest["files"], manifest["pending"]
+    if _sha(source) != pending[MANAGED]:
+        _bad_state("apply", "existing_store", "an upgrade was interrupted, run apply from the clone version that started it")
+    held = {rel: None if data is None else _sha(data) for rel, data in seen.items()}
+    published = [rel for rel in (previous, MANAGED) if held[rel] == pending[rel]]
+    waiting = [rel for rel in (previous, MANAGED) if rel not in published]
+    if (
+        published == [MANAGED]
+        or any(held[rel] != files.get(rel) for rel in waiting)
+        or previous in waiting and previous not in files and _kind(state / previous) != "missing"
+        or not all(_private_file(state / rel) for rel in published)
+    ):
+        _bad_state("apply", "existing_store", "the files do not match the interrupted upgrade")
+    return seen[previous] if MANAGED in published else seen[MANAGED]
+
+
+def _decide(state, source, manifest):
+    """Return the choice, the path it keeps, the bytes previous/ must hold, and the bytes found."""
     if manifest is None:
-        return "install", None, None
-    prev_rel = "previous/" + MANAGED
-    recorded = manifest["files"][MANAGED]
-    prev_recorded = manifest["files"].get(prev_rel)
-    data = _read_file(state / MANAGED)
-    prev = _read_file(state / prev_rel)
-    if data is None:
-        return "keep", MANAGED, None
-    if _sha(data) != recorded:
-        if data == source and prev is not None and _sha(prev) == recorded:
-            return "finish", None, prev
-        return "keep", MANAGED, None
-    if prev_recorded is None:
-        intact = data == source or _kind(state / prev_rel) == "missing"
-    else:
-        intact = prev is not None and _sha(prev) == prev_recorded
-    if not intact and prev != data:
-        return "keep", prev_rel, None
-    if data != source:
-        return "upgrade", None, data
-    return ("same", None, None) if intact else ("finish", None, prev)
+        return "install", None, None, {}
+    previous = "previous/" + MANAGED
+    recorded = manifest["files"].get(previous)
+    seen = {rel: _read_file(state / rel) for rel in (previous, MANAGED)}
+    if "pending" in manifest:
+        return "resume", None, _resume(state, source, manifest, seen), seen
+    data, prev = seen[MANAGED], seen[previous]
+    if data is None or _sha(data) != manifest["files"][MANAGED]:
+        return "keep", MANAGED, None, seen
+    if recorded is not None and (prev is None or _sha(prev) != recorded):
+        return "keep", previous, None, seen
+    if data == source:
+        return "same", None, None, seen
+    if recorded is None and _kind(state / previous) != "missing":
+        return "keep", previous, None, seen
+    return "upgrade", None, data, seen
 
 
 def _acl():
@@ -552,17 +582,14 @@ def _windows_paths(state, manifest):
         yield "previous/" + MANAGED, state / "previous" / MANAGED, False
 
 
-def _atomic(path, data, sid, made, label):
-    if _kind(path.parent) != "dir" or _kind(path) == "symlink":
-        _bad_state("", "existing_store")
-    fresh = _kind(path) != "file"
-    stage = path.with_name(f"{path.name}.{uuid.uuid4().hex}.new")
+def _write_new(path, data):
+    """Create path, never replacing one that exists. Remove it again if writing fails."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(stage, flags, 0o600)
+    fd = os.open(path, flags, 0o600)
     try:
         try:
             view = memoryview(data)
@@ -574,6 +601,19 @@ def _atomic(path, data, sid, made, label):
             os.fsync(fd)
         finally:
             os.close(fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            path.unlink()
+        raise
+
+
+def _atomic(path, data, sid, made, label):
+    if _kind(path.parent) != "dir" or _kind(path) == "symlink":
+        _bad_state("", "existing_store")
+    fresh = _kind(path) != "file"
+    stage = path.with_name(f"{path.name}.{uuid.uuid4().hex}.new")
+    _write_new(stage, data)
+    try:
         if os.name == "nt":
             _tighten(stage, sid, directory=False)
         else:
@@ -660,12 +700,16 @@ def _apply(profile_path):
 def _install(profile):
     state, manifest = _check_state("apply", profile)
     source = _source()
-    choice, kept_rel, backup = _decide(state, source, manifest)
+    choice, kept_rel, backup, seen = _decide(state, source, manifest)
     if choice in ("same", "keep"):
         changes = []
         if os.name == "nt":
             sid = _sid()
+            previous = "previous/" + MANAGED
+            edited = seen[previous] is not None and _sha(seen[previous]) != manifest["files"].get(previous)
             for rel, path, directory in _windows_paths(state, manifest):
+                if rel == previous and edited:
+                    continue
                 kind = _kind(path)
                 if kind == "missing" and choice == "keep":
                     continue
@@ -684,38 +728,47 @@ def _install(profile):
     sid = _sid()
     made = []
     replaced = []
+    committed = []
     changes = []
+    manifest_path = _manifest_file(state)
     try:
         _mkdir(state, sid, made, "state_dir")
-        for rel in _dirs(project, backup is not None):
-            _mkdir(state.joinpath(*rel.split("/")), sid, made, rel)
         files = {MANAGED: _sha(source)}
-        writes = []
+        writes = [(MANAGED, source)]
         if backup is not None:
             files["previous/" + MANAGED] = _sha(backup)
+            writes.insert(0, ("previous/" + MANAGED, backup))
         if choice == "upgrade":
-            writes.append(("previous/" + MANAGED, backup))
-        if choice != "finish":
-            writes.append((MANAGED, source))
+            old = _read_file(manifest_path)
+            _atomic(manifest_path, _dump({**manifest, "pending": files}), sid, made, "manifest.json")
+            committed.append((manifest_path, old, "manifest.json"))
+        for rel in _dirs(project, backup is not None):
+            _mkdir(state.joinpath(*rel.split("/")), sid, made, rel)
         payload = _manifest(project, files, backup is not None, state)
         if not payload["privacy"]["restricted"]:
             _bad_state("apply", "existing_store", "could not verify private access")
-        writes.append(("manifest.json", _dump(payload)))
         for rel, data in writes:
             path = state / rel
             old = _read_file(path)
-            if choice == "upgrade" and rel == MANAGED and old != backup:
-                _bad_state("apply", "existing_store", "the managed file changed during apply")
+            if old != seen.get(rel):
+                _bad_state("apply", "existing_store", "a managed file changed during apply")
+            if old == data:
+                continue
             _atomic(path, data, sid, made, rel)
             if old is not None:
                 replaced.append((path, old, rel))
             changes.append(rel)
+        _atomic(manifest_path, _dump(payload), sid, made, "manifest.json")
+        changes.append("manifest.json")
     except Exception as exc:
         note = "could not restore "
         stuck = _restore(replaced, sid)
         if not stuck:
             note = "could not remove "
             stuck = _unmake(state, made)
+        if not stuck:
+            note = "could not restore "
+            stuck = _restore(committed, sid)
         left = _remaining(state)
         if not stuck and not left:
             raise
@@ -849,6 +902,11 @@ def _round_trip(state, body):
 
 def _doctor(profile_path, body_file):
     profile = _load_profile("doctor", profile_path)
+    with _exclusive("doctor", profile):
+        return _examine(profile, body_file)
+
+
+def _examine(profile, body_file):
     state, manifest = _check_state("doctor", profile)
     if body_file is None:
         body = BODY
@@ -873,7 +931,7 @@ def _doctor(profile_path, body_file):
             data = _read_file(path) if path is not None else None
             if data is None or _sha(data) != manifest["files"].get(rel):
                 mismatched.append(rel)
-        if not mismatched and not _exact(manifest, profile["project"]):
+        if not mismatched and ("pending" in manifest or not _exact(manifest, profile["project"])):
             mismatched.append("manifest.json")
     manifest_status = "ok" if manifest is not None and not mismatched else "fail"
     if os.name == "nt":
@@ -938,12 +996,43 @@ def _undo(profile_path):
         return _remove(profile)
 
 
+def _same_directory(path, info):
+    return _kind(path) == "dir" and os.path.samestat(path.lstat(), info)
+
+
+def _remove_last(state, info, manifest):
+    """Remove the manifest and state_dir. Return why not, with the manifest put back where possible."""
+    path = _manifest_file(state)
+    record = _read_file(path)
+    if not _same_directory(state, info) or _load_manifest(state) != manifest:
+        return "state_dir changed during undo"
+    path.unlink()
+    try:
+        state.rmdir()
+        return None
+    except OSError:
+        message = "state_dir could not be removed"
+    try:
+        if not _same_directory(state, info):
+            return message + " and is no longer the same directory, so manifest.json was not put back"
+        _write_new(path, record)
+    except OSError:
+        return message + " and manifest.json could not be put back"
+    if os.name == "nt":
+        with contextlib.suppress(OSError, Refuse):
+            _tighten(path, _sid(), directory=False)
+    return message + ", run undo again"
+
+
 def _remove(profile):
     state, manifest = _check_state("undo", profile)
     if _kind(state) == "missing":
         return _emit({"command": "undo", "kept": [], "removed": [], "status": "ok"}, 0)
+    info = state.lstat()
     if manifest is None:
         _bad_state("undo", "existing_store")
+    if "pending" in manifest:
+        _bad_state("undo", "existing_store", "an upgrade was interrupted, run apply again before undo")
     removed = []
     kept = []
     files = manifest["files"]
@@ -951,7 +1040,7 @@ def _remove(profile):
     extras = _extras(state, set(files), directories)
     for rel, digest in files.items():
         path = _safe(state, rel)
-        if path is None:
+        if path is None or not _same_directory(state, info):
             raise Refuse("undo", "invalid_invocation", "invalid invocation")
         data = _read_file(path)
         if data is None and _kind(path) == "missing":
@@ -967,22 +1056,18 @@ def _remove(profile):
         return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
     for rel in sorted(directories, key=len, reverse=True):
         path = _safe(state, rel)
-        if path is None or _kind(path) != "dir":
+        if path is None or _kind(path) != "dir" or not _same_directory(state, info):
             continue
         try:
             path.rmdir()
         except OSError:
             kept.append(rel)
-    if not kept:
-        manifest_path = _manifest_file(state)
-        if _kind(manifest_path) == "file":
-            manifest_path.unlink()
-            removed.append("manifest.json")
-        try:
-            state.rmdir()
-        except OSError:
-            kept.append(".")
-    return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
+    message = "a directory could not be removed, run undo again" if kept else _remove_last(state, info, manifest)
+    if message:
+        kept.append(".")
+        return _emit({"command": "undo", "kept": kept, "message": message, "removed": removed, "status": "fail"}, 1)
+    removed.append("manifest.json")
+    return _emit({"command": "undo", "kept": [], "removed": removed, "status": "ok"}, 0)
 
 
 def _parse(argv):
@@ -1027,6 +1112,7 @@ def _parse(argv):
 
 
 def main(argv=None):
+    sys.dont_write_bytecode = True
     argv = list(sys.argv[1:] if argv is None else argv)
     command = argv[0] if argv else ""
     try:

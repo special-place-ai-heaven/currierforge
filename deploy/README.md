@@ -25,11 +25,19 @@ Use a fully absolute `state_dir` with a drive letter on Windows. The installer c
 
 The installer refuses a UNC path, a Windows drive that is remote, unknown or missing, and a Linux path on a network or host-shared mount. A remote disk that presents itself as a local fixed disk, such as iSCSI or a network block device, is not detected.
 
-`apply` and `undo` run one at a time for each `state_dir`. A second command waits up to 30 seconds, then refuses. The lock writes no file and ends with the process. On Linux the installer locks the parent of `state_dir`, so your account must be able to read that parent.
+`apply`, `doctor` and `undo` run one at a time for each `state_dir`. `plan` takes no lock. A command waits about 30 seconds for its turn, then refuses without changing anything. That limit covers only the wait, not the running command. When several commands wait, the later ones can time out even though the installer is working normally. Run them again. The lock writes no file and ends with the process.
+
+On Linux the lock is on the parent of `state_dir`. Commands for other state directories under the same parent therefore wait for each other, and so does any other program that locks that directory. Your account must be able to read the parent. Choose a parent on a local disk that only accounts you trust can change, and do not move, replace or unmount it while a command runs. The lock does not protect against an account that swaps the parent.
 
 If a first apply is killed after it creates the directories and before it writes `manifest.json`, the installer then refuses that directory. When it holds nothing you need, remove the directory yourself and run apply again.
 
-An upgrade replaces the backup, then the core, then `manifest.json`. If a step fails, apply puts the earlier files back. If it cannot, it names the file it could not restore. If an upgrade is killed, or a file could not be restored, run `apply` again from the same clone version before you run `undo`. It finishes the upgrade when the files match the interrupted one exactly. Otherwise it treats them as your edits and keeps them. Only one earlier version is kept.
+An upgrade first records its old and new hashes as `pending` in `manifest.json`. It then replaces the backup, the core and finally `manifest.json`, which clears the record. If a step fails, apply puts the earlier files back. If it cannot, it names the file it could not restore or remove, and the record stays. Only one earlier version is kept.
+
+If an upgrade is killed, or the record stays after a failure, run `apply` again from the same clone version. Until then, `undo` refuses and `doctor` fails. Apply finishes the upgrade only when every file matches the record and the files it already replaced belong to you and are still private. Otherwise it refuses and leaves the files alone. If you put a file of your own at `previous/core/currierforge.py` in the meantime, move it out and run `apply` again.
+
+Without that record, the installer never treats a file as its own because the contents match. It keeps a copy you placed at `previous/core/currierforge.py`, or a tracked backup you changed, and does not upgrade until you move it or restore the original bytes. An upgrade killed by an earlier draft of this installer left no record, so its files are kept as your edits.
+
+One case cannot be told apart: during an interrupted upgrade, a private copy you place there with exactly the recorded bytes is taken for the installer's own backup.
 
 Each file is first written beside its target under a unique name ending in `.new`. Apply deletes only the ones it created. A killed apply can leave one behind. `undo` keeps and reports it, and you can delete it when no installer command is running.
 
@@ -44,3 +52,5 @@ The installer does not use `BUS_DIR` to choose where to write. It sets `BUS_DIR`
 A profile in this step has `runtime` `windows` or `linux`, `relay.mode` `none` and `memory.mode` `disabled`. `trust_anchor_ref` and every `[secrets]` value must be `env:NAME` or `file:PATH`. A file path cannot be blank. Those references are not opened and are not printed.
 
 `undo` deletes a managed file only when its bytes still match the manifest. It keeps and reports project data, edited files and unmanaged directories, even empty ones. It retains the manifest while those items remain, so you can run `undo` again. When nothing remains, it removes `state_dir`. If any directory cannot be read, `undo` refuses and removes nothing.
+
+If a directory cannot be removed, or a file appears there while `undo` runs, `undo` exits 1 with `status` `fail` and says why. It keeps `manifest.json`, or puts it back, so you can run `undo` again. It never writes over a `manifest.json` that someone else put there, and does not put its own back if `state_dir` was replaced. The message says when the manifest could not be put back. If `undo` is killed between removing the manifest and removing `state_dir`, an empty `state_dir` can remain. Remove it yourself or run `apply` again.
