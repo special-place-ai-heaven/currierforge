@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 14:37 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 14:38 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** R1 was reopened on 15 December for a Linux locking defect and verified again the same day after the fix. Three are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -13,7 +13,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
 | D1 | Merged, awaiting Debian 13 run · Build Lead | BYTES, C1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) accepted by PR Reviewer at `1ced31e2` after three rejected rounds and merged as `e82103a3`. Security read of the relay lookup accepted. 89 outbox and relay tests pass on Windows, Ubuntu and CI. Missing for verification: the Debian 13 container run by GROVE at `e82103a3`. Documented limits are in `docs/offline-outbox.md`. |
-| K0 | [Draft PR #14](https://github.com/special-place-ai-heaven/currierforge/pull/14) in review · Build Lead. Debian 13.8 container run by LINUS at `8527c4fb`: same account, wrong owner, store, load and second-account refusal pass; a real restart cannot be run there. Open: security read, real Windows reboot. Debian key protection is owner and mode only, accepted for the manual pilot and re-decided before P1 | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
+| K0 | Merged, partial: real Windows restart check pending · Build Lead | EXAMPLE | [PR #14](https://github.com/special-place-ai-heaven/currierforge/pull/14) accepted by PR Reviewer and Security Reviewer at `fa3efc8b`, merged as `344cd116`. Proven on Windows and in Debian 13 containers (CI and LINUS): the identity works for its own account, also after a new sign-in and a container stop and start, and a second account is refused. Missing for verification: `reboot_check.py verify` after a real restart of the Windows computer (step one stored 15 December 12:36 UTC). Debian key protection is owner and mode only, accepted for the manual pilot and re-decided before P1. |
 | LOCALSETUP | Partial · Build Lead | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
 ## Verified scope
@@ -36,7 +36,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | Requires | Acceptance outcome | Planned owner |
 |---|---|---|---|
-| A1 | C1, K0 | Device enrollment, recovery and routes. Decides what creates device keys, K0 proves storage and use only | Build Lead |
+| A1 | C1, K0 | Device enrollment, recovery and routes. Decides what creates device keys, K0 proves storage and use only. Carried from the K0 security read: enforce passphrases from `new_passphrase()` (L3) and keep the passphrase out of crash reports (I1) | Build Lead |
 | G-A | A1, PARENT, PRE-C3 | Server attributes delivery to the authenticated recipient | Build Lead, gate review with Security Reviewer |
 | J1 | A1, D1, G-A, G-B, G-C, R1 | One exact task after reconnect and retry | Build Lead |
 | J2 | J1 | Linked replies and receipts in both directions | Build Lead |
