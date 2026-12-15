@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 env:
-  STORE_TESTS: tests.deployment.test_relay
+  STORE_TESTS: tests.deployment.test_relay tests.deployment.test_outbox
 
 jobs:
   test-windows:
