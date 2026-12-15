@@ -1,0 +1,113 @@
+name: K0 account identity
+
+on:
+  push:
+    paths: ["tools/k0/**", "_relay_store*.py", ".github/workflows/k0.yml"]
+  pull_request:
+    paths: ["tools/k0/**", "_relay_store*.py", ".github/workflows/k0.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: openssl version
+      - name: Same account
+        run: python -B tools/k0/test_identity.py -v
+      - name: New process, then a second local account
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shared = 'C:\k0-shared'
+          New-Item -ItemType Directory -Path $shared | Out-Null
+          python -B tools/k0/test_identity.py provision "$shared\store" "$shared\certificate.pem"
+          if ($LASTEXITCODE -ne 0) { throw 'provision failed' }
+
+          $env:K0_PERSISTED_STORE = "$shared\store"
+          $env:K0_PERSISTED_CERTIFICATE = "$shared\certificate.pem"
+          python -B tools/k0/test_identity.py -v PersistedIdentity 2> "$shared\persisted.log"
+          $persisted = $LASTEXITCODE
+          Get-Content "$shared\persisted.log"
+          if ($persisted -ne 0 -or (Select-String -Path "$shared\persisted.log" -Pattern 'skipped' -Quiet)) {
+            throw 'the stored identity did not load in a new process'
+          }
+
+          # Let the second account read the code and the first account's store, so that only the protector refuses.
+          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          icacls $env:GITHUB_WORKSPACE /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
+          net user k0other $password /add | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'the second account was not created' }
+          $credential = [pscredential]::new('k0other', (ConvertTo-SecureString $password -AsPlainText -Force))
+          $process = Start-Process -FilePath (Get-Command python).Source `
+            -ArgumentList '-B', "`"$env:GITHUB_WORKSPACE\tools\k0\test_identity.py`"", '-v', 'OtherAccount' `
+            -Credential $credential -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
+            -Environment @{ K0_FOREIGN_STORE = "$shared\store" } `
+            -RedirectStandardOutput "$shared\other.out" -RedirectStandardError "$shared\other.log" -Wait -PassThru
+          Get-Content "$shared\other.out", "$shared\other.log"
+          if ($process.ExitCode -ne 0 -or (Select-String -Path "$shared\other.log" -Pattern 'skipped' -Quiet) -or
+              -not (Select-String -Path "$shared\other.log" -Pattern '^OK' -Quiet)) {
+            throw 'the second account check did not pass'
+          }
+      - name: Remove the second account
+        if: always()
+        shell: pwsh
+        run: net user k0other /delete; exit 0
+
+  debian-13:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Start Debian 13 with two accounts and one volume
+        shell: bash
+        run: |
+          docker volume create k0-store
+          docker run -d --name k0 -v k0-store:/shared -v "$PWD":/src:ro debian:13 sleep infinity
+          docker exec k0 sh -ec '
+            apt-get update -q
+            apt-get install -qy --no-install-recommends python3 openssl
+            useradd -m k0a
+            useradd -m k0b
+            install -d -o k0a -g k0a -m 0755 /shared/a
+            install -d -o k0a -g k0a -m 0700 /shared/a/tmp
+            install -d -o k0b -g k0b -m 0700 /shared/b
+            cat /etc/os-release
+            python3 --version
+            openssl version
+          '
+      - name: Same account
+        shell: bash
+        run: docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 python3 -B /src/tools/k0/test_identity.py -v
+      - name: Store, restart the container, load again
+        shell: bash
+        run: |
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp k0 \
+            python3 -B /src/tools/k0/test_identity.py provision /shared/a/store /shared/a/certificate.pem
+          docker stop k0
+          docker start k0
+          docker exec -u k0a -e TMPDIR=/shared/a/tmp \
+            -e K0_PERSISTED_STORE=/shared/a/store -e K0_PERSISTED_CERTIFICATE=/shared/a/certificate.pem \
+            k0 python3 -B /src/tools/k0/test_identity.py -v PersistedIdentity 2>&1 | tee persisted.log
+          ! grep -q skipped persisted.log
+      - name: Second account is refused
+        shell: bash
+        run: |
+          docker exec -u k0b -e TMPDIR=/shared/b -e K0_FOREIGN_STORE=/shared/a/store \
+            k0 python3 -B /src/tools/k0/test_identity.py -v OtherAccount 2>&1 | tee other.log
+          ! grep -q skipped other.log
+      - name: Stop Debian 13
+        if: always()
+        shell: bash
+        run: docker rm -f k0; docker volume rm k0-store; exit 0
