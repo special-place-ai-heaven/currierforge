@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:27 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:29 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -54,12 +54,14 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Source pushes and automated checks
 
-[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) is under fresh review. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts. Full coverage remains open because [skipped push workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs) can leave no automatic signal.
+[PR #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) passed independent review for separate event records. Final checks are pending. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts. Full coverage remains open because [skipped push workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs) can leave no automatic signal.
 
 <!-- ledger-sync:start -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
+
+- **2026-12-15 · 11:27 UTC · Limited acceptance for ledger automation.** PR Reviewer accepted `ae81d436` after checking 18 event orderings and retention. Only the latest 200 observations are retained. The association between pushes and CI remains unresolved. Live operation has not been verified.
 
 - **2026-12-15 · 11:26 UTC · D1 acceptance withdrawn.** PR Reviewer rejected `b6e230c6` after isolated Ubuntu WSL tests reproduced four risks. A surviving writer could close a held task, a relay could accept work after a hold, a store change could lose or misdirect a write, and a retry could duplicate a message. The previous acceptance is superseded. These follow-up tests have not run on Windows or native Debian. Corrections and fresh review are required.
 
