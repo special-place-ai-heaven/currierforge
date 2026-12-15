@@ -64,10 +64,12 @@ without BUS_DIR: on Windows LOCALAPPDATA/CurrierForge, or else
 <home>/AppData/Local/CurrierForge; on Linux an absolute
 XDG_STATE_HOME/currierforge, otherwise <home>/.local/state/currierforge. A
 relative XDG_STATE_HOME does not move it. Network refusal on Linux is a
-host-shared mount (9p and similar), which is also not ext4. A UNC prefix is
-refused on Windows. A remote drive letter is refused when the process can see
-one. tmpfs is not treated as a network path by these tests. These tests do not
-stat a UNC path.
+host-shared mount (9p and similar). The scratch directory has to be a local
+filesystem the installer accepts. A filesystem name is not a failure. When
+every candidate is one the installer refuses as network or host-shared, the
+test skips. A UNC prefix is refused on Windows. A remote drive letter is
+refused when the process can see one. tmpfs is not treated as a network path
+by these tests. These tests do not stat a UNC path.
 
 On Windows, after apply, a write grant on state_dir to Everyone (*S-1-1-0),
 Authenticated Users (*S-1-5-11), or Users (*S-1-5-32-545) makes
@@ -219,6 +221,79 @@ def remote_drive():
     return None
 
 
+def refused_as_network(path):
+    """True when the installer refuses path as network or host-shared."""
+    text = os.path.abspath(path)
+    if os.name == "nt":
+        if text.startswith("\\\\") or text.startswith("//"):
+            return True
+        drive, _rest = os.path.splitdrive(text)
+        if len(drive) != 2 or drive[1] != ":":
+            return True
+        import ctypes
+        from ctypes import wintypes
+
+        function = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+        function.argtypes = (wintypes.LPCWSTR,)
+        function.restype = wintypes.UINT
+        return function(drive + "\\") in (0, 1, 4)
+    if not sys.platform.startswith("linux"):
+        return False
+    if text.startswith("//"):
+        return True
+    table = Path("/proc/mounts")
+    if not table.is_file():
+        return True
+    best = None
+    for line in table.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        try:
+            mount = mount_unescape(parts[1])
+        except UnicodeError:
+            mount = parts[1]
+        if text == mount or text.startswith(mount.rstrip("/") + os.sep):
+            if best is None or len(mount) > len(best[0]):
+                best = (mount, parts[2])
+    return best is not None and best[1] in HOST_SHARED
+
+
+def scratch_root():
+    """A new directory on a local filesystem the installer accepts, or None."""
+    if sys.platform.startswith("linux"):
+        parents = []
+        for item in (Path("/var/tmp"), Path("/tmp"), Path(tempfile.gettempdir())):
+            if item not in parents:
+                parents.append(item)
+    elif os.name == "nt":
+        parents = [None]
+        windir = os.environ.get("SystemRoot")
+        if windir:
+            parents.append(Path(windir) / "Temp")
+    else:
+        parents = [None]
+    for parent in parents:
+        if parent is not None:
+            try:
+                parent.mkdir(exist_ok=True)
+            except OSError:
+                continue
+            if refused_as_network(parent):
+                continue
+        try:
+            root = Path(tempfile.mkdtemp(
+                prefix="cf-inst-", dir=None if parent is None else parent
+            ))
+        except OSError:
+            continue
+        if refused_as_network(root):
+            shutil.rmtree(root, ignore_errors=True)
+            continue
+        return root
+    return None
+
+
 def fingerprint(root, skip=()):
     found = {}
     if not root.exists():
@@ -242,11 +317,8 @@ def leaks(text, forbidden, allowed):
 
 
 class Case:
-    def __init__(self):
-        parent = Path("/var/tmp") if sys.platform.startswith("linux") else None
-        if parent is not None:
-            parent.mkdir(exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="cf-inst-", dir=parent))
+    def __init__(self, root):
+        self.root = Path(root)
         self.bus = self.root / "bus-sentinel"
         self.home = self.root / "home"
         self.local = self.root / "local"
@@ -296,11 +368,27 @@ class Case:
 class InstallerTests(unittest.TestCase):
     def begin(self):
         self.require_setup()
-        case = Case()
+        root = scratch_root()
+        if root is None:
+            if sys.platform.startswith("linux") and not Path("/proc/mounts").is_file():
+                self.skipTest(
+                    "mount table is missing, so the installer treats every path as host-shared"
+                )
+            self.skipTest("no local filesystem the installer accepts")
+        case = Case(root)
         self.addCleanup(case.cleanup)
-        if sys.platform.startswith("linux"):
-            self.assertEqual(fs_magic(case.root), 0xEF53, "installer scratch is not ext4")
         return case
+
+    def expect_ok(self, payload):
+        self.assertEqual(
+            payload.get("status"),
+            "ok",
+            "error={0} reason={1} message={2}".format(
+                payload.get("error"),
+                payload.get("reason"),
+                payload.get("message"),
+            ),
+        )
 
     def require_setup(self, clone=None):
         clone = ROOT if clone is None else Path(clone)
@@ -386,7 +474,7 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(payload["command"], command)
         payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
         self.assertEqual(payload["command"], "plan")
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertFalse(state.exists())
 
     def test_doctor_paired_is_not_available(self):
@@ -473,7 +561,7 @@ class InstallerTests(unittest.TestCase):
                 },
             ),
         )
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertNotIn(HIDDEN_VALUE, stdout + stderr)
         self.assertFalse(missing.exists())
         self.assertFalse(state.exists())
@@ -528,6 +616,7 @@ class InstallerTests(unittest.TestCase):
         before = fingerprint(case.root)
         payload, stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
         self.assertEqual(payload["command"], "plan")
+        self.expect_ok(payload)
         self.assertEqual(payload["actions"], ACTIONS)
         free = payload["storage"]["free_bytes"]
         self.assertIs(type(free), int)
@@ -630,7 +719,7 @@ class InstallerTests(unittest.TestCase):
         sibling = case.local / "OtherApp" if os.name == "nt" else case.xdg / "other"
         path = self.profile(case, sibling)
         payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertFalse(sibling.exists())
         if os.name == "nt":
             implied = case.home / "AppData" / "Local" / "CurrierForge"
@@ -685,6 +774,7 @@ class InstallerTests(unittest.TestCase):
         before = fingerprint(case.root)
         payload, stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
         self.assertEqual(payload["command"], "apply")
+        self.expect_ok(payload)
         self.assertIs(payload["changed"], True)
         self.assertTrue(payload["changes"])
         self.assert_install(case, state, path, stdout)
@@ -734,9 +824,11 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         before = fingerprint(state)
         payload, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(payload)
         self.assertIs(payload["changed"], False)
         self.assertEqual(payload["changes"], [])
         self.assertEqual(fingerprint(state), before)
@@ -745,7 +837,8 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         managed = state / "core" / "currierforge.py"
         self.assertTrue(managed.is_file(), MANAGED + " was not installed")
         original = managed.read_bytes()
@@ -753,7 +846,7 @@ class InstallerTests(unittest.TestCase):
         managed.write_bytes(edited)
         before = fingerprint(state)
         payload, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertIs(payload["changed"], False)
         self.assertEqual(payload["changes"], [])
         self.assertIn(MANAGED, payload["kept"])
@@ -779,7 +872,8 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         clone = case.root / "clone"
         clone.mkdir()
         shutil.copytree(ROOT / "deploy", clone / "deploy")
@@ -790,7 +884,7 @@ class InstallerTests(unittest.TestCase):
         payload, _stdout, _stderr = self.parsed(
             case, case.run(["apply", "--profile", str(path)], clone=clone)
         )
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         previous = state / "previous" / "core" / "currierforge.py"
         self.assertEqual(previous.read_bytes(), old)
         self.assertEqual((state / "core" / "currierforge.py").read_bytes(), updated)
@@ -802,16 +896,28 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         sentinel = state / "projects" / "DEMO" / "store" / "KEEP"
         sentinel.write_bytes(b"project-store-sentinel\n")
         before = fingerprint(state)
         proc = case.run(["doctor", "--profile", str(path), "--local"])
         payload, stdout, stderr = self.parsed(case, proc)
         self.assertEqual(payload["command"], "doctor")
+        if payload.get("status") == "invalid" or "checks" not in payload:
+            self.expect_ok(payload)
         checks = payload["checks"]
         for name in ("python", "sqlite", "storage", "manifest", "privacy", "round_trip"):
-            self.assertEqual(checks[name]["status"], "ok", name)
+            self.assertEqual(
+                checks[name]["status"],
+                "ok",
+                "{0} error={1} reason={2} message={3}".format(
+                    name,
+                    checks[name].get("error"),
+                    checks[name].get("reason"),
+                    checks[name].get("message"),
+                ),
+            )
         version = tuple(int(part) for part in checks["python"]["version"].split(".")[:3])
         self.assertGreaterEqual(version, (3, 11, 0))
         self.assertEqual(checks["sqlite"]["version"], sqlite3.sqlite_version)
@@ -834,8 +940,10 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         unused = case.root / "unused"
         path = self.profile(case, unused)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        self.expect_ok(payload)
         self.assertEqual(payload["command"], "undo")
         self.assertEqual(payload["kept"], [])
         self.assertTrue(payload["removed"])
@@ -844,7 +952,8 @@ class InstallerTests(unittest.TestCase):
         kept_state = case.root / "kept"
         kept_profile = case.root / "kept.toml"
         write_profile(kept_profile, {"state_dir": str(kept_state)})
-        self.parsed(case, case.run(["apply", "--profile", str(kept_profile)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(kept_profile)]))
+        self.expect_ok(first)
         store = kept_state / "projects" / "DEMO" / "store" / "currierforge.sqlite3"
         store.write_bytes(b"project-data\n")
         note = kept_state / "notes" / "user.txt"
@@ -854,7 +963,7 @@ class InstallerTests(unittest.TestCase):
         managed_bytes = managed.read_bytes() + b"\n# keep me\n"
         managed.write_bytes(managed_bytes)
         payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(kept_profile)]))
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         for rel in ("projects/DEMO/store/currierforge.sqlite3", "notes/user.txt", MANAGED):
             self.assertIn(rel, payload["kept"])
             self.assertNotIn(rel, payload["removed"])
@@ -863,18 +972,20 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(managed.read_bytes(), managed_bytes)
         again = fingerprint(kept_state)
         payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(kept_profile)]))
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertEqual(fingerprint(kept_state), again)
 
     def test_undo_twice_is_safe(self):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
-        self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
+        undone, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        self.expect_ok(undone)
         self.assertFalse(state.exists())
         payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(path)]))
-        self.assertEqual(payload["status"], "ok")
+        self.expect_ok(payload)
         self.assertEqual(payload["removed"], [])
         self.assertEqual(payload["kept"], [])
         self.assertFalse(state.exists())
@@ -888,10 +999,13 @@ class InstallerTests(unittest.TestCase):
         body.write_bytes(BODY)
         path = base / "pro file.toml"
         write_profile(path, {"state_dir": str(state)})
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        first, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(first)
         self.assertTrue((state / "core" / "currierforge.py").is_file())
         proc = case.run(["doctor", "--profile", str(path), "--local", "--body-file", str(body)])
         payload, stdout, stderr = self.parsed(case, proc)
+        if payload.get("status") == "invalid" or "checks" not in payload:
+            self.expect_ok(payload)
         self.assertIs(payload["checks"]["round_trip"]["raw_match"], True)
         self.assertNotIn(BODY, proc.stdout + proc.stderr)
         self.assertNotIn(BODY.decode("utf-8"), stdout + stderr)
@@ -901,10 +1015,12 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        planned, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        self.expect_ok(planned)
         self.assertEqual(list(case.bus.iterdir()), [])
         self.assertFalse(state.exists())
-        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        applied, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(applied)
         self.assertEqual(list(case.bus.iterdir()), [])
         self.assertTrue((state / "manifest.json").is_file())
         implied = case.local / "CurrierForge" if os.name == "nt" else case.xdg / "currierforge"
@@ -914,12 +1030,15 @@ class InstallerTests(unittest.TestCase):
         case = self.begin()
         state = case.root / "state"
         path = self.profile(case, state)
-        _payload, stdout, stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        applied, stdout, stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.expect_ok(applied)
         forbidden = [ROOT, case.bus, case.home, case.local, case.xdg, path]
         self.assert_closed(stdout + stderr, state, forbidden)
-        _payload, stdout, stderr = self.parsed(
+        checked, stdout, stderr = self.parsed(
             case, case.run(["doctor", "--profile", str(path), "--local"])
         )
+        if checked.get("status") != "ok":
+            self.expect_ok(checked)
         self.assert_closed(stdout + stderr, state, forbidden)
 
     def test_windows_write_grant_by_sid_fails_doctor_privacy(self):
@@ -935,7 +1054,8 @@ class InstallerTests(unittest.TestCase):
                 case = self.begin()
                 state = case.root / "state"
                 path = self.profile(case, state)
-                self.parsed(case, case.run(["apply", "--profile", str(path)]))
+                applied, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+                self.expect_ok(applied)
                 grant = subprocess.run(
                     ["icacls", str(state), "/grant", sid + ":(W)"],
                     capture_output=True,
