@@ -20,6 +20,7 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 - **Files.** Use absolute paths. `outbox_file` needs its own private directory, under the same storage rules as the [local relay](offline-contract.md#local-sqlite-relay). `store` is an existing private core directory. On Linux its mode must be `0700`. On Windows the outbox does not check the access list of `store`.
 - **One outbox per actor.** Give each actor its own outbox file, even when several actors use one device or one core store.
 - **After a restart.** Reopen with the same values. Send everything in `pending()` again with the same bytes, then finish everything in `unfinished()`. Repeating a completed call returns the same position or local ID.
+- **With the local relay.** The [local relay](offline-contract.md#local-sqlite-relay) keeps its own record of what was applied. After `box.apply(event_id)` succeeds, call `session.apply(scope=..., position=...)` for the same delivery before you submit a reply or receipt to it. Otherwise the relay answers `gap`. Do the same after a restart, because the program can stop between the two calls. Repeating either one is safe.
 
 ## Errors
 
@@ -37,6 +38,10 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 
 Every call first checks the profile, both files and all retained history. Saved events are numbered without gaps in each direction, and the highest number is stored separately. If any saved event is missing, the last one included, every call returns `reconcile` and no number is used again.
 
+**One damaged record stops everything.** If proof of finished work is altered or lost, every call fails, also for unrelated events. The code is `conflict` when the proof was altered and `reconcile` when it is missing. The outbox does not skip the damaged record or work around it, because it cannot tell what else was lost. Stop, keep both files and investigate.
+
+**Moved or replaced files.** The outbox checks that both paths still name the files it opened: when a transaction starts, before it commits, and during each core write. If one was renamed or replaced, the call returns `reconcile`.
+
 **Several processes.** While the core writes a message or receipt, the outbox file stays locked. The holds are checked again under that lock, so a hold saved before the write stops it. Another call waits about 10 seconds for the lock, then returns `unavailable`. Try it again.
 
 **Holds.** An event goes on hold when its evidence contradicts itself. Examples are other bytes for a known event ID, or a second event ID for a known inbound message or receipt. The saved bytes are never replaced. An unfinished reply or receipt also stops while the message it refers to is on hold. Nothing later in the same direction passes either kind of stop: `pending()` ends before it, and direct calls to `accept()`, `materialize()` and `apply()` return `conflict`. New events can still be saved behind it. Work that already finished keeps its local ID. There is no call that releases a hold.
@@ -52,12 +57,16 @@ Calling `enqueue()` with changed bytes under a used request key is refused with 
 
 ## Limits
 
+- **Writes run in your process.** Posts and receipts use the core's own `cli()` and `add_event()` functions in the client's process, through a connection to the existing core file. If the client is killed, its write ends too, and SQLite rolls back what was not committed. If it is killed after the commit, a retry finds the local ID. Only the first setup and the exact comparison of a message still start the core as a separate process. Neither adds a message.
+- **Depends on core functions.** A change to `cli()`, `add_event()` or how they begin a transaction needs a review here, not only a new core schema.
+- **Sending and holds (open).** `pending()` is a snapshot. If an event is put on hold after that, your code can still send a later one, and the relay can accept it. `accept()` then refuses it. After a restart, neither `pending()` nor `unfinished()` lists it. Until this is solved, do not use more than one client per outbox, and keep the event IDs that the relay returns.
+- **Swapped during a write.** Once the core's write lock is held, and before anything changes, the outbox checks both files, the core version and any earlier copy again. It checks the files after each further step. A file that replaces the core after that point does not receive the write, because the connection stays on the original. The original can then hold a message that is not mapped, and the call returns `reconcile`.
 - **No automatic restore.** A copied or restored outbox file or core store normally returns `reconcile`. Do not work around this. Resuming needs independent and continuous records since the snapshot, a certain clock, intact originals and a snapshot at most 30 days old. This library cannot check those conditions and has no restore call.
 - **Rollback in place.** If both files keep their identity and are rolled back together to a consistent earlier state, the library cannot tell. The same applies if the core loses a post and its request key before the local ID was recorded, and no later history shows the loss. A retry then creates a new local ID.
 - **Altered orphan.** If the core commits a post, its request key is lost and its text also changes before the ID is recorded, a retry does not recognize the old copy.
 - **Same text twice.** Two saved events with identical text are kept apart by their request keys, in any retry order. After an interrupted attempt, an identical local post by the same sender that belongs to no saved event looks like a lost key. Every call then returns `reconcile`. This can also happen when another actor's outbox shares the core store and posts that text first.
-- **Outbox version.** This is outbox format 2. Files from the earlier draft, format 1, have no stored highest number, so a missing event could not be detected. They are refused with `reconcile`. There is no conversion, because it would have to assume that nothing was lost. Keep the old file for investigation and do not replace it with a new one while it holds unfinished work.
-- **Core schema.** The outbox reads the core database directly and read-only to check keys and receipt IDs. All writes use the core's commands. A new core schema needs a review here first.
+- **Outbox version.** This is outbox format 3. Earlier drafts are refused with `reconcile`. Format 1 has no stored highest number, so a missing event could not be detected. Format 2 does not say whether a local copy already existed before an interrupted attempt. There is no conversion, because it would have to assume that nothing was lost. Keep the old file for investigation and do not replace it with a new one while it holds unfinished work.
+- **Core schema.** The outbox reads the core database directly and read-only to check keys and receipt IDs. All writes use the core's own writer. A new core schema needs a review here first.
 - **Not included.** Page validation, position confirmation, the 30-day replay window, retries with delay and notifications belong to later work. Record every event on a page before confirming any of it.
 - **Cost.** Each call rereads all retained history, so long histories make it slower.
 - **Interrupted setup.** If the first open is killed, the outbox file can be incomplete and later opens return `reconcile`. Remove that file only if no call on it ever succeeded.

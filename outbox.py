@@ -13,19 +13,20 @@ import sys
 import tempfile
 
 from _relay_store import prepare_store
-from currierforge import APP_ID, STORE_NAME, render_event
-from relay import RelayError, _identity, _label, _payload, _text, _wire
+import currierforge
+from currierforge import APP_ID, BUSY_TIMEOUT_SECONDS, STORE_NAME, BusError, add_event, cli, render_event
+from relay import RelayError, _identity, _label, _payload, _position, _text, _wire
 
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _CORE_SCHEMA = 3
-_CORE = Path(__file__).resolve().with_name("currierforge.py")
+_CORE = Path(currierforge.__file__).resolve()
 _CORE_SECONDS = 60
 _ARGV_UNITS = 8192
 _CREATE_NO_WINDOW = 0x08000000
 _CHILD_KEEPS = {"LD_LIBRARY_PATH", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"}
 _ACTIONS = {"seen": "seen", "ack": "ACK", "done": "DONE"}
-_MESSAGE_ID = re.compile(rb"MSG-\S+\n")
+_MESSAGE_ID = re.compile(r"MSG-\S+")
 
 _SCHEMA = (
     """CREATE TABLE outbox_meta (
@@ -38,13 +39,13 @@ _SCHEMA = (
     """CREATE TABLE outgoing (
         position INTEGER PRIMARY KEY, kind TEXT NOT NULL, identity_key TEXT NOT NULL,
         payload BLOB NOT NULL, digest TEXT NOT NULL, source_id TEXT UNIQUE, event_id TEXT UNIQUE,
-        attempted_after INTEGER, applied INTEGER NOT NULL DEFAULT 0, held TEXT,
+        attempted_after INTEGER, observed_id TEXT, applied INTEGER NOT NULL DEFAULT 0, held TEXT,
         UNIQUE (kind, identity_key)
     )""",
     """CREATE TABLE incoming (
         position INTEGER PRIMARY KEY, kind TEXT NOT NULL, identity_key TEXT NOT NULL,
         payload BLOB NOT NULL, digest TEXT NOT NULL, event_id TEXT NOT NULL UNIQUE,
-        attempted_after INTEGER, applied INTEGER NOT NULL DEFAULT 0, held TEXT,
+        attempted_after INTEGER, observed_id TEXT, applied INTEGER NOT NULL DEFAULT 0, held TEXT,
         UNIQUE (kind, identity_key)
     )""",
     """CREATE TABLE mappings (
@@ -107,6 +108,38 @@ def _matches(row, expected):
     return all(row[column] == value for column, value in expected.items())
 
 
+def _content(expected):
+    return sha256(_wire(expected)).hexdigest()
+
+
+def _file_id(path):
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise OutboxError("reconcile") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise OutboxError("reconcile")
+    return info.st_dev, info.st_ino
+
+
+class _CoreWriter(sqlite3.Connection):
+    """Connection for the core's own writer. A guard runs after each statement inside its transaction."""
+
+    guard = None
+
+    def execute(self, sql, parameters=()):
+        entering = not self.in_transaction
+        cursor = super().execute(sql, parameters)
+        if self.in_transaction:
+            self.guard(entering)
+        return cursor
+
+
+def _legacy_store(root):
+    return ((root / ".lock").exists() or (root / "queue").is_dir() and (root / "archive").is_dir()
+            or any(root.glob("BUS-[0-9]*.md")) or any((root / "archive").glob("BUS-[0-9]*.md")))
+
+
 def _receipts(core, expected):
     return core.execute(
         "SELECT * FROM events WHERE parent = ? AND operation = ? AND sender = ? ORDER BY sequence",
@@ -130,6 +163,7 @@ class Outbox:
         self._profile = _wire(dict(relay_id=relay_id, project=project, device=device, actor=actor))
         self._store = self._store_directory(store)
         self._core_file = self._store / STORE_NAME
+        self._path = path
         self._home = Path(path).parent
         self._handles = ExitStack()
         try:
@@ -160,12 +194,15 @@ class Outbox:
         return Path(os.path.realpath(store))
 
     def _open(self, path):
-        if not os.path.lexists(path):
-            if not os.path.lexists(self._core_file):
-                self._run(["archive"])
-            with self._snapshot():
+        first = not os.path.lexists(path)
+        if first and not os.path.lexists(self._core_file):
+            self._run(["archive"])
+        self._core_id = _file_id(self._core_file)
+        if first:
+            with self._core():
                 pass
         created = prepare_store(path, _SCHEMA_VERSION, self._handles)
+        self._outbox_id = _file_id(path)
         self._db = sqlite3.connect(path, isolation_level=None, timeout=10)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -175,20 +212,20 @@ class Outbox:
         if self._db.execute(mode).fetchone()[0] != "wal":
             raise OutboxError("reconcile")
         store = os.path.normcase(str(self._store))
-        outbox_file = str(os.lstat(path).st_ino)
+        files = tuple(str(file_id[1]) for file_id in (self._core_id, self._outbox_id))
         with self._transaction():
             if created:
                 for statement in _SCHEMA:
                     self._db.execute(statement)
                 self._db.execute("""INSERT INTO outbox_meta (singleton, profile, store, store_file, outbox_file,
                                     cursor_sequence) VALUES (1, ?, ?, ?, ?, 0)""",
-                                 (self._profile, store, self._core_identity(), outbox_file))
+                                 (self._profile, store, *files))
                 self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             else:
                 meta = self._meta()
                 if (meta["profile"], meta["store"]) != (self._profile, store):
                     raise OutboxError("conflict")
-                if meta["outbox_file"] != outbox_file:
+                if (meta["store_file"], meta["outbox_file"]) != files:
                     raise OutboxError("reconcile")
             with self._core():
                 pass
@@ -218,7 +255,9 @@ class Outbox:
             raise OutboxError("invalid")
         try:
             self._db.execute("BEGIN IMMEDIATE")
+            self._require_files()
             yield
+            self._require_files()
             self._db.commit()
         except BaseException as error:
             if self._db.in_transaction:
@@ -233,43 +272,83 @@ class Outbox:
             raise OutboxError("reconcile")
         return meta
 
-    def _core_identity(self):
-        try:
-            info = os.lstat(self._core_file)
-        except OSError:
-            raise OutboxError("reconcile") from None
-        if not stat.S_ISREG(info.st_mode) or not info.st_size:
+    def _require_files(self):
+        """Refuse once either path no longer names the file that was opened."""
+        if (_file_id(self._core_file), _file_id(self._path)) != (self._core_id, self._outbox_id):
             raise OutboxError("reconcile")
-        return str(info.st_ino)
 
     @contextmanager
     def _core(self):
         """Open a read-only snapshot of the core store that this outbox is bound to."""
-        if self._core_identity() != self._meta()["store_file"]:
+        if _file_id(self._core_file) != self._core_id:
             raise OutboxError("reconcile")
-        with self._snapshot() as core:
-            yield core
-
-    @contextmanager
-    def _snapshot(self):
-        self._core_identity()
         if os.path.lexists(f"{self._core_file}-journal"):
-            # A killed core can leave a journal that only a writer may roll back.
-            self._run(["archive"])
+            # A killed writer can leave a journal that only a writable connection may roll back.
+            with self._writable() as core:
+                core.execute("PRAGMA user_version").fetchone()
         uri = self._core_file.as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=2)) as core:
             core.row_factory = sqlite3.Row
             core.execute("BEGIN")
-            if core.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
-                raise OutboxError("reconcile")
-            if core.execute("PRAGMA user_version").fetchone()[0] != _CORE_SCHEMA:
-                raise OutboxError("incompatible")
+            self._check_core(core)
             yield core
 
-    def _run(self, arguments):
+    def _check_core(self, core):
+        if core.execute("PRAGMA application_id").fetchone()[0] != APP_ID:
+            raise OutboxError("reconcile")
+        if core.execute("PRAGMA user_version").fetchone()[0] != _CORE_SCHEMA:
+            raise OutboxError("incompatible")
+        if _file_id(self._core_file) != self._core_id:
+            raise OutboxError("reconcile")
+
+    @contextmanager
+    def _writable(self):
+        """Open the existing core store with the same settings as the core."""
+        if _legacy_store(self._store):
+            raise OutboxError("unavailable")
+        if _file_id(self._core_file) != self._core_id:
+            raise OutboxError("reconcile")
+        uri = self._core_file.as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS,
+                                     factory=_CoreWriter)) as core:
+            core.row_factory = sqlite3.Row
+            if core.execute("PRAGMA journal_mode").fetchone()[0] != "delete":
+                raise OutboxError("unavailable")
+            core.execute("PRAGMA synchronous = FULL")
+            core.execute("PRAGMA foreign_keys = ON")
+            yield core
+
+    def _write(self, arguments, evidence):
+        """Run the core's own writer in this process, so that the write cannot outlive it."""
+        self._argv(arguments)
+        try:
+            parsed = cli().parse_args(arguments)
+        except SystemExit:
+            raise OutboxError("unavailable") from None
+        try:
+            with self._writable() as core:
+                def guard(entering):
+                    self._require_files()
+                    if entering:
+                        self._check_core(core)
+                        evidence(core)
+
+                core.guard = guard
+                result = add_event(core, parsed, None)
+        except (BusError, OSError, UnicodeError, sqlite3.Error):
+            raise OutboxError("unavailable") from None
+        self._require_files()
+        return result
+
+    @staticmethod
+    def _argv(arguments):
         argv = [sys.executable, "-I", "-B", "-X", "utf8", str(_CORE), *arguments]
         if len(subprocess.list2cmdline(argv).encode("utf-16-le")) // 2 + 1 > _ARGV_UNITS:
             raise OutboxError("incompatible")
+        return argv
+
+    def _run(self, arguments):
+        argv = self._argv(arguments)
         store = str(self._store)
         env = {key: value for key, value in os.environ.items() if key.upper() in _CHILD_KEEPS}
         env.update(dict.fromkeys(("BUS_DIR", "HOME", "USERPROFILE", "TEMP", "TMP", "TMPDIR"), store))
@@ -391,6 +470,7 @@ class Outbox:
                 (meta["cursor_sequence"], meta["cursor_id"])).fetchone() is None:
             raise OutboxError("reconcile")
         applied = 0
+        intents = self._intents()
         for table, direction in (("outgoing", "out"), ("incoming", "in")):
             last = meta[f"{table}_last"]
             positions = self._db.execute(f"SELECT COUNT(*), MIN(position), MAX(position) FROM {table}").fetchone()
@@ -399,7 +479,7 @@ class Outbox:
             for item in self._db.execute(f"SELECT * FROM {table} ORDER BY position"):
                 applied += item["applied"]
                 try:
-                    self._verify_item(core, item, direction)
+                    self._verify_item(core, item, direction, intents)
                 except OutboxError as error:
                     if error.code in ("gap", "reconcile"):
                         raise OutboxError("reconcile") from None
@@ -407,7 +487,20 @@ class Outbox:
         if self._db.execute("SELECT COUNT(*) FROM mappings").fetchone()[0] != applied:
             raise OutboxError("reconcile")
 
-    def _verify_item(self, core, item, direction):
+    def _intents(self):
+        """Index the content of every saved, unmapped message by its request key."""
+        intents = {}
+        for table, direction in (("outgoing", "out"), ("incoming", "in")):
+            for item in self._db.execute(
+                    f"SELECT * FROM {table} WHERE kind = 'message' AND applied = 0 AND event_id IS NOT NULL"):
+                # The main verification reports a damaged item. Here it only proves nothing.
+                with suppress(OutboxError):
+                    payload = self._intact(item)
+                    parent = self._parent("message", payload, direction)[1]
+                    intents[self._request_key(item["event_id"])] = _content(_local_row("message", payload, parent))
+        return intents
+
+    def _verify_item(self, core, item, direction, intents):
         payload = self._intact(item)
         mapping = self._row("mappings", "event_id", item["event_id"])
         if item["applied"]:
@@ -423,7 +516,7 @@ class Outbox:
             if captured:
                 self._check_local(core, None, item["source_id"], expected)
             else:
-                self._check_existing(core, item, expected)
+                self._check_existing(core, item, expected, intents)
 
     def _verify_mapping(self, core, item, payload, mapping, direction):
         parent_id, parent = self._parent(item["kind"], payload, direction)
@@ -487,7 +580,7 @@ class Outbox:
 
     def accept(self, position, event_id):
         """Record the event ID that the relay assigned to this position."""
-        if type(position) is not int or not _text(event_id):
+        if not _position(position, 1) or not _text(event_id):
             raise OutboxError("invalid")
         with self._session("outgoing", "position", position):
             item = self._row("outgoing", "position", position)
@@ -511,7 +604,7 @@ class Outbox:
 
     def materialize(self, position):
         """Create or recover the sender's local copy of an accepted event."""
-        if type(position) is not int:
+        if not _position(position, 1):
             raise OutboxError("invalid")
         return self._effect("outgoing", "out", "position", position)
 
@@ -564,10 +657,11 @@ class Outbox:
                 payload = self._intact(item)
                 parent_id, parent = self._parent(item["kind"], payload, direction)
                 expected = _local_row(item["kind"], payload, parent)
+                observed = item["observed_id"]
                 if item["attempted_after"] is None:
-                    self._check_existing(core, item, expected)
-                    self._db.execute(f"UPDATE {table} SET attempted_after = ? WHERE event_id = ?",
-                                     (self._last(core), event_id))
+                    observed = self._check_existing(core, item, expected, {})
+                    self._db.execute(f"UPDATE {table} SET attempted_after = ?, observed_id = ? WHERE event_id = ?",
+                                     (self._last(core), observed, event_id))
             self._boundary("attempting")
             message = item["kind"] == "message"
             with self._transaction():
@@ -577,12 +671,20 @@ class Outbox:
                     self._require_open(table, direction, item["position"])
                     if self._parent(item["kind"], payload, direction) != (parent_id, parent):
                         raise OutboxError("reconcile")
-                local_id = self._post(event_id, payload, expected) if message else self._acknowledge(expected)
+                    attempt = self._row(table, "event_id", event_id)
+
+                def evidence(core):
+                    self._check_existing(core, attempt, expected, self._intents())
+
+                local_id = (self._post(event_id, payload, expected, evidence) if message
+                            else self._acknowledge(expected, evidence))
             self._boundary("core_committed")
             if message:
                 self._check_frame(local_id, payload, expected)
             else:
                 local_id = self._receipt_id(expected)
+            if observed not in (None, local_id):
+                raise _Contradiction()
             with self._transaction(), self._core() as core:
                 self._check_local(core, event_id, local_id, expected)
             self._boundary("checked")
@@ -600,16 +702,19 @@ class Outbox:
     def _last(core):
         return core.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
 
-    def _check_existing(self, core, item, expected):
-        """Refuse a replay whose earlier local effect was altered or lost."""
+    def _check_existing(self, core, item, expected, intents):
+        """Refuse altered or lost evidence of an earlier attempt. Return the local ID that already exists."""
         attempted_after = item["attempted_after"]
         if attempted_after is not None and self._last(core) < attempted_after:
             raise OutboxError("reconcile")
+        if item["observed_id"] is not None:
+            self._check_local(core, item["event_id"], item["observed_id"], expected)
+            return item["observed_id"]
         if expected["operation"] != "post":
             rows = _receipts(core, expected)
             if len(rows) > 1 or rows and not _matches(rows[0], expected):
                 raise _Contradiction()
-            return
+            return rows[0]["message_id"] if rows else None
         local_id = self._keyed(core, item["event_id"], expected["sender"])
         if local_id is not None:
             self._check_local(core, item["event_id"], local_id, expected)
@@ -618,49 +723,49 @@ class Outbox:
             for row in core.execute("SELECT * FROM events WHERE sequence > ? AND operation = 'post' AND sender = ?",
                                     (attempted_after, expected["sender"])):
                 if (_matches(row, expected) and self._row("mappings", "local_id", row["message_id"]) is None
-                        and not self._other_intent(core, row)):
+                        and not self._other_intent(core, row, expected, intents)):
                     raise OutboxError("reconcile")
+        return local_id
 
-    def _other_intent(self, core, row):
+    @staticmethod
+    def _other_intent(core, row, expected, intents):
         """True when this unmapped row is keyed to another saved event with the same local content."""
         keys = core.execute("SELECT request_id FROM post_requests WHERE sender = ? AND message_id = ?",
                             (row["sender"], row["message_id"])).fetchall()
-        if len(keys) != 1:
-            return False
-        for table, direction in (("outgoing", "out"), ("incoming", "in")):
-            for other in self._db.execute(
-                    f"SELECT * FROM {table} WHERE kind = 'message' AND applied = 0 AND event_id IS NOT NULL"):
-                if self._request_key(other["event_id"]) == keys[0]["request_id"]:
-                    payload = self._intact(other)
-                    return _matches(row, _local_row("message", payload, self._parent("message", payload, direction)[1]))
-        return False
+        return len(keys) == 1 and intents.get(keys[0]["request_id"]) == _content(expected)
 
-    def _post(self, event_id, payload, expected):
-        handle, name = tempfile.mkstemp(prefix="body-", dir=self._home)
+    def _post(self, event_id, payload, expected, evidence):
         try:
-            with open(handle, "wb") as stream:
-                stream.write(base64.b64decode(payload["body_b64"]))
-            output = self._run([
+            handle, name = tempfile.mkstemp(prefix="body-", dir=self._home)
+        except OSError:
+            raise OutboxError("unavailable") from None
+        try:
+            try:
+                with open(handle, "wb") as stream:
+                    stream.write(base64.b64decode(payload["body_b64"]))
+            except OSError:
+                raise OutboxError("unavailable") from None
+            output = self._write([
                 "post", f"--from={expected['sender']}", f"--to={expected['audience']}",
                 f"--thread={expected['thread']}", f"--type={expected['kind']}",
                 f"--prio={expected['priority']}", f"--status={expected['status']}",
                 f"--re={expected['reference']}", f"--request-id={self._request_key(event_id)}",
                 "--body-file", name,
-            ])
+            ], evidence)
         finally:
             with suppress(OSError):
                 os.unlink(name)
         if _MESSAGE_ID.fullmatch(output) is None:
             raise OutboxError("unavailable")
-        return output.decode("utf-8")[:-1]
+        return output
 
     def _check_frame(self, local_id, payload, expected):
         frame = self._run(["fetch", local_id, "--to", payload["to"][0], "--raw"])
         if frame != render_event(dict(expected, message_id=local_id), raw=True).encode("utf-8"):
             raise _Contradiction()
 
-    def _acknowledge(self, expected):
-        if self._run([expected["operation"], expected["parent"], "--from", expected["sender"]]) != b"ok\n":
+    def _acknowledge(self, expected, evidence):
+        if self._write([expected["operation"], expected["parent"], "--from", expected["sender"]], evidence) != "ok":
             raise OutboxError("unavailable")
 
     def _receipt_id(self, expected):

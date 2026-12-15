@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,40 @@ def sized_message(template, size):
     groups, extra = divmod(size - len(message(template, b"")), 4)
     body = BODY.ljust(groups * 3 - 1, b"x") + b"\n"
     return message(template, body, thread=template["thread"] + "x" * extra), body
+
+
+def blocked_owner(path, store, actor, operation, marker):
+    """Run only in the disposable worker. Observe the actual writer, never archive."""
+    database = Path(store) / "currierforge.sqlite3"
+    launch = subprocess.Popen
+    connect = sqlite3.connect
+
+    def observe_launch(argv, **kwargs):
+        writing = str(CORE) in argv and argv[argv.index(str(CORE)) + 1] == operation
+        if writing:
+            # Keep the pipe open until the real child exits, even if its owner dies.
+            kwargs["stdout"] = sys.stdout
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        child = launch(argv, **kwargs)
+        if writing:
+            Path(marker).write_text("child")
+        return child
+
+    def observe_connect(database_path, *args, **kwargs):
+        db = connect(database_path, *args, **kwargs)
+        location = str(database_path).split("?", 1)[0]
+        if location in (str(database), database.as_uri()) and "mode=ro" not in str(database_path):
+            def trace(statement):
+                if statement.strip().upper().startswith("BEGIN IMMEDIATE"):
+                    Path(marker).write_text("in-process")
+
+            db.set_trace_callback(trace)
+        return db
+
+    device = "left" if actor == "LEAD" else "right"
+    with Outbox(Path(path), relay_id="r1", project="A", actor=actor, device=device, store=Path(store)) as box:
+        with patch.object(subprocess, "Popen", observe_launch), patch.object(sqlite3, "connect", observe_connect):
+            box.apply("current")
 
 
 class OutboxTests(unittest.TestCase):
@@ -361,6 +396,215 @@ class OutboxTests(unittest.TestCase):
                     with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
                         self.assertEqual(db.execute(sql).fetchall(), remaining)
                     self.assertEqual(self.history(), ([], []))
+
+    def test_owner_exit_while_core_locked_cannot_leave_a_writer_after_hold(self):
+        for operation, actor in (("post", "BUILDER"), ("done", "LEAD")):
+            with self.subTest(operation=operation):
+                self.fresh()
+                marker = self.path.parent.parent / "writer-started"
+                with self.box(actor) as rival:
+                    if operation == "done":
+                        self.sent(rival)
+                        rival.receive("current", self.receipt("done"))
+                        changed = self.receipt("ack")
+                    else:
+                        rival.receive("current", self.task)
+                        changed = message(self.fixture["task"], b"changed")
+                    before = self.history()
+                    command = [
+                        sys.executable, "-IB", "-c",
+                        "import sys; sys.path.insert(0, sys.argv[1]); "
+                        "from tests.deployment.test_outbox import blocked_owner; blocked_owner(*sys.argv[2:])",
+                        str(ROOT), str(self.path), str(self.store), actor, operation, str(marker),
+                    ]
+                    with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as lock:
+                        lock.execute("BEGIN IMMEDIATE")
+                        owner = subprocess.Popen(
+                            command, cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        try:
+                            deadline = time.monotonic() + 10
+                            while not marker.exists() and owner.poll() is None and time.monotonic() < deadline:
+                                time.sleep(0.01)
+                            self.assertTrue(marker.exists(), f"{operation} writer did not reach core")
+                            time.sleep(0.1)
+                            self.assertIsNone(owner.poll(), "owner exited before the injected interruption")
+                            owner.kill()
+                            owner.wait(timeout=5)
+                            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                                rival.receive("current", changed)
+                            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                                rival.receive("current", self.task if operation == "post" else self.receipt("done"))
+                            self.assertEqual(self.history(), before)
+                        finally:
+                            lock.rollback()
+                            if owner.poll() is None:
+                                owner.kill()
+                            # EOF also waits for any old-style child to finish its blocked write.
+                            owner.communicate(timeout=10)
+                    self.assertEqual(self.history(), before)
+                    self.assertIsNone(rival.local_id("current"))
+                with self.box(actor) as reopened:
+                    with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                        reopened.apply("current")
+                    self.assertIsNone(reopened.local_id("current"))
+                    self.assertEqual(self.history(), before)
+
+    def test_live_outbox_rename_stops_writes(self):
+        with self.box("LEAD") as box:
+            first = box.enqueue(self.task)
+            moved = self.path.with_name("moved.sqlite3")
+            try:
+                self.path.rename(moved)
+            except PermissionError:
+                if os.name != "nt":
+                    raise
+                self.skipTest("Windows prevents renaming the open database")
+            try:
+                with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                    box.enqueue(message(self.fixture["next_task"]))
+                with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                    box.accept(first, "event-1")
+                self.assertFalse(self.path.exists())
+            finally:
+                if not self.path.exists():
+                    moved.rename(self.path)
+        with self.box("LEAD") as box:
+            self.assertEqual(box.pending(), [(first, self.task)])
+        self.assertEqual(self.history(), ([], []))
+
+    def test_core_swap_after_final_read_never_writes_to_replacement(self):
+        for kind in ("post", "done"):
+            with self.subTest(kind=kind):
+                self.fresh()
+                with self.box("LEAD" if kind == "done" else "BUILDER") as box:
+                    if kind == "done":
+                        self.sent(box)
+                        box.receive("current", self.receipt("done"))
+                    else:
+                        box.receive("current", self.task)
+                    path = self.store / "currierforge.sqlite3"
+                    replacement = self.store / "replacement.sqlite3"
+                    replacement.write_bytes(path.read_bytes())
+                    before = self.history()
+                    snapshot = box._core
+                    attempts = []
+
+                    def boundary(name):
+                        if name == "attempting":
+                            attempts.append(name)
+
+                    @contextmanager
+                    def swap_after_read():
+                        with snapshot() as core:
+                            yield core
+                        if attempts and replacement.exists():
+                            replacement.replace(path)
+
+                    with patch.object(box, "_boundary", boundary), patch.object(box, "_core", swap_after_read):
+                        with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                            box.apply("current")
+                    self.assertFalse(replacement.exists())
+                    self.assertEqual(self.history(), before)
+
+    def test_multicast_retry_requires_the_original_key_seen_before_interruption(self):
+        for lose_key in (False, True):
+            with self.subTest(lose_key=lose_key):
+                self.fresh()
+                raw = message(self.fixture["multi_task"])
+                with self.box() as builder:
+                    builder.receive("event-1", raw)
+                    original = builder.apply("event-1")
+                self.path = self.path.parent.parent / "peer" / "outbox.sqlite3"
+                with self.box("PEER", device="third") as peer:
+                    peer.receive("event-1", raw)
+                    with self.interrupt("attempting"):
+                        peer.apply("event-1")
+                if lose_key:
+                    with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as db, db:
+                        self.assertEqual(db.execute("DELETE FROM post_requests WHERE message_id=?",
+                                                    (original,)).rowcount, 1)
+                before = self.history()
+                if lose_key:
+                    with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                        with self.box("PEER", device="third") as peer:
+                            peer.apply("event-1")
+                else:
+                    with self.box("PEER", device="third") as peer:
+                        self.assertEqual(peer.apply("event-1"), original)
+                        self.assertEqual(peer.event_id(original), "event-1")
+                self.assertEqual(self.history(), before)
+                self.assertEqual(self.rows("SELECT message_id FROM events"), [(original,)])
+
+    def test_verification_does_not_rescan_all_keys_for_each_identical_candidate(self):
+        counts = []
+        for size in (3, 6):
+            self.fresh()
+            with self.box() as box:
+                for index in range(2 * size):
+                    event = f"event-{index}"
+                    box.receive(event, message(self.fixture["task"], request_id=f"request-{index}"))
+                    with self.interrupt("attempting" if index < size else "core_committed"):
+                        box.apply(event)
+                with patch.object(box, "_request_key", wraps=box._request_key) as key:
+                    box.check()
+                    counts.append(key.call_count)
+        # Doubling both groups should only double the number of derived keys.
+        self.assertLessEqual(counts[1], 2 * counts[0] + 2, counts)
+
+    def test_out_of_range_positions_are_invalid_before_any_write(self):
+        with self.box("LEAD") as box:
+            first = box.enqueue(self.task)
+            for position in (2**63, 2**64):
+                with self.subTest(position=position):
+                    with self.assertRaisesRegex(OutboxError, "^invalid$"):
+                        box.accept(position, "event-1")
+                    with self.assertRaisesRegex(OutboxError, "^invalid$"):
+                        box.materialize(position)
+            self.assertEqual(box.pending(), [(first, self.task)])
+            self.assertEqual(self.history(), ([], []))
+
+    def test_body_staging_failure_is_retryable_without_duplicate_post(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            with patch.object(tempfile, "mkstemp", side_effect=OSError("cannot stage body")) as stage:
+                try:
+                    local = box.apply("event-1")
+                except OutboxError as error:
+                    self.assertTrue(stage.called)
+                    self.assertEqual(str(error), "unavailable")
+                    self.assertEqual(self.history(), ([], []))
+                    self.assertIsNone(box.local_id("event-1"))
+                else:
+                    # A core writer that no longer stages a body can finish directly.
+                    stage.assert_not_called()
+                    self.assert_task_frame(local)
+            local = box.apply("event-1")
+            self.assertEqual(self.rows("SELECT message_id FROM events"), [(local,)])
+            self.assert_task_frame(local)
+
+    def test_builder_refuses_mixed_audience_including_sender(self):
+        with self.box() as box:
+            for audience in (["BUILDER", "LEAD"], ["LEAD", "BUILDER"]):
+                with self.subTest(audience=audience), self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                    box.receive("event-1", message(self.fixture["task"], to=audience))
+            self.assertEqual(box.unfinished()["incoming"], [])
+            self.assertEqual(self.history(), ([], []))
+            self.assertEqual(box.receive("event-1", self.task), "recorded")
+
+    def test_damaged_applied_proof_blocks_unrelated_activity(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            local = box.apply("event-1")
+            box.enqueue(message(self.fixture["question"]))
+            with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as db, db:
+                self.assertEqual(db.execute("DELETE FROM post_requests WHERE message_id=?", (local,)).rowcount, 1)
+            before = self.history()
+            for operation in (box.check, box.pending, lambda: box.receive("event-2", message(self.fixture["next_task"]))):
+                with self.subTest(operation=operation), self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                    operation()
+            self.assertEqual(self.history(), before)
 
     def test_post_restart_in_both_directions(self):
         for actor in ("BUILDER", "LEAD"):
