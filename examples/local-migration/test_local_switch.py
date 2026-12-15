@@ -289,6 +289,13 @@ PY
 
 
 LAYOUTS = ("constant", "state")
+EXAMPLE_OLD = b'  post  --from BOT --to "LARRY,GROVE|@ALL" [--thread ID] [--type TASK]\n'
+EXAMPLE_NEW = b"  post  --from BOT --to LARRY,GROVE (or --to @ALL alone) [--thread ID] [--type TASK]\n"
+RULE_8_OLD = b"8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+RULE_8_NEW = (
+    b"8. Concurrency is handled by the store. If it is busy, the call fails and nothing is\n"
+    b"   stored; see rule 10.\n"
+)
 RULE_10 = (
     b'10. If post, ack, done or seen fails, read the error. "store busy; retry": nothing was\n'
     b'    saved, so run the same command again. "committed": it was saved, so don\'t send it\n'
@@ -301,7 +308,10 @@ PROTOCOL_TEXT = (
     '  post  --from BOT --to "LARRY,GROVE|@ALL" [--thread ID] [--type TASK]\n'
     '        [--prio normal|high] [--re MSGID] (--body "txt" | --body-file FILE)\n'
     "  read  --to BOT [--thread ID] [--since HH:MM] [--type T] [--open] [--all-hours]\n"
-    "  ack   MSGID --from BOT     # STATUS ACK + read receipt\n"
+    "  ack   MSGID --from BOT     # STATUS ACK + read receipt\n\n"
+    "## Rules\n"
+    "8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+    "9. Synthetic rule nine.\n"
 ).encode("utf-8")
 OLD_CORE_HOOK = b'''
 
@@ -1639,26 +1649,9 @@ class LocalSwitchCases(unittest.TestCase):
                 self.assertFalse(list(self.legacy_root.glob(".currierforge-*")))
                 self.assert_serves(pipe_refused=True)
 
-    def test_the_new_protocol_changes_the_recipient_example_and_keeps_every_other_line(self):
-        for layout in LAYOUTS:
-            with self.subTest(layout=layout):
-                self.prepare_switched(layout)
-                self.stage()
-                self.success(self.upgrade())
-                old = PROTOCOL_TEXT.splitlines(keepends=True)
-                new = self.pinned_bytes()["BUS-PROTOCOL.md"].splitlines(keepends=True)
-                changed = [(a, b) for a, b in zip(old, new) if a != b]
-                self.assertEqual(len(changed), 1)
-                self.assertIn(b"|@ALL", changed[0][0])
-                self.assertNotIn(b"|", changed[0][1])
-                self.assertIn(b"LARRY,GROVE", changed[0][1])
-                self.assertIn(b"@ALL", changed[0][1])
-                self.assertTrue(changed[0][1].endswith(b"\n"))
-                review = json.loads(self.pinned_bytes()["review.json"])
-                self.assertEqual(review["protocol_sha256"], digest(self.pinned_bytes()["BUS-PROTOCOL.md"]))
-                self.assertNotEqual(review["protocol_sha256"], digest(PROTOCOL_TEXT))
-
-    def test_the_new_protocol_is_exactly_the_recipient_line_and_the_added_guidance(self):
+    def test_the_new_protocol_is_exactly_the_three_approved_edits(self):
+        expected = [("replace", [EXAMPLE_OLD], [EXAMPLE_NEW]), ("replace", [RULE_8_OLD], RULE_8_NEW.splitlines(True)),
+                    ("insert", [], RULE_10.splitlines(True))]
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
                 self.prepare_switched(layout)
@@ -1670,12 +1663,10 @@ class LocalSwitchCases(unittest.TestCase):
                 old, new = PROTOCOL_TEXT.splitlines(keepends=True), installed.splitlines(keepends=True)
                 edits = [(tag, old[i1:i2], new[j1:j2]) for tag, i1, i2, j1, j2
                          in difflib.SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes() if tag != "equal"]
-                self.assertEqual([(tag, len(removed)) for tag, removed, _ in edits], [("replace", 1), ("insert", 0)],
-                                 "the protocol may change only the recipient example and gain the guidance")
-                (_, [example], [fixed]), (_, _, guidance) = edits
-                self.assertIn(b"|@ALL", example)
-                self.assertNotIn(b"|", fixed)
-                self.assertEqual(b"".join(guidance), RULE_10)
+                self.assertEqual(edits, expected, "the protocol may change only by the three approved edits")
+                self.assertEqual(new[-len(expected[2][2]):], expected[2][2], "rule 10 must be appended at the end")
+                review = json.loads(self.pinned_bytes()["review.json"])
+                self.assertEqual(review["protocol_sha256"], digest(installed))
 
     def test_stage_derives_the_launcher_protocol_and_review_without_touching_the_installation(self):
         for layout in LAYOUTS:

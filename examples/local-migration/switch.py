@@ -43,6 +43,11 @@ LAUNCHER, CORE, MANIFEST, REVIEW = "bus.sh", "currierforge.py", "manifest.json",
 UPGRADE_ORDER = (LAUNCHER, CORE, MANIFEST, PROTOCOL, REVIEW)
 PROTOCOL_EXAMPLE = '--to "LARRY,GROVE|@ALL"'
 PROTOCOL_FIXED = "--to LARRY,GROVE (or --to @ALL alone)"
+PROTOCOL_QUEUE_RULE = "8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+PROTOCOL_STORE_RULE = """\
+8. Concurrency is handled by the store. If it is busy, the call fails and nothing is
+   stored; see rule 10.
+"""
 PROTOCOL_RULE = b"""\
 10. If post, ack, done or seen fails, read the error. "store busy; retry": nothing was
     saved, so run the same command again. "committed": it was saved, so don't send it
@@ -692,10 +697,11 @@ def target_files(args, old):
     new = {**old, CORE: checked_bytes(args.core, new_pin), MANIFEST: replace_once(old[MANIFEST], old_pin, new_pin)}
     if b"\nCORE_SHA256 = " in old[LAUNCHER]:
         new[LAUNCHER] = replace_once(old[LAUNCHER], old_pin, new_pin)
-    if PROTOCOL_EXAMPLE.encode() in old[PROTOCOL]:
+    if any(text.encode() in old[PROTOCOL] for text in (PROTOCOL_EXAMPLE, PROTOCOL_QUEUE_RULE)):
         if not old[PROTOCOL].endswith(b"\n"):
             raise MigrationError("the installed protocol does not end with a complete line")
-        new[PROTOCOL] = replace_once(old[PROTOCOL], PROTOCOL_EXAMPLE, PROTOCOL_FIXED) + PROTOCOL_RULE
+        protocol = replace_once(old[PROTOCOL], PROTOCOL_EXAMPLE, PROTOCOL_FIXED)
+        new[PROTOCOL] = replace_once(protocol, PROTOCOL_QUEUE_RULE, PROTOCOL_STORE_RULE) + PROTOCOL_RULE
     return new
 
 
