@@ -83,7 +83,12 @@ def _token_sid(security, token, info_class):
     return _sid_text(security, ctypes.c_void_p.from_buffer(buffer))
 
 
-def account_sid():
+def _account_pair():
+    """Token user (class 1) and the token's default owner (class 4).
+
+    They match for a medium token. An elevated administrator's default owner
+    is the Administrators group, and that is who a new directory is assigned to.
+    """
     kernel, security = _libraries()
     process = kernel.GetCurrentProcess
     process.argtypes = ()
@@ -98,12 +103,24 @@ def account_sid():
     closer.argtypes = (wintypes.HANDLE,)
     closer.restype = wintypes.BOOL
     try:
-        user = _token_sid(security, token, 1)
-        if _token_sid(security, token, 4) != user:
-            raise PermissionError("token owner differs from the user")
-        return user
+        return _token_sid(security, token, 1), _token_sid(security, token, 4)
     finally:
         closer(token)
+
+
+def account_sid():
+    user, _default = _account_pair()
+    return user
+
+
+def default_owner():
+    _user, owner_sid = _account_pair()
+    return owner_sid
+
+
+def acceptable_owner(path):
+    user, owner_sid = _account_pair()
+    return owner(path) in {user, owner_sid}
 
 
 def _descriptor(security, sddl):
@@ -120,16 +137,17 @@ def _descriptor(security, sddl):
 
 def create_directory(path, sid):
     kernel, security = _libraries()
-    descriptor = _descriptor(security, f"O:{sid}D:P(A;OICI;FA;;;{sid})")
+    descriptor = _descriptor(security, f"O:{default_owner()}D:P(A;OICI;FA;;;{sid})")
     create = kernel.CreateDirectoryW
     create.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(_Attributes))
     create.restype = wintypes.BOOL
     attributes = _Attributes(ctypes.sizeof(_Attributes), descriptor, False)
     try:
         if create(str(path), ctypes.byref(attributes)):
-            return
+            return True
         if ctypes.get_last_error() != 183:
             raise OSError(ctypes.get_last_error(), "cannot create a private directory")
+        return False
     finally:
         kernel.LocalFree(descriptor)
 
@@ -137,13 +155,19 @@ def create_directory(path, sid):
 def set_security(path, sid, *, directory):
     kernel, security = _libraries()
     inherit = "OICI" if directory else ""
-    descriptor = _descriptor(security, f"O:{sid}D:P(A;{inherit};FA;;;{sid})")
+    owner_sid = default_owner()
+    descriptor = _descriptor(security, f"O:{owner_sid}D:P(A;{inherit};FA;;;{sid})")
     setter = security.SetFileSecurityW
     setter.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p)
     setter.restype = wintypes.BOOL
     try:
-        if not setter(str(path), 0x80000005, descriptor):
-            raise OSError(ctypes.get_last_error(), "cannot set a private access list")
+        if setter(str(path), 0x80000005, descriptor):
+            return
+        error = ctypes.get_last_error()
+        # The owner write is unnecessary when this token already owns the object.
+        if owner(path) in {sid, owner_sid} and setter(str(path), 0x80000004, descriptor):
+            return
+        raise OSError(error, "cannot set a private access list")
     finally:
         kernel.LocalFree(descriptor)
 

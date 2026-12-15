@@ -12,7 +12,8 @@ required the fields "command" and "status" and the same exit numbers as
 tests/deployment/scenario.py. Exit 2 also carries string fields "error" and
 "message". error is "invalid_invocation", "not_available", "bad_profile" or
 "bad_state_dir". bad_profile carries "field". bad_state_dir carries "reason":
-not_absolute, inside_clone, network_path, default_store or existing_store.
+not_absolute, inside_clone, network_path, default_store, existing_store or
+foreign_owner.
 
 A valid profile is TOML. profile_version is the integer 1. runtime is
 "windows" or "linux" and must match the process. project and device_role match
@@ -71,6 +72,15 @@ test skips. A UNC prefix is refused on Windows. A remote drive letter is
 refused when the process can see one. tmpfs is not treated as a network path
 by these tests. These tests do not stat a UNC path.
 
+If apply refuses after it has created paths, it removes only those paths.
+A state_dir that did not exist is gone afterwards. A state_dir that existed
+and was empty still exists and is empty. A sibling directory beside state_dir
+is unchanged. A file that appears in state_dir during the run, and that apply
+did not create, stays with the same bytes. The refusal lists that relative
+POSIX path in left. A directory owned by another account is refused with
+reason foreign_owner and nothing is written. When another owner cannot be
+created without root or an administrator prompt, that check is skipped.
+
 On Windows, after apply, a write grant on state_dir to Everyone (*S-1-1-0),
 Authenticated Users (*S-1-5-11), or Users (*S-1-5-32-545) makes
 doctor --local exit 1 with checks.privacy.status "fail". The grant uses the
@@ -78,7 +88,11 @@ SID form. Each SID is a separate install. A Windows in another language is
 not part of this run.
 """
 
+import contextlib
+import errno
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -1040,6 +1054,201 @@ class InstallerTests(unittest.TestCase):
         if checked.get("status") != "ok":
             self.expect_ok(checked)
         self.assert_closed(stdout + stderr, state, forbidden)
+
+    def _load_setup(self):
+        path = ROOT / "deploy" / "setup.py"
+        spec = importlib.util.spec_from_file_location("cf_setup_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _refusal_note(self, payload):
+        return "status={0} error={1} reason={2} message={3} left={4}".format(
+            payload.get("status"),
+            payload.get("error"),
+            payload.get("reason"),
+            payload.get("message"),
+            payload.get("left"),
+        )
+
+    def _names(self, path):
+        if not path.exists():
+            return "missing"
+        return ",".join(sorted(item.name for item in path.iterdir()))
+
+    def _keep_sibling(self, case):
+        sibling = case.root / "sibling"
+        sibling.mkdir()
+        keep = sibling / "keep.txt"
+        blob = b"sibling-keep\n"
+        keep.write_bytes(blob)
+        return keep, blob
+
+    def _apply_patched(self, case, state, plant):
+        profile = self.profile(case, state)
+        module = self._load_setup()
+        original = module._atomic
+
+        def refuse(path, data, sid, made, label):
+            if plant is not None:
+                (state / "appeared.txt").write_bytes(plant)
+            raise module.Refuse(
+                "apply", "bad_state_dir", "patched step refused", reason="existing_store"
+            )
+
+        module._atomic = refuse
+        deploy = str((ROOT / "deploy").resolve())
+        added = not sys.path or os.path.normcase(sys.path[0]) != os.path.normcase(deploy)
+        if added:
+            sys.path.insert(0, deploy)
+        saved = dict(os.environ)
+        buf = io.StringIO()
+        try:
+            os.environ.clear()
+            os.environ.update(case.env())
+            with contextlib.redirect_stdout(buf):
+                code = module.main(["apply", "--profile", str(profile)])
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+            module._atomic = original
+            if added and sys.path and os.path.normcase(sys.path[0]) == os.path.normcase(deploy):
+                sys.path.pop(0)
+        text = buf.getvalue()
+        self.assertNotIn("Traceback", text)
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            self.fail("stdout is not one JSON object: " + exc.msg)
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload.get("status"), "invalid", self._refusal_note(payload))
+        self.assertEqual(code, 2, self._refusal_note(payload))
+        self.assertEqual(self._names(case.bus), "")
+        return payload
+
+    def test_refused_apply_removes_state_it_created(self):
+        case = self.begin()
+        state = case.root / "state"
+        keep, blob = self._keep_sibling(case)
+        self._apply_patched(case, state, None)
+        self.assertFalse(state.exists())
+        self.assertEqual(keep.read_bytes(), blob)
+
+    def test_refused_apply_leaves_existing_empty_state_empty(self):
+        case = self.begin()
+        state = case.root / "state"
+        state.mkdir()
+        keep, blob = self._keep_sibling(case)
+        self._apply_patched(case, state, None)
+        self.assertTrue(state.is_dir())
+        self.assertEqual(self._names(state), "")
+        self.assertEqual(keep.read_bytes(), blob)
+
+    def test_refused_apply_keeps_file_that_appeared_and_reports_it(self):
+        case = self.begin()
+        state = case.root / "state"
+        keep, blob = self._keep_sibling(case)
+        plant = b"appeared-bytes\n"
+        payload = self._apply_patched(case, state, plant)
+        appeared = state / "appeared.txt"
+        note = self._refusal_note(payload) + " children=" + self._names(state)
+        self.assertTrue(appeared.is_file(), note)
+        self.assertEqual(appeared.read_bytes(), plant, note)
+        self.assertFalse((state / "core").exists(), note)
+        self.assertFalse((state / "projects").exists(), note)
+        left = payload.get("left")
+        self.assertIsInstance(left, list, note)
+        self.assertIn("appeared.txt", left, note)
+        self.assertEqual(keep.read_bytes(), blob)
+
+    def _posix_other_owner(self, path):
+        import pwd
+        other = None
+        for name in ("nobody", "nfsnobody"):
+            try:
+                other = pwd.getpwnam(name)
+            except KeyError:
+                continue
+            break
+        reason = "another owner cannot be created without root or an administrator prompt"
+        if other is None or other.pw_uid == os.geteuid():
+            self.skipTest(reason)
+        try:
+            os.chown(path, other.pw_uid, other.pw_gid)
+        except OSError as exc:
+            if exc.errno == errno.EPERM:
+                self.skipTest(reason)
+            raise
+        if path.stat().st_uid == os.geteuid():
+            self.skipTest(reason)
+
+    def _windows_other_owner(self, path):
+        reason = "another owner cannot be created without root or an administrator prompt"
+        import ctypes
+        if not ctypes.windll.shell32.IsUserAnAdmin():
+            self.skipTest(reason)
+        proc = subprocess.run(
+            ["icacls", str(path), "/setowner", "*S-1-5-18"],
+            capture_output=True,
+            timeout=30,
+            creationflags=HIDDEN,
+        )
+        if proc.returncode != 0:
+            self.skipTest(reason)
+        deploy = str((ROOT / "deploy").resolve())
+        added = not sys.path or os.path.normcase(sys.path[0]) != os.path.normcase(deploy)
+        if added:
+            sys.path.insert(0, deploy)
+        try:
+            import _windows_acl
+            foreign = _windows_acl.acceptable_owner(path) is False
+        except OSError:
+            self._restore_windows_owner(path)
+            raise
+        finally:
+            if added and sys.path and os.path.normcase(sys.path[0]) == os.path.normcase(deploy):
+                sys.path.pop(0)
+        if not foreign:
+            self._restore_windows_owner(path)
+            self.skipTest(reason)
+
+    def _restore_windows_owner(self, path):
+        user = os.environ.get("USERNAME")
+        if not user:
+            return
+        subprocess.run(
+            ["icacls", str(path), "/setowner", user],
+            capture_output=True,
+            timeout=30,
+            creationflags=HIDDEN,
+        )
+
+    def test_foreign_owner_is_refused_and_not_written(self):
+        case = self.begin()
+        state = case.root / "state"
+        state.mkdir()
+        if os.name == "nt":
+            self._windows_other_owner(state)
+            self.addCleanup(self._restore_windows_owner, state)
+        else:
+            self._posix_other_owner(state)
+
+            def restore_owner():
+                try:
+                    os.chown(state, os.geteuid(), os.getegid())
+                except OSError:
+                    pass
+
+            self.addCleanup(restore_owner)
+        before = fingerprint(state)
+        path = self.profile(case, state)
+        payload, _stdout, _stderr = self.parsed(
+            case, case.run(["apply", "--profile", str(path)])
+        )
+        self.assertEqual(payload.get("error"), "bad_state_dir", self._refusal_note(payload))
+        self.assertEqual(payload.get("reason"), "foreign_owner", self._refusal_note(payload))
+        self.assertEqual(fingerprint(state), before)
+        self.assertEqual(self._names(state), "")
 
     def test_windows_write_grant_by_sid_fails_doctor_privacy(self):
         if os.name != "nt":

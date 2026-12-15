@@ -26,9 +26,6 @@ PLAN_ACTIONS = [
     "write_manifest",
     "create_project_store",
 ]
-# ponytail: a remote disk that still looks local is invisible (Windows iSCSI or
-# a fixed NTFS volume; Linux ext4, xfs, btrfs or tmpfs on a network block
-# device). tmpfs is local. Reading the mount table is the upgrade path.
 HOST_SHARED = {
     "9p", "drvfs", "cifs", "nfs", "nfs4", "smb3", "fuse.drvfs", "virtiofs",
     "fuse.sshfs",
@@ -110,8 +107,8 @@ def _bad_profile(command, field, message="bad profile"):
     raise Refuse(command, "bad_profile", message, field=field)
 
 
-def _bad_state(command, reason):
-    raise Refuse(command, "bad_state_dir", "state_dir was refused", reason=reason)
+def _bad_state(command, reason, message="state_dir was refused"):
+    raise Refuse(command, "bad_state_dir", message, reason=reason)
 
 
 def _load_profile(command, path_text):
@@ -271,8 +268,16 @@ def _check_state(command, raw):
         _bad_state(command, "existing_store")
     if kind not in ("missing", "dir"):
         _bad_state(command, "existing_store")
-    if kind == "dir" and not _owned(state):
-        _bad_state(command, "existing_store")
+    if kind == "dir":
+        owned = _owned(state)
+        if owned is not True:
+            _bad_state(
+                command,
+                "foreign_owner",
+                "state_dir is owned by another account"
+                if owned is False
+                else "state_dir owner could not be read",
+            )
     if kind == "missing" and _kind(state.parent) != "dir":
         _bad_state(command, "not_absolute")
     if kind == "dir" and _occupied(state):
@@ -415,35 +420,37 @@ def _dump(payload):
 
 
 def _owned(path):
+    """True when this account owns path, False for another owner, None if unread."""
     try:
         if os.name != "nt":
             info = path.lstat()
-            return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.geteuid()
-        acl = _acl()
-        return acl.owner(path) == acl.account_sid()
+            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                return False
+            return info.st_uid == os.geteuid()
+        return True if _acl().acceptable_owner(path) else False
     except (OSError, PermissionError):
-        return False
+        return None
 
 
 def _sid():
     if os.name != "nt":
         return None
-    try:
-        return _acl().account_sid()
-    except (OSError, PermissionError):
-        raise Refuse("", "bad_state_dir", "state_dir was refused", reason="existing_store") from None
+    return _acl().account_sid()
 
 
-def _mkdir(path, sid):
+def _mkdir(path, sid, made, label):
     if _kind(path) == "dir":
         _tighten(path, sid)
         return
     if _kind(path) != "missing" or _kind(path.parent) != "dir":
         _bad_state("", "existing_store")
     if os.name == "nt":
-        _acl().create_directory(path, sid)
+        fresh = _acl().create_directory(path, sid)
     else:
         os.mkdir(path, 0o700)
+        fresh = True
+    if fresh:
+        made.append(("dir", label))
     _tighten(path, sid)
 
 
@@ -457,9 +464,10 @@ def _tighten(path, sid):
     acl.set_security(path, sid, directory=True)
 
 
-def _atomic(path, data, sid):
+def _atomic(path, data, sid, made, label):
     if _kind(path.parent) != "dir" or _kind(path) == "symlink":
         _bad_state("", "existing_store")
+    fresh = _kind(path) != "file"
     stage = path.with_name(path.name + ".new")
     if _kind(stage) == "symlink":
         _bad_state("", "existing_store")
@@ -491,6 +499,8 @@ def _atomic(path, data, sid):
         if _kind(stage) == "file":
             stage.unlink()
         raise
+    if fresh:
+        made.append(("file", label))
 
 
 def _plan(profile_path):
@@ -503,6 +513,48 @@ def _plan(profile_path):
         "status": "ok",
         "storage": {"free_bytes": _free(state)},
     }, 0)
+
+
+def _made_path(state, label):
+    if label == "state_dir":
+        return state
+    return state.joinpath(*label.split("/"))
+
+
+def _unmake(state, made):
+    """Remove only paths this apply created. Files first, then empty directories, newest first."""
+    stuck = []
+    files = [label for kind, label in made if kind == "file"]
+    dirs = [label for kind, label in made if kind == "dir"]
+    for label in reversed(files):
+        path = _made_path(state, label)
+        try:
+            if _kind(path) != "missing":
+                path.unlink()
+        except OSError:
+            stuck.append(label)
+    for label in reversed(dirs):
+        path = _made_path(state, label)
+        try:
+            if _kind(path) != "missing":
+                path.rmdir()
+        except OSError:
+            stuck.append(label)
+    return stuck
+
+
+def _remaining(state):
+    if _kind(state) != "dir":
+        return []
+    found = []
+    for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
+        base = Path(dirpath)
+        for name in dirnames:
+            found.append((base / name).relative_to(state).as_posix())
+        for name in filenames:
+            found.append((base / name).relative_to(state).as_posix())
+    found.sort()
+    return found
 
 
 def _apply(profile_path):
@@ -519,25 +571,44 @@ def _apply(profile_path):
             "status": "ok",
         }, 0)
     project = profile["project"]
-    sid = _sid()
-    _mkdir(state, sid)
-    for rel in _dirs(project, choice == "upgrade"):
-        _mkdir(state.joinpath(*rel.split("/")), sid)
-    managed = state.joinpath(*MANAGED.split("/"))
-    files = {}
-    changes = []
-    if choice == "upgrade":
-        current = _read_file(managed)
-        previous = state.joinpath("previous", "core", "currierforge.py")
-        _atomic(previous, current, sid)
-        files["previous/" + MANAGED] = _sha(current)
-        changes.append("previous/" + MANAGED)
-    _atomic(managed, source, sid)
-    files[MANAGED] = _sha(source)
-    changes.append(MANAGED)
-    payload = _manifest(project, files, choice == "upgrade", state)
-    _atomic(_manifest_file(state), _dump(payload), sid)
-    changes.append("manifest.json")
+    made = []
+    try:
+        sid = _sid()
+        _mkdir(state, sid, made, "state_dir")
+        for rel in _dirs(project, choice == "upgrade"):
+            _mkdir(state.joinpath(*rel.split("/")), sid, made, rel)
+        managed = state.joinpath(*MANAGED.split("/"))
+        files = {}
+        changes = []
+        if choice == "upgrade":
+            current = _read_file(managed)
+            previous = state.joinpath("previous", "core", "currierforge.py")
+            _atomic(previous, current, sid, made, "previous/" + MANAGED)
+            files["previous/" + MANAGED] = _sha(current)
+            changes.append("previous/" + MANAGED)
+        _atomic(managed, source, sid, made, MANAGED)
+        files[MANAGED] = _sha(source)
+        changes.append(MANAGED)
+        payload = _manifest(project, files, choice == "upgrade", state)
+        _atomic(_manifest_file(state), _dump(payload), sid, made, "manifest.json")
+        changes.append("manifest.json")
+    except Exception as exc:
+        stuck = _unmake(state, made)
+        left = _remaining(state)
+        if not stuck and not left:
+            raise
+        message = exc.message if isinstance(exc, Refuse) else ""
+        if stuck:
+            note = "could not remove " + ", ".join(stuck)
+            message = message + "; " + note if message else note
+        if not message:
+            message = "invalid invocation"
+        extra = dict(exc.extra) if isinstance(exc, Refuse) else {}
+        if left:
+            extra["left"] = left
+        command = exc.command if isinstance(exc, Refuse) and exc.command else "apply"
+        error = exc.error if isinstance(exc, Refuse) else "invalid_invocation"
+        raise Refuse(command, error, message, **extra) from None
     return _emit({
         "changed": True,
         "changes": changes,
