@@ -1141,16 +1141,23 @@ class CurrierForge(unittest.TestCase):
 
     def test_post_waits_out_a_short_lock(self):
         self.post('Committed before the short lock')
-        for _ in range(5):
+        env = dict(os.environ, BUS_DIR=str(self.bus), TZ='UTC')
+        for attempt in range(5):
+            reached = self.root / f'reached the lock {attempt}'
+            argv = [sys.executable, '-X', 'utf8', str(Path(__file__).resolve()), '--announce-lock', str(reached),
+                    'post', '--from', 'A', '--to', 'B', '--body', 'Sent while the store was locked']
             with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as holder, ThreadPoolExecutor(1) as pool:
                 holder.execute('BEGIN IMMEDIATE')
+                waiting = pool.submit(command, argv, env)
+                while not reached.exists() and not waiting.done():
+                    time.sleep(0.01)
                 locked = time.monotonic()
-                waiting = pool.submit(self.post, 'Sent while the store was locked', check=False)
                 time.sleep(1)
                 finished_early = waiting.done()
                 holder.rollback()
                 held = time.monotonic() - locked
                 posted = waiting.result()
+            self.assertTrue(reached.exists(), posted.stderr)
             # A stalled machine can hold the lock past the promised wait of two seconds. Then a refusal is right.
             if held < 2:
                 break
@@ -1383,6 +1390,18 @@ if __name__ == '__main__':
         if separator:
             now = now.astimezone(ZoneInfo(zone.removesuffix(']')))
         raise SystemExit(main(sys.argv[3:], now=now))
+    if sys.argv[1:2] == ['--announce-lock']:
+        from currierforge import main
+
+        connect = sqlite3.connect
+
+        def announcing(*args, **options):
+            db = connect(*args, **options)
+            db.set_trace_callback(lambda sql: sql.startswith('BEGIN IMMEDIATE') and Path(sys.argv[2]).touch())
+            return db
+
+        sqlite3.connect = announcing
+        raise SystemExit(main(sys.argv[3:], now=datetime.fromisoformat(NOW)))
     if sys.argv[1:2] == ['--hold-sqlite-lock']:
         with closing(sqlite3.connect(sys.argv[2])) as db:
             db.execute('BEGIN IMMEDIATE')
