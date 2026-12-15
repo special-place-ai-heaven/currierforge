@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 10:39 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 10:44 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -54,8 +54,16 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Evidence log
 
+- **2026-12-15 · 10:43 UTC · D1 scope agreed, implementation unverified.** Recover interrupted writes against intact history. Pause for reconciliation when history is missing and isolate contradictory records. A rollback before an ID was recorded can be indistinguishable from a first attempt without independent history. Only genuine receipt actions count. Hold the full audience before transfer if direction is ambiguous. [Recovery rules](https://github.com/special-place-ai-heaven/currierforge/blob/98545b0caa83561dd5dd2389c87673f118f149a5/docs/offline-contract.md#recovery-rules-for-future-clients)
+
 - **2026-12-15 · BYTES PASS.** LINUS finished at 10:28 UTC. The 10:31 UTC ruling accepted a Debian 13 container for this milestone. Owner relayed the result from GROVE. Final report reference `CF-BYTES-verification-GROVE-9e921bda-final.md`. The report has not been independently inspected by the ledger maintainer. [Candidate](https://github.com/special-place-ai-heaven/currierforge/commit/9e921bda531cef4d4954f09ede94bdab184f299e) and merge `98545b0c` share tree `03850c88cecd010bff1ec121eb9b9f5fa90dfe5a`. PR #11 contains the six file hashes and instructions. The core file path preserves exact bytes. The example adapter still normalizes line endings.
 - **2026-12-15 · LOCALSETUP partial.** Merge `fa4fb4ec`. Repeat installation, local exchange, diagnostics and undo preserved test data on Windows and Ubuntu 26.04.1 in WSL. All five standalone targets remain unverified.
+
+## Resolving gaps together
+
+The Chief of Staff tracks unclaimed work and coordinates the next handoff. D1 has an active lead. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
+
+When reports differ, keep both references. Compare the revision, environment and acceptance criteria together. Agree on the smallest check that settles the difference, name who will run it and record the outcome here. Keep unrelated work moving.
 
 ## How to collaborate
 
