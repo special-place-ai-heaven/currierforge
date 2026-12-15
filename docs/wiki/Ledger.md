@@ -12,9 +12,9 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
-| D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
+| D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required · Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
 | K0 | Assigned to Build Lead as test owner, not started | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
-| LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
+| LOCALSETUP | Partial · Build Lead | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
 ## Verified scope
 
@@ -34,23 +34,25 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Waiting on prerequisites
 
-| ID | Requires | Acceptance outcome |
-|---|---|---|
-| A1 | C1, K0 | Device enrollment, recovery and routes |
-| G-A | A1, PARENT, PRE-C3 | Server attributes delivery to the authenticated recipient |
-| J1 | A1, D1, G-A, G-B, G-C, R1 | One exact task after reconnect and retry |
-| J2 | J1 | Linked replies and receipts in both directions |
-| W1 | J1 | Single wake after retry and working manual fallback |
-| I1 | A1, G-A, G-B, G-C, LOCALSETUP, R1 | Private gateway rehearsal in isolation |
-| F1 | J2 | Restore with pending tasks and reconcile missing history |
-| NATIVE | I1, J2 | Windows and Debian exchange on clean hosts |
-| RECOVER | F1, NATIVE | Encrypted restore, upgrade and rollback |
-| P1 | RECOVER | Private relay pilot decision |
-| P2 | RECOVER, W1 | Two real agent sessions after recovery |
-| G1 | P1, P2 | Automatic notification decision |
-| M1 | NATIVE | Project isolation and delivery during memory outage |
-| ATTACH | M1 | Existing memory service rehearsal |
-| PROVISION | M1 | New memory service rehearsal |
+| ID | Requires | Acceptance outcome | Planned owner |
+|---|---|---|---|
+| A1 | C1, K0 | Device enrollment, recovery and routes | Build Lead |
+| G-A | A1, PARENT, PRE-C3 | Server attributes delivery to the authenticated recipient | Build Lead, gate review with Security Reviewer |
+| J1 | A1, D1, G-A, G-B, G-C, R1 | One exact task after reconnect and retry | Build Lead |
+| J2 | J1 | Linked replies and receipts in both directions | Build Lead |
+| W1 | J1 | Single wake after retry and working manual fallback | Build Lead |
+| I1 | A1, G-A, G-B, G-C, LOCALSETUP, R1 | Private gateway rehearsal in isolation | Build Lead |
+| F1 | J2 | Restore with pending tasks and reconcile missing history | Build Lead |
+| NATIVE | I1, J2 | Windows and Debian exchange on clean hosts | Build Lead, Debian evidence from GROVE |
+| RECOVER | F1, NATIVE | Encrypted restore, upgrade and rollback | Build Lead |
+| P1 | RECOVER | Private relay pilot decision | Chief of Staff prepares, Rob decides |
+| P2 | RECOVER, W1 | Two real agent sessions after recovery | Build Lead |
+| G1 | P1, P2 | Automatic notification decision | Chief of Staff prepares, Rob decides |
+| M1 | NATIVE | Project isolation and delivery during memory outage | Build Lead |
+| ATTACH | M1 | Existing memory service rehearsal | Build Lead |
+| PROVISION | M1 | New memory service rehearsal | Build Lead |
+
+Planned owners start each item when its prerequisites are verified. PR Reviewer reviews every item and Evidence Packager records its evidence. No blocked item has started.
 
 ## Source pushes and automated checks
 
