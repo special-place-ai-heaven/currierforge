@@ -12,8 +12,8 @@ required the fields "command" and "status" and the same exit numbers as
 tests/deployment/scenario.py. Exit 2 also carries string fields "error" and
 "message". error is "invalid_invocation", "not_available", "bad_profile" or
 "bad_state_dir". bad_profile carries "field". bad_state_dir carries "reason":
-not_absolute, inside_clone, network_path, default_store, existing_store or
-foreign_owner.
+not_absolute, inside_clone, network_path, default_store, existing_store,
+foreign_owner or project_mismatch.
 
 A valid profile is TOML. profile_version is the integer 1. runtime is
 "windows" or "linux" and must match the process. project and device_role match
@@ -35,8 +35,8 @@ apply writes only under state_dir. The managed core is core/currierforge.py.
 manifest.json records profile_version, project, sync_database_created false,
 files (relative POSIX path to lowercase SHA-256) and privacy.restricted plus a
 non-empty privacy.note. On Linux the directory mode is 0700 and restricted is
-true. On Windows restricted may be false; the note then contains
-"not restricted". The project store is the empty directory
+true. Windows requires a protected access list and restricted true.
+The project store is the empty directory
 projects/<PROJECT>/store/. No sync database and no SQLite file is created.
 The second apply returns changed false and changes []. A preserved user edit
 returns changed false, changes [], and lists the relative path in kept. A
@@ -86,6 +86,26 @@ Authenticated Users (*S-1-5-11), or Users (*S-1-5-32-545) makes
 doctor --local exit 1 with checks.privacy.status "fail". The grant uses the
 SID form. Each SID is a separate install. A Windows in another language is
 not part of this run.
+
+A file: reference whose path is empty or only whitespace is bad_profile.
+plan and apply refuse a different project on an existing install, including
+when the managed file would otherwise be upgraded, with reason
+project_mismatch, and they do not change that tree. undo keeps an unmanaged
+empty directory, lists its relative POSIX path in kept, and leaves
+manifest.json so a second undo still runs.
+
+plan, apply, doctor and undo resolve ancestor junctions and symlinks before
+writing. The original path and the resolved path are both refused when
+either is inside the clone, on the redirected default store, or on a
+host-shared path, and the resolved leaf is not created. On Windows a
+drive-less root path (\\name or /name) is not_absolute for those commands.
+
+On Windows, apply removes a world read grant from an existing empty
+state_dir and again on a later apply. The access list is read back: the
+DACL is protected, world SIDs have no allow entry, and an allow entry for
+the token user, the token default owner, Administrators or SYSTEM may
+remain. doctor --local reports privacy fail if a world read grant is added
+after a successful apply.
 """
 
 import contextlib
@@ -521,6 +541,9 @@ class InstallerTests(unittest.TestCase):
             ({"memory": "provision"}, "memory.mode"),
             ({"trust_anchor_ref": "env:"}, "trust_anchor_ref"),
             ({"trust_anchor_ref": "file:"}, "trust_anchor_ref"),
+            ({"trust_anchor_ref": "file:   "}, "trust_anchor_ref"),
+            ({"trust_anchor_ref": "file:\t"}, "trust_anchor_ref"),
+            ({"secrets": {"slot": "file: "}}, "slot"),
             ({"raw": ["extra = true"]}, "extra"),
         ]
         for overrides, field in samples:
@@ -529,7 +552,7 @@ class InstallerTests(unittest.TestCase):
                 before = fingerprint(case.root)
                 payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
                 self.assertEqual(payload["command"], "plan")
-                self.assertEqual(payload["error"], "bad_profile")
+                self.assertEqual(payload.get("error"), "bad_profile")
                 self.assertEqual(payload["field"], field)
                 self.assertFalse(state.exists())
                 after = fingerprint(case.root)
@@ -645,16 +668,23 @@ class InstallerTests(unittest.TestCase):
         relative = "relative/state"
         path = self.profile(case, relative)
         before = fingerprint(case.root)
-        for command in ("plan", "apply"):
-            payload, _stdout, _stderr = self.parsed(
-                case, case.run([command, "--profile", str(path)])
-            )
-            self.assertEqual(payload["error"], "bad_state_dir")
-            self.assertEqual(payload["reason"], "not_absolute")
+        self._expect_not_absolute(case, path)
         self.assertFalse((ROOT / relative).exists())
         self.assertFalse((case.root / relative).exists())
         after = fingerprint(case.root)
         self.assertEqual(after["profile.toml"][0], before["profile.toml"][0])
+        if os.name != "nt":
+            return
+        if case.root.drive != ROOT.drive:
+            self.skipTest("scratch and checkout are on different drives")
+        for index, sep in enumerate(("\\", "/")):
+            resolved = case.root / f"root-relative-{index}"
+            raw = str(resolved)[len(resolved.drive):].replace("\\", sep)
+            with self.subTest(raw=raw):
+                formed = self.profile(
+                    case, raw, dest=case.root / (resolved.name + ".toml")
+                )
+                self._expect_not_absolute(case, formed, resolved)
 
     def test_state_dir_inside_the_clone_is_refused(self):
         case = self.begin()
@@ -824,12 +854,9 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(note.strip())
         restricted = manifest["privacy"]["restricted"]
         self.assertIs(type(restricted), bool)
-        if os.name != "nt":
-            self.assertIs(restricted, True)
-        elif restricted:
-            self.assertTrue(windows_restricted(state))
-        else:
-            self.assertIn("not restricted", note.lower())
+        self.assertIs(restricted, True)
+        if os.name == "nt":
+            self._assert_owner_only_tree(state)
         names = {item.name for item in (state / "core").iterdir()}
         self.assertIn("currierforge.py", names)
         self.assertFalse(any(name.endswith((".tmp", ".new", ".partial")) for name in names))
@@ -1279,21 +1306,290 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual((state / MANAGED).read_bytes(), CORE.read_bytes())
                 self.assert_closed(stdout + stderr, state, [ROOT, case.bus, case.home, path])
 
+    def _expect_not_absolute(self, case, path, resolved=None):
+        for command in ("plan", "apply", "doctor", "undo"):
+            with self.subTest(command=command):
+                args = [command, "--profile", str(path)]
+                if command == "doctor":
+                    args.append("--local")
+                payload, _stdout, _stderr = self.parsed(case, case.run(args))
+                self.assertEqual(payload.get("error"), "bad_state_dir", command)
+                self.assertEqual(payload.get("reason"), "not_absolute", command)
+                if resolved is not None:
+                    self.assertFalse(resolved.exists(), command)
 
-def windows_restricted(path):
-    proc = subprocess.run(
-        ["icacls", str(path)],
-        capture_output=True,
-        timeout=30,
-        creationflags=HIDDEN,
-    )
-    text = proc.stdout.decode("utf-8", "replace").lower()
-    for line in text.splitlines():
-        if not any(marker in line for marker in ("everyone:", "authenticated users:", "\\users:")):
-            continue
-        if any(flag in line for flag in ("(f)", "(m)", "(w)")):
-            return False
-    return proc.returncode == 0
+    def _make_link(self, link, target):
+        if os.name == "nt":
+            try:
+                proc = subprocess.run(
+                    ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                    capture_output=True,
+                    timeout=20,
+                    creationflags=HIDDEN,
+                )
+            except subprocess.TimeoutExpired:
+                self.skipTest("a directory junction was not created")
+            if proc.returncode != 0:
+                self.skipTest("a directory junction was not created")
+            return
+        os.symlink(str(target), str(link), target_is_directory=True)
+
+    def _drop_link(self, path):
+        try:
+            if os.name == "nt":
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
+
+    def _refuse_ancestors(self, case, link, target, reason):
+        self._make_link(link, target)
+        self.addCleanup(self._drop_link, link)
+        # Keep a real directory between the link and the missing leaf.
+        (target / "parent").mkdir()
+        for command in ("plan", "apply", "doctor", "undo"):
+            with self.subTest(reason=reason, command=command):
+                leaf = link / "parent" / command
+                resolved = target / "parent" / command
+                path = self.profile(case, leaf)
+                args = [command, "--profile", str(path)]
+                if command == "doctor":
+                    args.append("--local")
+                payload, _stdout, _stderr = self.parsed(case, case.run(args))
+                self.assertFalse(resolved.exists(), command)
+                self.assertEqual(payload.get("error"), "bad_state_dir", command)
+                self.assertEqual(payload.get("reason"), reason, command)
+
+    def test_ancestor_link_is_refused_before_a_write(self):
+        case = self.begin()
+        case.clone = case.root / "clone"
+        shutil.copytree(ROOT / "deploy", case.clone / "deploy")
+        shutil.copy2(CORE, case.clone / "currierforge.py")
+        default = case.local / "CurrierForge" if os.name == "nt" else case.xdg / "currierforge"
+        default.mkdir()
+        for target, reason in ((case.clone, "inside_clone"), (default, "default_store")):
+            with self.subTest(location=reason):
+                self._refuse_ancestors(case, case.root / reason, target, reason)
+            with self.subTest(original=reason):
+                outside = case.root / ("outside-" + reason)
+                outside.mkdir()
+                self._refuse_ancestors(case, target / "link", outside, reason)
+        with self.subTest(location="ordinary"):
+            local = case.root / "local-target"
+            local.mkdir()
+            self._refuse_ancestors(case, case.root / "ordinary", local, "existing_store")
+
+    def test_ancestor_link_to_shared_scratch_is_refused(self):
+        case = self.begin()
+        scratch = Path(tempfile.gettempdir())
+        if not refused_as_network(scratch):
+            self.skipTest("no host-shared temporary directory")
+        with tempfile.TemporaryDirectory(dir=scratch) as shared:
+            self._refuse_ancestors(case, case.root / "shared", Path(shared), "network_path")
+
+    def _expect_same_project(self, case, state, profile, project):
+        before = fingerprint(state)
+        for command in ("plan", "apply"):
+            with self.subTest(command=command):
+                payload, _stdout, _stderr = self.parsed(
+                    case, case.run([command, "--profile", str(profile)])
+                )
+                note = command + " " + self._refusal_note(payload)
+                self.assertEqual(payload.get("error"), "bad_state_dir", note)
+                self.assertEqual(payload.get("reason"), "project_mismatch", note)
+                self.assertEqual(fingerprint(state), before, command)
+        manifest = json.loads((state / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("project"), project)
+        self.assertFalse((state / "projects" / "BETA").exists())
+        self.assertFalse((state / "previous").exists())
+
+    def test_project_mismatch_is_refused_without_mutation(self):
+        case = self.begin()
+        state = case.root / "state"
+        alpha = self.profile(
+            case, state, project="ALPHA", dest=case.root / "alpha.toml"
+        )
+        beta = self.profile(
+            case, state, project="BETA", dest=case.root / "beta.toml"
+        )
+        first, _stdout, _stderr = self.parsed(
+            case, case.run(["apply", "--profile", str(alpha)])
+        )
+        self.expect_ok(first)
+        with self.subTest(kind="same"):
+            self._expect_same_project(case, state, beta, "ALPHA")
+        with self.subTest(kind="upgrade"):
+            state = case.root / "upgrade"
+            alpha = self.profile(case, state, project="ALPHA")
+            self.expect_ok(self.parsed(case, case.run(["apply", "--profile", str(alpha)]))[0])
+            beta = self.profile(case, state, project="BETA")
+            managed = state.joinpath(*MANAGED.split("/"))
+            blob = managed.read_bytes() + b"\n# upgraded-bytes\n"
+            managed.write_bytes(blob)
+            manifest_path = state / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["files"][MANAGED] = hashlib.sha256(blob).hexdigest()
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            self._expect_same_project(case, state, beta, "ALPHA")
+
+    def test_undo_reports_an_unmanaged_empty_directory(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        first, _stdout, _stderr = self.parsed(
+            case, case.run(["apply", "--profile", str(path)])
+        )
+        self.expect_ok(first)
+        empty = state / "unmanaged"
+        empty.mkdir()
+        payload, _stdout, _stderr = self.parsed(
+            case, case.run(["undo", "--profile", str(path)])
+        )
+        self.expect_ok(payload)
+        self.assertTrue(empty.is_dir())
+        self.assertIn("unmanaged", payload["kept"])
+        self.assertTrue((state / "manifest.json").is_file())
+        again, _stdout, _stderr = self.parsed(
+            case, case.run(["undo", "--profile", str(path)])
+        )
+        self.expect_ok(again)
+        self.assertIn("unmanaged", again["kept"])
+        self.assertTrue(empty.is_dir())
+        self.assertTrue((state / "manifest.json").is_file())
+
+    def _acl_module(self):
+        module = getattr(self, "_acl_mod", None)
+        if module is not None:
+            return module
+        path = ROOT / "deploy" / "_windows_acl.py"
+        spec = importlib.util.spec_from_file_location("cf_acl_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self._acl_mod = module
+        return module
+
+    def _owner_only(self, path):
+        # Read the DACL back. restricted() is the behaviour under test.
+        # Administrators and SYSTEM stay acceptable for an elevated token.
+        import ctypes
+        from ctypes import wintypes
+
+        module = self._acl_module()
+        world = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545"}
+        safe = {
+            "S-1-5-32-544",
+            "S-1-5-18",
+            module.account_sid(),
+            module.default_owner(),
+        }
+        kernel, security, dacl, descriptor = module._dacl(Path(path))
+        try:
+            if not dacl:
+                return False
+            query = security.GetSecurityDescriptorControl
+            query.argtypes = (
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.WORD),
+                ctypes.POINTER(wintypes.DWORD),
+            )
+            query.restype = wintypes.BOOL
+            control, revision = wintypes.WORD(), wintypes.DWORD()
+            if not query(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+                return False
+            if not control.value & 0x1000:
+                return False
+            count = module._Acl.from_address(dacl.value).count
+            allows = 0
+            for index in range(count):
+                kind, _flags, mask, sid = module._ace(security, dacl, index)
+                if kind != 0 or not mask:
+                    continue
+                allows += 1
+                if sid in world or sid not in safe:
+                    return False
+            return allows > 0
+        finally:
+            kernel.LocalFree(descriptor)
+
+    def _grant_world(self, path, args):
+        proc = subprocess.run(
+            ["icacls", str(path), *args],
+            capture_output=True,
+            timeout=30,
+            creationflags=HIDDEN,
+        )
+        self.assertEqual(proc.returncode, 0, " ".join(args))
+
+    def _assert_owner_only_tree(self, state):
+        manifest = json.loads((state / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIs(manifest["privacy"]["restricted"], True)
+        for found in (state, *state.rglob("*")):
+            self.assertTrue(self._owner_only(found), found.relative_to(state))
+
+    def test_windows_world_read_is_removed_before_success(self):
+        if os.name != "nt":
+            self.skipTest("Windows access lists")
+        with self.subTest(kind="existing-empty"):
+            case = self.begin()
+            state = case.root / "state"
+            state.mkdir()
+            self._grant_world(
+                state, ["/grant:r", "*S-1-1-0:(OI)(CI)RX"]
+            )
+            self.assertFalse(self._owner_only(state))
+            path = self.profile(case, state)
+            payload, _stdout, _stderr = self.parsed(
+                case, case.run(["apply", "--profile", str(path)])
+            )
+            self.expect_ok(payload)
+            self._assert_owner_only_tree(state)
+            checked, _stdout, _stderr = self.parsed(
+                case, case.run(["doctor", "--profile", str(path), "--local"])
+            )
+            self.expect_ok(checked)
+            self.assertEqual(checked["checks"]["privacy"]["status"], "ok")
+        with self.subTest(kind="reapply"):
+            case = self.begin()
+            state = case.root / "state"
+            path = self.profile(case, state)
+            first, _stdout, _stderr = self.parsed(
+                case, case.run(["apply", "--profile", str(path)])
+            )
+            self.expect_ok(first)
+            self._grant_world(state, ["/grant", "*S-1-1-0:(OI)(CI)RX"])
+            self.assertFalse(self._owner_only(state))
+            second, _stdout, _stderr = self.parsed(
+                case, case.run(["apply", "--profile", str(path)])
+            )
+            self.expect_ok(second)
+            self._assert_owner_only_tree(state)
+            checked, _stdout, _stderr = self.parsed(
+                case, case.run(["doctor", "--profile", str(path), "--local"])
+            )
+            self.expect_ok(checked)
+            self.assertEqual(checked["checks"]["privacy"]["status"], "ok")
+        with self.subTest(kind="drift"):
+            case = self.begin()
+            state = case.root / "state"
+            path = self.profile(case, state)
+            first, _stdout, _stderr = self.parsed(
+                case, case.run(["apply", "--profile", str(path)])
+            )
+            self.expect_ok(first)
+            self._grant_world(state, ["/grant", "*S-1-1-0:(OI)(CI)RX"])
+            checked, stdout, stderr = self.parsed(
+                case, case.run(["doctor", "--profile", str(path), "--local"])
+            )
+            self.assertEqual(checked["command"], "doctor")
+            self.assertEqual(checked["checks"]["privacy"]["status"], "fail")
+            self.assertEqual(checked["status"], "fail")
+            self.assertEqual((state / MANAGED).read_bytes(), CORE.read_bytes())
+            self.assert_closed(stdout + stderr, state, [ROOT, case.bus, case.home, path])
 
 
 if __name__ == "__main__":

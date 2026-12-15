@@ -94,7 +94,7 @@ def _reference(value):
         return False
     if value.startswith("env:"):
         return _ENV.fullmatch(value) is not None
-    return value.startswith("file:") and len(value) > 5
+    return value.startswith("file:") and bool(value[5:].strip())
 
 
 def _label(value):
@@ -163,7 +163,10 @@ def _load_profile(command, path_text):
 
 
 def _norm(value):
-    return os.path.normcase(os.path.abspath(value))
+    path = os.path.normcase(os.path.abspath(value))
+    if os.name == "nt" and path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path[4:]
+    return path
 
 
 def _within(child, parent):
@@ -246,12 +249,9 @@ def _drive_remote(raw):
     return _drive_type(drive + "\\") in (0, 1, 4)
 
 
-def _check_state(command, raw):
-    if not os.path.isabs(raw):
-        _bad_state(command, "not_absolute")
-    state = Path(os.path.abspath(raw))
+def _check_location(command, raw, default):
     # A checkout on a host-shared mount is still inside the clone.
-    if _within(state, ROOT):
+    if _within(raw, ROOT):
         _bad_state(command, "inside_clone")
     if os.name == "nt":
         if _unc(raw):
@@ -260,12 +260,23 @@ def _check_state(command, raw):
             _bad_state(command, "network_path")
     elif _linux_shared(raw):
         _bad_state(command, "network_path")
-    default = _default_store()
-    if _within(state, default) or _within(default, state):
+    if _within(raw, default) or _within(default, raw):
         _bad_state(command, "default_store")
+
+
+def _check_state(command, profile):
+    raw = profile["state_dir"]
+    original = Path(raw)
+    if not original.is_absolute():
+        _bad_state(command, "not_absolute")
+    default = _default_store()
+    _check_location(command, raw, default)
+    _check_location(command, os.path.realpath(raw), os.path.realpath(default))
+    for parent in reversed(original.parents):
+        if _kind(parent) == "symlink":
+            _bad_state(command, "existing_store")
+    state = Path(os.path.abspath(raw))
     kind = _kind(state)
-    if kind == "symlink":
-        _bad_state(command, "existing_store")
     if kind not in ("missing", "dir"):
         _bad_state(command, "existing_store")
     if kind == "dir":
@@ -280,9 +291,16 @@ def _check_state(command, raw):
             )
     if kind == "missing" and _kind(state.parent) != "dir":
         _bad_state(command, "not_absolute")
-    if kind == "dir" and _occupied(state):
+    manifest = _load_manifest(state) if kind == "dir" else None
+    if kind == "dir" and manifest is None and _occupied(state):
         _bad_state(command, "existing_store")
-    return state
+    if manifest is not None:
+        if command in ("plan", "apply") and manifest.get("project") != profile["project"]:
+            _bad_state(command, "project_mismatch")
+        for rel in _dirs(profile["project"], "previous/" + MANAGED in manifest["files"]):
+            if _kind(state / rel) == "symlink":
+                _bad_state(command, "existing_store")
+    return state, manifest
 
 
 def _manifest_file(state):
@@ -306,8 +324,6 @@ def _load_manifest(state):
 
 
 def _occupied(state):
-    if _load_manifest(state) is not None:
-        return False
     try:
         with os.scandir(state) as scan:
             return any(True for _ in scan)
@@ -340,6 +356,11 @@ def _safe(state, rel):
     path = state.joinpath(*parts)
     if _norm(path) == _norm(state) or not _within(path, state):
         return None
+    for parent in path.parents:
+        if parent == state:
+            break
+        if _kind(parent) == "symlink":
+            return None
     return path
 
 
@@ -350,8 +371,7 @@ def _source():
     return data
 
 
-def _decide(state, source):
-    manifest = _load_manifest(state) if _kind(state) == "dir" else None
+def _decide(state, source, manifest):
     if manifest is None:
         return "install", None
     recorded = manifest.get("files", {}).get(MANAGED)
@@ -454,14 +474,32 @@ def _mkdir(path, sid, made, label):
     _tighten(path, sid)
 
 
-def _tighten(path, sid):
+def _tighten(path, sid, *, directory=True):
     if os.name != "nt":
         os.chmod(path, 0o700)
         return
     acl = _acl()
+    if not acl.acceptable_owner(path):
+        _bad_state("apply", "foreign_owner")
     if acl.restricted(path) is True:
-        return
-    acl.set_security(path, sid, directory=True)
+        return False
+    if not directory and path.stat().st_nlink != 1:
+        _bad_state("apply", "existing_store")
+    acl.set_security(path, sid, directory=directory)
+    if acl.restricted(path) is not True:
+        _bad_state("apply", "existing_store", "could not verify private access")
+    return True
+
+
+def _windows_paths(state, manifest):
+    yield ".", state, True
+    previous = "previous/" + MANAGED in manifest["files"]
+    for rel in _dirs(manifest["project"], previous):
+        yield rel, state / rel, True
+    yield "manifest.json", _manifest_file(state), False
+    yield MANAGED, state / MANAGED, False
+    if previous:
+        yield "previous/" + MANAGED, state / "previous" / MANAGED, False
 
 
 def _atomic(path, data, sid, made, label):
@@ -491,7 +529,7 @@ def _atomic(path, data, sid, made, label):
         os.close(fd)
     try:
         if os.name == "nt":
-            _acl().set_security(stage, sid, directory=False)
+            _tighten(stage, sid, directory=False)
         else:
             os.chmod(stage, 0o600)
         os.replace(stage, path)
@@ -505,7 +543,7 @@ def _atomic(path, data, sid, made, label):
 
 def _plan(profile_path):
     profile = _load_profile("plan", profile_path)
-    state = _check_state("plan", profile["state_dir"])
+    state, _ = _check_state("plan", profile)
     return _emit({
         "actions": list(PLAN_ACTIONS),
         "command": "plan",
@@ -559,13 +597,24 @@ def _remaining(state):
 
 def _apply(profile_path):
     profile = _load_profile("apply", profile_path)
-    state = _check_state("apply", profile["state_dir"])
+    state, manifest = _check_state("apply", profile)
     source = _source()
-    choice, kept_rel = _decide(state, source)
+    choice, kept_rel = _decide(state, source, manifest)
     if choice in ("same", "keep"):
+        changes = []
+        if os.name == "nt":
+            sid = _sid()
+            for rel, path, directory in _windows_paths(state, manifest):
+                kind = _kind(path)
+                if kind == "missing" and choice == "keep":
+                    continue
+                if kind != ("dir" if directory else "file"):
+                    _bad_state("apply", "existing_store")
+                if _tighten(path, sid, directory=directory):
+                    changes.append(rel)
         return _emit({
-            "changed": False,
-            "changes": [],
+            "changed": bool(changes),
+            "changes": changes,
             "command": "apply",
             "kept": [] if choice == "same" else [kept_rel],
             "status": "ok",
@@ -590,6 +639,8 @@ def _apply(profile_path):
         files[MANAGED] = _sha(source)
         changes.append(MANAGED)
         payload = _manifest(project, files, choice == "upgrade", state)
+        if not payload["privacy"]["restricted"]:
+            _bad_state("apply", "existing_store", "could not verify private access")
         _atomic(_manifest_file(state), _dump(payload), sid, made, "manifest.json")
         changes.append("manifest.json")
     except Exception as exc:
@@ -718,7 +769,7 @@ def _round_trip(state, body):
 
 def _doctor(profile_path, body_file):
     profile = _load_profile("doctor", profile_path)
-    state = _check_state("doctor", profile["state_dir"])
+    state, manifest = _check_state("doctor", profile)
     if body_file is None:
         body = BODY
     else:
@@ -731,7 +782,6 @@ def _doctor(profile_path, body_file):
     version = "{}.{}.{}".format(*sys.version_info[:3])
     python_ok = sys.version_info >= (3, 11)
     free = _free(state) if _kind(state) == "dir" or _kind(state.parent) == "dir" else 0
-    manifest = _load_manifest(state) if _kind(state) == "dir" else None
     mismatched = []
     if manifest is None:
         mismatched.append(MANAGED)
@@ -743,7 +793,11 @@ def _doctor(profile_path, body_file):
                 mismatched.append(rel)
     manifest_status = "ok" if manifest is not None and not mismatched else "fail"
     if os.name == "nt":
-        privacy_ok = manifest_status == "ok" and _privacy(state)["restricted"]
+        privacy_ok = manifest_status == "ok" and manifest.get("project") == profile["project"] and all(
+            _kind(path) == ("dir" if directory else "file")
+            and _owned(path) is True and _acl().restricted(path) is True
+            for _, path, directory in _windows_paths(state, manifest)
+        )
     else:
         info = state.stat() if _kind(state) == "dir" else None
         privacy_ok = (
@@ -773,11 +827,17 @@ def _doctor(profile_path, body_file):
     return _emit({"checks": checks, "command": "doctor", "status": "ok" if healthy else "fail"}, 0 if healthy else 1)
 
 
-def _extras(state, known):
+def _extras(state, known, directories):
     found = []
     for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
         base = Path(dirpath)
-        dirnames[:] = [name for name in dirnames if _kind(base / name) != "symlink"]
+        for name in dirnames[:]:
+            rel = (base / name).relative_to(state).as_posix()
+            if _kind(base / name) == "symlink":
+                dirnames.remove(name)
+                found.append(rel)
+            elif rel not in directories:
+                found.append(rel)
         for name in filenames:
             rel = (base / name).relative_to(state).as_posix()
             if rel != "manifest.json" and rel not in known:
@@ -787,10 +847,9 @@ def _extras(state, known):
 
 def _undo(profile_path):
     profile = _load_profile("undo", profile_path)
-    state = _check_state("undo", profile["state_dir"])
+    state, manifest = _check_state("undo", profile)
     if _kind(state) == "missing":
         return _emit({"command": "undo", "kept": [], "removed": [], "status": "ok"}, 0)
-    manifest = _load_manifest(state)
     if manifest is None:
         _bad_state("undo", "existing_store")
     removed = []
@@ -809,17 +868,12 @@ def _undo(profile_path):
             continue
         path.unlink()
         removed.append(rel)
-    known = set(files)
-    kept.extend(rel for rel in _extras(state, known) if rel not in kept)
-    if kept:
-        return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
-    manifest_path = _manifest_file(state)
-    if _kind(manifest_path) == "file":
-        manifest_path.unlink()
-        removed.append("manifest.json")
     directories = manifest.get("directories", [])
     if not isinstance(directories, list):
         directories = []
+    kept.extend(rel for rel in _extras(state, set(files), directories) if rel not in kept)
+    if kept:
+        return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
     for rel in sorted((item for item in directories if isinstance(item, str)), key=len, reverse=True):
         path = _safe(state, rel)
         if path is None or _kind(path) != "dir":
@@ -829,6 +883,10 @@ def _undo(profile_path):
         except OSError:
             kept.append(rel)
     if not kept:
+        manifest_path = _manifest_file(state)
+        if _kind(manifest_path) == "file":
+            manifest_path.unlink()
+            removed.append("manifest.json")
         try:
             state.rmdir()
         except OSError:

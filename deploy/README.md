@@ -11,9 +11,15 @@ python deploy/setup.py doctor --profile PROFILE --local
 python deploy/setup.py undo --profile PROFILE
 ```
 
-`plan` only reads. `apply` writes inside `state_dir`: a private copy at `core/currierforge.py`, `manifest.json` and an empty `projects/PROJECT/store` directory. The manifest records `sync_database_created` as false. No sync database is created. A second `apply` changes nothing. A managed file you edited is left as it is. When the reviewed core is newer and the installed file still matches the manifest, the previous bytes are kept under `previous/` before the new copy is written.
+`plan` only reads. `apply` writes a private copy at `core/currierforge.py`, `manifest.json` and an empty `projects/PROJECT/store` directory inside `state_dir`. The manifest records `sync_database_created` as false. No sync database is created. Use a separate directory for each project. Both `plan` and `apply` refuse a different project with `project_mismatch`, including during an upgrade.
 
-On Linux, `state_dir` is mode `0700`. On Windows it gets an owner-only access list with inheritance protected. POSIX mode `0700` is not applied. Administrators and the system account can still take ownership. Parent directories are left as they are. When apply runs elevated, a directory owned by the Administrators group counts as its own, so another administrator's directory is not told apart by owner, while a nonempty directory without an installer manifest is still refused. If Windows cannot set the owner while it writes the access list, the owner is left as it was.
+A second `apply` leaves a healthy installation unchanged. It preserves any edits you made to a managed file. When the reviewed core is newer and the installed file still matches the manifest, the previous bytes are kept under `previous/` before the new copy is written.
+
+On Linux, `state_dir` is mode `0700`. On Windows, `apply` checks and repairs the access lists on the state directory, managed directories, manifest and managed files, including on repeat runs. Each list must block inheritance from its parent and grant full control only to the installing user. `doctor --local` reports a failed privacy check if these permissions change. Repairs leave ownership and parent directories alone.
+
+Administrators and the system account can still take ownership. When running elevated, the installer also accepts the Administrators group as the default owner. Ownership alone then cannot distinguish another administrator's directory. The installer still refuses a nonempty directory without its manifest.
+
+Use a fully absolute `state_dir` with a drive letter on Windows. The installer checks both the supplied and resolved paths. It refuses paths inside the clone, paths that overlap the default store, and paths through symbolic links or Windows junctions.
 
 The installer refuses a UNC path, a Windows drive that is remote, unknown or missing, and a Linux path on a network or host-shared mount. A remote disk that presents itself as a local fixed disk, such as iSCSI or a network block device, is not detected.
 
@@ -25,6 +31,6 @@ If doctor is killed, a directory whose name starts with `doctor-` can remain und
 
 The installer does not use `BUS_DIR` to choose where to write. It sets `BUS_DIR` only for the doctor check's own child, and points `HOME`, `USERPROFILE`, `LOCALAPPDATA` and `XDG_STATE_HOME` at that child's scratch directory.
 
-A profile in this step has `runtime` `windows` or `linux`, `relay.mode` `none` and `memory.mode` `disabled`. `trust_anchor_ref` and every `[secrets]` value must be `env:NAME` or `file:PATH`. Those references are not opened and are not printed.
+A profile in this step has `runtime` `windows` or `linux`, `relay.mode` `none` and `memory.mode` `disabled`. `trust_anchor_ref` and every `[secrets]` value must be `env:NAME` or `file:PATH`. A file path cannot be blank. Those references are not opened and are not printed.
 
-`undo` deletes a managed file only when its bytes still match the manifest. A project store that holds data, a file you edited and anything else the installer did not create are kept. When nothing remains, `state_dir` is removed. Running `undo` again is safe.
+`undo` deletes a managed file only when its bytes still match the manifest. It keeps and reports project data, edited files and unmanaged directories, even empty ones. It retains the manifest while those items remain, so you can run `undo` again. When nothing remains, it removes `state_dir`.

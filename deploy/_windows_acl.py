@@ -4,12 +4,9 @@ import ctypes
 from ctypes import wintypes
 
 
-# Everyone, Authenticated Users, and Builtin Users. Names change with the
-# display language. These SIDs do not.
-_WORLD = {"S-1-1-0", "S-1-5-11", "S-1-5-32-545"}
-# Write, append, delete, change the list, take ownership, or generic write/all.
-_WRITE = 0x500D0116
-_INHERIT_ONLY = 0x08
+_PROTECTED_DACL = 0x1000
+_INHERIT_FILES_AND_DIRS = 0x03
+_FULL_FILE_ACCESS = 0x1F01FF
 _ALLOWED = 0
 _DENIED = 1
 
@@ -155,19 +152,13 @@ def create_directory(path, sid):
 def set_security(path, sid, *, directory):
     kernel, security = _libraries()
     inherit = "OICI" if directory else ""
-    owner_sid = default_owner()
-    descriptor = _descriptor(security, f"O:{owner_sid}D:P(A;{inherit};FA;;;{sid})")
+    descriptor = _descriptor(security, f"D:P(A;{inherit};FA;;;{sid})")
     setter = security.SetFileSecurityW
     setter.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p)
     setter.restype = wintypes.BOOL
     try:
-        if setter(str(path), 0x80000005, descriptor):
-            return
-        error = ctypes.get_last_error()
-        # The owner write is unnecessary when this token already owns the object.
-        if owner(path) in {sid, owner_sid} and setter(str(path), 0x80000004, descriptor):
-            return
-        raise OSError(error, "cannot set a private access list")
+        if not setter(str(path), 0x80000004, descriptor):
+            raise OSError(ctypes.get_last_error(), "cannot set a private access list")
     finally:
         kernel.LocalFree(descriptor)
 
@@ -226,25 +217,26 @@ def _ace(security, dacl, index):
 
 
 def restricted(path):
-    """True only when the list was read and world SIDs have no write on this directory.
-
-    None means the list could not be read. Never returns True on a guess.
-    """
+    """Require the protected, single-user grant we create. None means unreadable."""
     try:
         kernel, security, dacl, descriptor = _dacl(path)
     except OSError:
         return None
     try:
-        if not dacl:
+        if not dacl or _Acl.from_address(dacl.value).count != 1:
             return False
-        count = _Acl.from_address(dacl.value).count
-        for index in range(count):
-            kind, flags, mask, sid = _ace(security, dacl, index)
-            if kind != _ALLOWED or flags & _INHERIT_ONLY:
-                continue
-            if sid in _WORLD and mask & _WRITE:
-                return False
-        return True
+        query = security.GetSecurityDescriptorControl
+        query.argtypes = (
+            ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
+        )
+        query.restype = wintypes.BOOL
+        control, revision = wintypes.WORD(), wintypes.DWORD()
+        if not query(descriptor, ctypes.byref(control), ctypes.byref(revision)):
+            return None
+        if not control.value & _PROTECTED_DACL:
+            return False
+        flags = _INHERIT_FILES_AND_DIRS if path.is_dir() else 0
+        return _ace(security, dacl, 0) == (_ALLOWED, flags, _FULL_FILE_ACCESS, account_sid())
     except (OSError, Unreadable, ValueError):
         return None
     finally:
