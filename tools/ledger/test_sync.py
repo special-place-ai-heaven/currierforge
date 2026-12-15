@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+import re
 import sys
 import unittest
 from unittest.mock import patch
@@ -40,12 +41,39 @@ def event(action="completed", *, conclusion="success", attempt=1, run_id=101,
             "workflow": {"name": "CI", "path": ".github/workflows/ci.yml"}}
 
 
+def signal(run_id=201, **kwargs):
+    payload = event(run_id=run_id, **kwargs)
+    for key in ("workflow", "workflow_run"):
+        payload[key].update(name="Ledger push", path=".github/workflows/ledger-push.yml")
+    return payload
+
+
+def dispatch(push_id="301"):
+    return {"ref": "refs/heads/main", "repository": {"full_name": REPO},
+            "inputs": {"push_id": push_id}}
+
+
+def push(**fields):
+    return {"id": "9001", "type": "PushEvent", "repo": {"name": REPO, "id": 42},
+            "actor": {"login": "contributor"}, "created_at": "2026-12-15T08:00:00Z",
+            "payload": {"push_id": 301, "ref": "refs/heads/feature/one", "head": FIRST,
+                        "before": SECOND, **fields}}
+
+
+def rows(ledger, sha=FIRST):
+    return [line for line in ledger.data.decode().splitlines() if f"/commit/{sha}" in line]
+
+
 class Ledger:
-    def __init__(self, data=INITIAL, competing=None):
+    def __init__(self, data=INITIAL, competing=None, evidence=()):
         self.data = data
         self.competing = competing
+        self.evidence = evidence
         self.writes = []
         self.reads = 0
+
+    def events(self):
+        return list(self.evidence)
 
     def read(self):
         self.reads += 1
@@ -174,6 +202,151 @@ class SyncTests(unittest.TestCase):
                     sync(event(run_id=102, sha=SECOND), ledger)
                 self.assertEqual(ledger.writes, [])
                 self.assertEqual(ledger.data, data)
+
+    def test_signal_is_not_ci_and_late_ci_replaces_missing_result(self):
+        ledger = Ledger()
+        sync(signal(), ledger)
+        [row] = rows(ledger)
+        self.assertIn("no ci observed", row.lower())
+        self.assertNotRegex(row.lower(), r"pending|success")
+        self.assert_no_write(ledger, signal())
+        sync(event("requested"), ledger)
+        [row] = rows(ledger)
+        self.assertIn("pending", row.lower())
+        sync(event(), ledger)
+        [row] = rows(ledger)
+        self.assertIn("[success]", row)
+        self.assertIn("/actions/runs/101/attempts/1", row)
+        self.assertNotIn("no ci observed", row.lower())
+        self.assert_no_write(ledger, signal())
+
+    def test_ci_first_preserves_latest_attempt_when_signal_arrives(self):
+        ledger = Ledger()
+        sync(event(attempt=2, conclusion="failure"), ledger)
+        sync(signal(), ledger)
+        self.assert_no_write(ledger, signal())
+        self.assert_no_write(ledger, event())
+        [row] = rows(ledger)
+        self.assertIn("/actions/runs/201)", row)
+        self.assertIn("[failure]", row)
+        self.assertIn("/actions/runs/101/attempts/2", row)
+
+    def test_signal_correlation_requires_branch_and_exact_commit(self):
+        ledger = Ledger()
+        sync(signal(), ledger)
+        sync(signal(202, branch="feature/two"), ledger)
+        sync(signal(203, sha=SECOND), ledger)
+        sync(event(), ledger)
+        self.assertEqual(len(rows(ledger)), 2)
+        [other] = rows(ledger, SECOND)
+        self.assertIn("no ci observed", other.lower())
+        [first] = [row for row in rows(ledger) if "feature/one" in row]
+        [second] = [row for row in rows(ledger) if "feature/two" in row]
+        self.assertIn("[success]", first)
+        self.assertIn("no ci observed", second.lower())
+
+    def test_distinct_signal_runs_for_same_commit_are_not_redeliveries(self):
+        ledger = Ledger()
+        sync(signal(), ledger)
+        sync(signal(202), ledger)
+        self.assertEqual(len(rows(ledger)), 2)
+        self.assert_no_write(ledger, signal())
+        self.assert_no_write(ledger, signal(202))
+
+    def test_signal_filters_ledger_and_writer(self):
+        self.assert_no_write(Ledger(), signal(branch="wiki-ledger"), "ignored")
+        writer = signal()
+        writer["workflow_run"].update(name="Ledger sync", path=".github/workflows/ledger-sync.yml")
+        self.assert_no_write(Ledger(), writer, "ignored")
+
+    def test_canonical_result_edit_rejected_on_first_read_and_on_conflict(self):
+        good = Ledger()
+        sync(event(), good)
+        edited = good.data.replace(b"[success]", b"[failure]", 1)
+        self.assertNotEqual(edited, good.data)
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                ledger = Ledger(good.data, competing=edited) if conflict else Ledger(edited)
+                with self.assertRaises(LedgerError):
+                    sync(event(run_id=102, sha=SECOND), ledger)
+                self.assertEqual(len(ledger.writes), int(conflict))
+                self.assertEqual(ledger.data, edited)
+
+    def test_populated_section_requires_well_formed_digest_even_on_duplicate(self):
+        good = Ledger()
+        sync(event(), good)
+        [digest] = [line for line in good.data.splitlines(keepends=True)
+                    if re.search(rb"[0-9a-f]{64}", line)]
+        generated = good.data.split(START + b"\n", 1)[1].split(digest, 1)[0]
+        self.assertIn(hashlib.sha256(generated).hexdigest().encode(), digest)
+        for replacement in (b"", re.sub(rb"[0-9a-f]{64}", b"broken", digest)):
+            with self.subTest(replacement=replacement):
+                damaged = good.data.replace(digest, replacement, 1)
+                ledger = Ledger(damaged)
+                with self.assertRaises(LedgerError):
+                    sync(event(), ledger)
+                self.assertEqual(ledger.writes, [])
+                self.assertEqual(ledger.data, damaged)
+
+    def test_manual_evidence_correlates_with_signal_and_ci_in_either_order(self):
+        for order in ((dispatch(), signal(), event()), (event(), signal(), dispatch()),
+                      (signal(), dispatch(), event()), (dispatch(), event(), signal())):
+            with self.subTest(first=order[0].get("action"), last=order[-1].get("action")):
+                ledger = Ledger(EDIT + INITIAL + EDIT, evidence=[push(push_id=999, head=SECOND), push()])
+                for payload in order:
+                    sync(payload, ledger)
+                    [row] = rows(ledger)
+                    if payload is order[0] and "inputs" in payload:
+                        self.assertIn("no ci observed", row.lower())
+                        self.assertIn("feature/one", row)
+                        self.assertIn("2026-12-15T08:00:00Z", row)
+                self.assertIn("[success]", row)
+                self.assertIn("push 301", row)
+                self.assertIn("/actions/runs/201)", row)
+                self.assertIn("/actions/runs/101/attempts/1", row)
+                self.assertTrue(ledger.data.startswith(EDIT + MANUAL + START))
+                self.assertTrue(ledger.data.endswith(END + b"\n" + EDIT))
+                self.assert_no_write(ledger, dispatch())
+
+    def test_manual_tag_push_is_recorded_without_inventing_ci(self):
+        ledger = Ledger(evidence=[push(ref="refs/tags/v1.2.3")])
+        sync(dispatch(), ledger)
+        [row] = rows(ledger)
+        self.assertIn("v1.2.3", row)
+        self.assertIn("no ci observed", row.lower())
+
+    def assert_refused(self, payload, evidence):
+        ledger = Ledger(evidence=evidence)
+        try:
+            result = sync(payload, ledger)
+        except LedgerError:
+            pass
+        else:
+            self.assertEqual(result, "ignored")
+        self.assertEqual(ledger.writes, [])
+        self.assertEqual(ledger.data, INITIAL)
+
+    def test_manual_dispatch_needs_main_fixed_repo_and_positive_decimal_id(self):
+        for bad in ("", "0", "-301", "+301", " 301", "301.0", "301\n", 301, None):
+            with self.subTest(push_id=bad):
+                self.assert_refused(dispatch(bad), [push()])
+        for change in ({"ref": "refs/heads/feature/one"}, {"ref": "refs/tags/main"},
+                       {"repository": {"full_name": "other/currierforge"}}, {"inputs": {}}):
+            with self.subTest(change=change):
+                self.assert_refused(dispatch() | change, [push()])
+
+    def test_manual_catchup_refuses_missing_ambiguous_or_wrong_evidence(self):
+        cases = [
+            [], [push(push_id=302)], [push(), dict(push(head=SECOND), id="9002")],
+            [dict(push(), type="CreateEvent")], [dict(push(), repo={"name": "other/currierforge"})],
+            [dict(push(), created_at="2026-02-31T08:00:00Z")], [dict(push(), created_at="")],
+            [push(ref="refs/pull/42/head")], [push(ref="refs/heads/wiki-ledger")],
+            [push(head="0" * 40)], [push(head=FIRST[:-1])], [push(head="g" * 40)],
+            [dict(push(), actor={"login": "github-actions[bot]"})],
+        ]
+        for index, evidence in enumerate(cases):
+            with self.subTest(case=index):
+                self.assert_refused(dispatch(), evidence)
 
     def test_persistent_conflicts_stop_after_bounded_retries(self):
         class Busy(Ledger):
