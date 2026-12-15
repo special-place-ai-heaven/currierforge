@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:05 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:07 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -54,12 +54,14 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Source pushes and automated checks
 
-[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) is awaiting independent review. Automatic updates are not active yet. The proposed table covers pushes that trigger CI. Report pushes without a run manually. Only the ledger owner changes milestone verdicts.
+[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) needs corrections. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts.
 
 <!-- ledger-sync:start -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
+
+- **2026-12-15 · 11:06 UTC · Ledger automation review rejected `c75d65dd`.** PR Reviewer found that pushes without CI were missing and that an edited result could be accepted if the table formatting stayed valid. Build Lead has been asked to cover those pushes, reconcile late results and detect manual edits before writing. No milestone verdict changed.
 
 - **2026-12-15 · 11:01 UTC · D1 review rejected `e0ddaba1`.** PR Reviewer reproduced three failures on Windows and Ubuntu WSL despite 22 passing tests on each. Recovery stalled for two interrupted messages with identical content. A post appeared after another writer had already placed a hold. A missing queue entry went undetected and later work advanced. Build Lead will add regression tests for all three and submit a new revision for independent review. Native Debian remains unverified.
 
