@@ -40,10 +40,12 @@ If an upgrade is killed, or the record stays after a failure, run `apply` again 
 If it refuses because `previous/core/currierforge.py` changed, make sure no installer command is running and nothing else is editing these files. Copy your version to a safe place outside `state_dir` first. Then compare the SHA-256 of `core/currierforge.py` with the hashes in `manifest.json`:
 
 - **Core matches `files`, and `files` lists no backup:** move your version out, leave the backup path empty and run `apply` again.
-- **Core matches `files`, and `files` lists a backup:** put back the exact bytes of that listed backup and run `apply` again. An empty path is refused. If the upgrade had already replaced that backup and you no longer have those bytes, the next rule applies instead.
-- **Core matches `pending`:** the backup must be the file the installer wrote, with the hash listed for it in `pending`. An empty path is refused. On Linux you can put back the exact bytes with mode `0600`. On Windows a copy you put back normally inherits its access list, and `apply` refuses it.
+- **Core matches `files`, and `files` lists a backup:** put back either the exact bytes of that listed backup, or a private copy whose hash matches the backup in `pending`. An empty path is refused. If you no longer have the listed backup, first check that the SHA-256 of the current core equals the backup hash in `pending`. Only then use a private copy of that core as the backup. Run `apply` again.
+- **Core matches `pending`:** only a private backup whose hash matches the backup in `pending` works. An empty path and the older listed backup are both refused. Run `apply` again once it is in place.
 
-If you do not have the required bytes, stop. Keep every file, including `manifest.json`, exactly as it is, and do not run `apply` or `undo` again.
+A private copy is a regular file that your account owns, with no other hard links. On Linux its mode is `0600`. On Windows it needs the same protected, owner-only access list that the installer sets. A file you copy in normally inherits its access list instead, and `apply` refuses it.
+
+If you do not have the required bytes, cannot make the copy private or are not sure which case applies, stop. Keep every file, including `manifest.json`, exactly as it is, and do not run `apply` or `undo` again.
 
 Without a `pending` record, the installer never treats a file as its own because the contents match. When such a file blocks an upgrade, `apply` does not refuse. It exits 0 with `status` `ok`, lists the file in `kept` and does not upgrade. With a `pending` record that does not match, `apply` refuses and exits 2. If you placed a copy at `previous/core/currierforge.py` and `files` lists no backup, apply keeps your copy and does not upgrade until you move it elsewhere. If `files` lists a backup and you changed it, moving it is not enough. Save your version elsewhere, then put back the exact listed bytes. If you do not have them, leave everything in place and stop. An upgrade killed by an earlier draft of this installer left no record, so its files are kept as your edits.
 
