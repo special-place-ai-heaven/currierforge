@@ -2,7 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, closing
+from contextlib import ExitStack, chdir, closing
 import csv
 from copy import deepcopy
 import hashlib
@@ -14,10 +14,12 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from threading import Barrier
 import time
 import unittest
+from unittest import mock
 
 from tests.deployment import contract
 
@@ -702,6 +704,182 @@ class RelayTests(unittest.TestCase):
         self.reject("forbidden", lambda: local.submit(wire(self.fixture["task"])))
         self.reject("forbidden", lambda: remote.pull())
         self.assertEqual(self.submit(self.fixture["task"]), local_id)
+
+    def test_d1_lookup_returns_only_the_callers_exact_admission_and_changes_nothing(self):
+        task = self.fixture["multi_task"]
+        raw = wire(task)
+        lead = self.session(LEAD)
+        self.assertTrue(callable(getattr(lead, "lookup", None)), "D1 requires the read-only admission lookup")
+        before = self.saved()
+        self.assertIsNone(lead.lookup(raw))
+        self.assertEqual(self.saved(), before)
+        event = self.submit(task)
+        before = self.saved()
+        self.assertEqual(lead.lookup(raw), event)
+        for principal in (BUILDER, PEER):
+            with self.subTest(caller=principal):
+                self.reject("forbidden", lambda: self.session(principal).lookup(raw))
+        for changed in (
+            wire(dict(task, to=list(reversed(task["to"])))),
+            wire(dict(task, body_b64=base64.b64encode(b"other\n").decode())),
+            raw + b"\n", raw[:-1], b"", wire([task["request_id"]]), wire(dict(project="A", sender="LEAD")),
+        ):
+            with self.subTest(changed=changed):
+                self.reject(("conflict", "invalid"), lambda: lead.lookup(changed))
+        for request_id in ("multi-", "multi-%", "*", "%"):
+            with self.subTest(request_id=request_id):
+                try:
+                    found = lead.lookup(wire(dict(task, request_id=request_id)))
+                except self.RelayError as error:
+                    found = None
+                    self.assertEqual(error.code, "invalid")
+                self.assertIsNone(found)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.submit(task), event)
+        self.assertEqual(self.saved(), before)
+        page = self.pull(BUILDER)
+        self.assertEqual([(item["event_id"], wire(item["payload"])) for item in page["entries"]], [(event, raw)])
+        self.reopen()
+        self.reject("forbidden", lambda: lead.lookup(raw))
+
+    RIVAL = (
+        "import sqlite3, sys\n"
+        "db = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+        "try:\n"
+        "    db.execute('BEGIN IMMEDIATE')\n"
+        "    db.execute('CREATE TABLE IF NOT EXISTS rival_rows(id INTEGER PRIMARY KEY)')\n"
+        "    db.executemany('INSERT INTO rival_rows VALUES (?)', [(None,)] * 3)\n"
+        "    db.commit()\n"
+        "    print('wrote 3 rows')\n"
+        "except sqlite3.OperationalError:\n"
+        "    print('locked out')\n"
+    )
+
+    def rival_process(self):
+        """Another process tries once, without waiting, to take the write lock and commit three rows."""
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", self.RIVAL, str(self.path)], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return (done.stdout + done.stderr).strip()
+
+    def open_briefly(self):
+        """Open and close a second Relay on the busy store. Its connection waits 0.2 s instead of 10 s for
+        the lock; whether this open succeeds is not what the lock tests judge."""
+        connect = sqlite3.connect
+        with mock.patch.object(sqlite3, "connect", lambda *args, **kw: connect(*args, **dict(kw, timeout=0.2))):
+            self.open_relay(self.path).close()
+
+    LOCK_TRIALS = 5
+    LOCK_TOUCHES = ("nothing", "second relay", "second relay in another thread", "prepare_store")
+
+    def lock_trial(self, operation, point, kind, trial):
+        """Run one submit, pull or confirm. At `point` of its write transaction, touch the store again in
+        this process.
+
+        `clock` (submit only) is inside BEGIN IMMEDIATE before any row change. `begin` is the first statement
+        after BEGIN IMMEDIATE. `commit` is just before COMMIT, with the operation's rows written and not yet
+        committed. Return what the rival and the store show.
+        """
+        self.path = self.area / f"lock {operation} {point} {kind} {trial}" / "relay.sqlite"
+        handles = ExitStack()
+        self.addCleanup(handles.close)
+        seen = {}
+
+        def touch():
+            if seen:
+                return
+            seen["touch"] = "done"
+            try:
+                if kind == "second relay":
+                    self.open_briefly()
+                elif kind == "second relay in another thread":
+                    with ThreadPoolExecutor(1) as pool:
+                        pool.submit(self.open_briefly).result()
+                elif kind == "prepare_store":
+                    importlib.import_module("_relay_store").prepare_store(
+                        os.fsdecode(self.path), importlib.import_module("relay")._SCHEMA_VERSION, handles)
+            except Exception as error:  # the outcome of the second touch is not what these tests judge
+                seen["touch"] = repr(error)
+            seen["rival during"] = self.rival_process()
+
+        plain = self.ClockedRelay
+
+        class Touched(plain):
+            def _utc_seconds(self):
+                if point == "clock":
+                    touch()
+                return super()._utc_seconds()
+
+        self.ClockedRelay = Touched if operation == "submit" else plain
+        try:
+            self.reopen()
+        finally:
+            self.ClockedRelay = plain
+        if operation != "submit":
+            self.submit(self.fixture["task"])
+        if operation == "confirm":
+            page = self.pull(BUILDER)
+            for entry in page["entries"]:
+                self.apply(BUILDER, page, entry)
+            raw = self.confirmation(page, page["entries"][-1]["position"])
+        session = self.session(LEAD if operation == "submit" else BUILDER)
+        began = []
+
+        def traced(statement):
+            statement = statement.strip().upper()
+            if (point == "commit" and statement.startswith("COMMIT")
+                    or point == "begin" and began and not statement.startswith("BEGIN")):
+                touch()
+            if statement.startswith("BEGIN"):
+                began.append(statement)
+
+        self.relay._db.set_trace_callback(traced)
+        self.relay.test_now = 10 if operation == "submit" else 20
+        try:
+            if operation == "submit":
+                seen["operation"] = "admitted" if session.submit(wire(self.fixture["task"])) else "empty"
+            elif operation == "pull":
+                seen["operation"] = f"pulled {len(json.loads(session.pull())['entries'])}"
+            else:
+                seen["operation"] = session.confirm(raw)
+        except self.RelayError as error:
+            seen["operation"] = f"refused {error.code}"
+        self.relay._db.set_trace_callback(None)
+        seen["rival after"] = self.rival_process()
+        self.close_relay()
+        with closing(sqlite3.connect(self.path)) as db:
+            seen["events"] = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            seen["rival rows"] = db.execute("SELECT COUNT(*) FROM rival_rows").fetchone()[0]
+            seen["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
+        return seen
+
+    LOCK_KEPT = {"rival during": "locked out", "rival after": "wrote 3 rows",
+                 "events": 1, "rival rows": 3, "integrity": "ok"}
+    LOCK_RESULT = {"submit": "admitted", "pull": "pulled 1", "confirm": "confirmed"}
+
+    def assert_lock_kept(self, operation, point):
+        """The touch "nothing" is the control: the same trial with no second use of the store."""
+        expected = dict(self.LOCK_KEPT, operation=self.LOCK_RESULT[operation])
+        for kind in self.LOCK_TOUCHES:
+            for trial in range(self.LOCK_TRIALS):
+                with self.subTest(point=point, touch=kind, trial=trial):
+                    seen = self.lock_trial(operation, point, kind, trial)
+                    self.assertEqual({key: seen.get(key) for key in expected}, expected, seen)
+
+    def test_r1_second_open_or_store_check_keeps_another_process_locked_out(self):
+        self.assert_lock_kept("submit", "clock")
+
+    def test_r1_uncommitted_admission_is_never_mixed_with_another_writer(self):
+        self.assert_lock_kept("submit", "commit")
+
+    def test_r1_pull_keeps_another_process_locked_out(self):
+        for point in ("begin", "commit"):
+            self.assert_lock_kept("pull", point)
+
+    def test_r1_confirm_keeps_another_process_locked_out(self):
+        for point in ("begin", "commit"):
+            self.assert_lock_kept("confirm", point)
 
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])

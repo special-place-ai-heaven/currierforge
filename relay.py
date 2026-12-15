@@ -211,6 +211,9 @@ class _RelaySession:
     def submit(self, raw):
         return self._relay._submit(self._relay._session_principal(self), raw)
 
+    def lookup(self, raw):
+        return self._relay._lookup(self._relay._session_principal(self), raw)
+
     def pull(self, *, cursor=None, limit=50):
         return self._relay._pull(self._relay._session_principal(self), cursor=cursor, limit=limit)
 
@@ -643,6 +646,32 @@ class Relay:
         # An expiry is a committed observation. Other errors still roll back.
         if retired:
             raise RelayError("stale")
+        return event_id
+
+    def _lookup(self, principal, raw):
+        """Return the event ID that already admitted these exact bytes, or None. Change nothing."""
+        kind, payload = _payload(raw)
+        project, source_device, source_actor = self._principal(principal)
+        actor, key, _ = _identity(kind, payload)
+        if (project, source_actor) != (payload["project"], actor):
+            raise RelayError("forbidden")
+        key = _wire(key).decode("utf-8")
+        event_id = self._event_id(project, kind, key)
+        with self._transaction():
+            self._check_store()
+            prior = self._retained(project, kind, key, event_id)
+            if prior is None:
+                return None
+            if (prior["source_device"], prior["source_actor"]) != (source_device, source_actor):
+                raise RelayError("forbidden")
+            self._event(prior)
+            if prior["payload"] != raw:
+                raise RelayError("conflict")
+            if self._db.execute(
+                    """SELECT 1 FROM retired_event_keys WHERE event_id = :event_id
+                       UNION ALL SELECT 1 FROM retirements WHERE event_id = :event_id LIMIT 1""",
+                    {"event_id": event_id}).fetchone():
+                raise RelayError("stale")
         return event_id
 
     def _destinations(self, principal, kind, payload, parent_id, now):

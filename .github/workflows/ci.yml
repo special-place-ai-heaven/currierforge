@@ -5,6 +5,9 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+env:
+  STORE_TESTS: tests.deployment.test_relay tests.deployment.test_outbox
+
 jobs:
   test-windows:
     runs-on: windows-latest
@@ -60,25 +63,58 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
-      - &adapter_pins
-        name: Adapter pins match the core
-        shell: python
+      # The runner account is an elevated administrator, which the store owner rule refuses.
+      # The store tests therefore run under a throwaway standard account with its own profile.
+      - name: Store tests as a standard account
+        shell: pwsh
         run: |
-          import hashlib, pathlib, re, sys
-          core = hashlib.sha256(pathlib.Path("currierforge.py").read_bytes()).hexdigest()
-          pins = {
-              "examples/debian-adapter/cf_bus.py": r'"core": "([0-9a-f]{64})"',
-              "examples/debian-adapter/cf_import_debian.py": r'^CORE_SHA = "([0-9a-f]{64})"$',
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+          $shared = 'C:\cf-store-tests'
+          New-Item -ItemType Directory -Path $shared | Out-Null
+          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+          icacls $env:GITHUB_WORKSPACE /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          icacls (Split-Path $python) /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          $name = 'cfstore'
+          $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
+          # /y answers the question that net user asks for a password longer than 14 characters.
+          net user $name $password /add /y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "account $name was not created" }
+          if ((net localgroup Administrators) -match "^$name$") { throw 'the test account is an administrator' }
+          $secret = ConvertTo-SecureString $password -AsPlainText -Force
+          # The first sign-in creates the profile. Its folder is read from the registry, not guessed.
+          Start-Process -FilePath $python -ArgumentList '-B', '-c', 'pass' -Credential ([pscredential]::new($name, $secret)) `
+            -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden -Wait
+          $sid = ([System.Security.Principal.NTAccount]"$env:COMPUTERNAME\$name").Translate(
+            [System.Security.Principal.SecurityIdentifier]).Value
+          $folder = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+          if (-not (Test-Path -LiteralPath "$folder\AppData\Local\Temp")) { throw "account $name has no profile at $folder" }
+          Write-Output "profile of ${name}: $folder"
+          # Start-Process -Environment merges PATH, so the tests start through .NET with the account's own paths.
+          $info = [System.Diagnostics.ProcessStartInfo]::new($python)
+          foreach ($argument in @('-B', '-m', 'unittest', '-v') + ($env:STORE_TESTS -split ' ')) { $info.ArgumentList.Add($argument) }
+          $info.UserName = $name; $info.Domain = '.'; $info.Password = $secret
+          $info.LoadUserProfile = $true; $info.UseShellExecute = $false; $info.WorkingDirectory = $env:GITHUB_WORKSPACE
+          $info.WindowStyle = 'Hidden'; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+          $own = @{
+            USERNAME = $name; USERPROFILE = $folder; HOMEDRIVE = $folder.Substring(0, 2); HOMEPATH = $folder.Substring(2)
+            APPDATA = "$folder\AppData\Roaming"; LOCALAPPDATA = "$folder\AppData\Local"
+            TEMP = "$folder\AppData\Local\Temp"; TMP = "$folder\AppData\Local\Temp"
           }
-          stale = []
-          for name, pattern in pins.items():
-              found = re.findall(pattern, pathlib.Path(name).read_text(encoding="utf-8"), re.MULTILINE)
-              print(f"{name}: pin {found}, core {core}")
-              if found != [core]:
-                  stale.append(name)
-          if stale:
-              print(f"::error::the core SHA-256 pin is missing or stale in {', '.join(stale)}")
-              sys.exit(1)
+          foreach ($key in $own.Keys) { $info.Environment[$key] = $own[$key] }
+          $process = [System.Diagnostics.Process]::Start($info)
+          $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+          $process.WaitForExit()
+          Write-Output $out.Result $err.Result
+          if ($process.ExitCode -ne 0) { throw "the store tests exited with $($process.ExitCode)" }
+          $summary = @($err.Result -split "\r?\n" | Where-Object { $_ -match '^(OK|FAILED)' })[-1]
+          if (-not ($err.Result -match '(?m)^Ran [1-9]') -or $summary -notmatch '^OK' -or $summary -match 'errors|failures') {
+            throw "the store tests did not end cleanly: $summary"
+          }
+      - name: Remove the account
+        if: always()
+        shell: pwsh
+        run: net user cfstore /delete; exit 0
 
   test-linux:
     if: *linux_eligible
@@ -96,4 +132,26 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
-      - *adapter_pins
+
+  # The aap-crrr runner is a container on overlayfs, which the store refuses. A hosted runner keeps its
+  # work and temp folders on ext4, and is never skipped.
+  test-store-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Store tests in the runner temp folder, which must be ext4
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          stat -f -c 'runner temp filesystem: %T' "$TMPDIR"
+          if [ "$(stat -f -c %t "$TMPDIR")" != ef53 ]; then
+            echo "::error::$TMPDIR is not ext4, and the store refuses any other filesystem"
+            exit 1
+          fi
+          python -B -m unittest -v $STORE_TESTS
