@@ -628,6 +628,19 @@ class RelayTests(unittest.TestCase):
                     expected = "reconcile" if phase == "damaged proof" else "gap"
                     self.assertEqual((result, self.saved() == before), (expected, True))
 
+    def test_answer_reaches_only_the_original_sender_in_the_same_thread(self):
+        parent = self.submit(self.fixture["multi_task"])
+        for principal in (BUILDER, PEER):
+            page = self.pull(principal)
+            self.apply(principal, page, page["entries"][0])
+        answer = dict(self.fixture["answer"], parent=parent)
+        for wrong in ({"thread": "other"}, {"to": ["PEER"]}, {"to": ["LEAD", "PEER"]}):
+            with self.subTest(**wrong):
+                self.reject("forbidden", lambda: self.submit_raw(BUILDER, wire(dict(answer, **wrong)), now=20))
+        event = self.submit(answer, BUILDER, now=20)
+        self.assertEqual([entry["event_id"] for entry in self.pull(LEAD)["entries"]], [event])
+        self.assertEqual([entry["event_id"] for entry in self.pull(PEER)["entries"]], [parent])
+
     def test_c2_linked_returns_work_after_application_before_parent_confirmation(self):
         parent = self.submit(self.fixture["multi_task"])
         builder = self.pull(BUILDER)

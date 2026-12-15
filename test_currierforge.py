@@ -1319,6 +1319,7 @@ class CurrierForge(unittest.TestCase):
         ('--from', 'A;B', b';'),
         ('--to', '@all', b'@ALL'),
         ('--to', '@Team', b'@ALL'),
+        ('--to', 'B,@ALL', b'@ALL'),
     )
 
     def test_post_refuses_pipe_semicolon_and_other_at_names_and_writes_nothing(self):

@@ -1309,6 +1309,30 @@ class OutboxTests(unittest.TestCase):
                 with self.box() as box:
                     self.assertEqual(box.local_id("current"), seen[approved])
 
+    def test_answer_goes_only_to_the_original_sender_in_the_same_thread(self):
+        answer = dict(self.fixture["answer"], parent="task")
+        for wrong in ({"thread": "other"}, {"to": ["LEAD", "PEER"]}):
+            with self.subTest(side="sender", **wrong):
+                self.fresh()
+                with self.box("BUILDER") as box:
+                    box.receive("task", self.task)
+                    applied(box, "task")
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        box.enqueue(wire(dict(answer, **wrong)))
+                    self.assertEqual(box.pending(), [])
+                    self.assertEqual(box.enqueue(wire(answer)), 1)
+            with self.subTest(side="recipient", **wrong):
+                self.fresh()
+                with self.box("LEAD") as box:
+                    position = box.enqueue(self.task)
+                    box.submit(position, lambda raw: "task")
+                    box.materialize(position)
+                    before = self.history()
+                    box.receive("answer", wire(dict(answer, **wrong)))
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        applied(box, "answer")
+                    self.assertEqual(self.history(), before)
+
     def test_post_restart_in_both_directions(self):
         for actor in ("BUILDER", "LEAD"):
             inbound = actor == "BUILDER"
