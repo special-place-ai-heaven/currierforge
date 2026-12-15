@@ -220,7 +220,7 @@ func write(parsed request) (string, error) {
 	if parsed.command == "post" {
 		operation = "post"
 	}
-	if _, err := os.Stdout.Stat(); err != nil {
+	if !stdoutIsOpen() {
 		return "", fmt.Errorf("stdout is unavailable; %s was not attempted", operation)
 	}
 	db, err := openStore()
@@ -259,6 +259,9 @@ func run(arguments []string) error {
 	}
 	if err != nil || output == "" {
 		return err
+	}
+	if !stdoutIsOpen() {
+		return errors.New("stdout is unavailable; output was not attempted")
 	}
 	if _, err = os.Stdout.WriteString(output); err == nil {
 		return nil

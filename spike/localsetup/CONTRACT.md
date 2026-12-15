@@ -41,6 +41,9 @@ These messages are the same as in the reference, after the prefix:
 - `store must use SQLite DELETE journal mode`
 - `BUS_DIR is a legacy Bash store; choose a separate CurrierForge directory`
 - `store busy; retry`
+- `stdout is unavailable; post was not attempted`, or `receipt` or `output` instead of `post`
+
+If stdout is closed when the program starts, `post`, `ack` and `done` are refused before they open the store. Other commands are refused when they have something to print. Stdout that points to the null device is accepted.
 
 Compare only the exit code and the prefix for wrong command lines, file errors, text that is not UTF-8 and other SQLite errors. Their wording differs.
 
@@ -64,4 +67,4 @@ Compare only the exit code and the prefix for wrong command lines, file errors, 
 - `--` is refused. A value that starts with `-` follows the argparse rule: it is accepted if it is `-`, a negative number or contains a space. `--option=VALUE` accepts every value.
 - `--limit` accepts decimal digits only.
 - `BUS_DIR` expands `~` and `~/`, not `~name`.
-- On Linux, both language runtimes replace a closed stdout with `/dev/null` at startup. The reference refuses such a write. The prototypes commit it and the ID is lost, so retry with the same request ID.
+- `read` with a closed stdout: the prototypes exit with 1 and the message above. The reference also exits with 1, but with a Python traceback.

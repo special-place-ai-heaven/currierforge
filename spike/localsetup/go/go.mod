@@ -1,6 +1,8 @@
 module currierforge-spike
 
-go 1.26.1
+go 1.26.0
+
+toolchain go1.26.1
 
 require (
 	golang.org/x/sys v0.49.0

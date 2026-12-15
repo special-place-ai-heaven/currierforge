@@ -21,6 +21,7 @@ The plan is `CurrierForge-LOCALSETUP-comparison-v2.md`. The harness measures. It
 | `name` | Label in the result. |
 | `artifact` | The executable. Its SHA-256, format, CPU and loader are read from the file. Omit for the reference. |
 | `command` | How to start the target. The harness appends the CurrierForge arguments. |
+| `prefix` | Optional. Put before every command, for example `docker exec` into the clean image where the target runs. The harness then stays outside that image. |
 | `setup` | Section A only. The one documented setup command. |
 | `store` | Section A only. Where setup must create the per-user store. |
 
@@ -68,6 +69,14 @@ Exit code 0 means every measured criterion passed. `not measured` rows never cou
 | B: invalid stores | Wrong application ID and future schema version: read, post and receipt refused, hashes and directory unchanged. |
 | B: contention | Same key raced five times, changed bytes, distinct keys, duplicate receipts, a writer held past the two-second timeout, then one retry. |
 | B: interrupted writes | `CF_SPIKE_STOP` before and after commit, for a post and a receipt, then retry, integrity and foreign key checks. |
+
+Section B also records two more rows: whether a post with closed standard output behaves like the reference (Linux only, `not measured` on Windows), and what the running file reports through `version`.
+
+## One table
+
+`.github/workflows/localsetup-spike.yml` builds each prototype twice in two folders and runs both sections on five targets. `table.py build` records whether the two builds are the same file. `table.py merge RESULTS_DIR` writes one markdown table, five targets by the same criteria for Go and Rust, and exits 1 when a needed result is missing. A missing result reads `NO RESULT`, never a pass.
+
+In the Linux rows the prototype runs inside a pinned Debian 13 or Alpine image with no network and nothing installed, as the runner's numeric user with an empty home. The harness and the Python reference stay on the runner and reach the prototype through `docker exec`. The first row of section A records that no Python is on the test user's PATH.
 
 ## Not measured here
 

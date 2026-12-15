@@ -235,7 +235,24 @@ fn stdout_is_open() -> bool {
 
 #[cfg(unix)]
 fn stdout_is_open() -> bool {
-    true
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const F_GETFD: i32 = 1;
+    static OPEN: AtomicBool = AtomicBool::new(false);
+
+    unsafe extern "C" {
+        fn fcntl(descriptor: i32, command: i32, ...) -> i32;
+    }
+
+    extern "C" fn record() {
+        OPEN.store(unsafe { fcntl(1, F_GETFD) } >= 0, Ordering::Relaxed);
+    }
+
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static BEFORE_MAIN: extern "C" fn() = record;
+
+    OPEN.load(Ordering::Relaxed)
 }
 
 fn write_event(request: &Request) -> Outcome<String> {
@@ -270,6 +287,9 @@ fn run() -> Outcome<()> {
         "fetch" => events::fetch_event(open_query_store()?.as_ref(), &request)?,
         _ => write_event(&request)?,
     };
+    if !output.is_empty() && !stdout_is_open() {
+        return refuse("stdout is unavailable; output was not attempted");
+    }
     let mut stdout = io::stdout().lock();
     if let Err(error) = stdout
         .write_all(output.as_bytes())

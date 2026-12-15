@@ -4,13 +4,13 @@ One program with SQLite inside, for the LOCALSETUP comparison. It follows [the s
 
 ## Build
 
-Needs Rust with Cargo and a C compiler, because SQLite is compiled from C. Run in this folder. Set `CARGO_TARGET_DIR` to a folder outside the checkout.
+Needs Rust 1.99.1 with Cargo, which `rust-toolchain.toml` selects, and a C compiler, because SQLite is compiled from C. Run in this folder. Set `CARGO_TARGET_DIR` to a folder outside the checkout.
 
-Windows x64, with the Visual Studio C++ build tools:
+Windows x64, with the Visual Studio C++ build tools. `BASE` is the folder that holds this checkout and `OUT`:
 
 ```powershell
-$env:CARGO_TARGET_DIR = "OUT"
-cargo build --release --locked
+$env:CARGO_TARGET_DIR = "BASE\OUT"
+cargo build --release --locked --config "target.x86_64-pc-windows-msvc.rustflags=['--remap-path-prefix=BASE=/build','--remap-path-prefix=$HOME\.cargo=/cargo']"
 ```
 
 `.cargo/config.toml` links the C runtime into the file, so the target computer does not need the Visual C++ package.
@@ -18,16 +18,23 @@ cargo build --release --locked
 Linux x64, with the `x86_64-unknown-linux-musl` target and `musl-gcc`:
 
 ```sh
-CARGO_TARGET_DIR=OUT cargo build --release --locked --target x86_64-unknown-linux-musl
+CARGO_TARGET_DIR=BASE/OUT cargo build --release --locked --target x86_64-unknown-linux-musl \
+  --config "target.x86_64-unknown-linux-musl.rustflags=['--remap-path-prefix=BASE=/build','--remap-path-prefix=$HOME/.cargo=/cargo']"
 ```
 
 | Artifact | Toolchain | Build time | Bytes | Linking |
 | --- | --- | --- | --- | --- |
-| Windows x64 | rustc 1.98.1, MSVC | 17.4 s | 2,309,632 | Imports Windows system DLLs only |
-| Linux x64 | rustc 1.99.1, musl, in WSL Ubuntu | 34.5 s | 2,903,808 | Static, no interpreter |
+| Windows x64 | MSVC | 25.0 s | 2,310,144 | Imports Windows system DLLs only |
+| Linux x64 | musl, in WSL Ubuntu | 12.7 s | 2,903,808 | Static, no interpreter |
 | Linux ARM64 | | | | Not built |
 
-Measured once each on 15 December 2026, on the same computer, with an empty target folder and the crates already downloaded. The WSL build read the source from the Windows disk, which is slower. Do not compare the two times directly.
+Measured once each on 15 December 2026, on the same computer, with an empty target folder and the crates already downloaded. Build times of the two systems are not comparable.
+
+**Reproducible: Linux yes, Windows no.** Builds in two different folders gave identical Linux files. The Windows files differ in 20 bytes: the linker's timestamp in four places and a debug ID. The linker option `/Brepro` should remove both. It was not tried.
+
+**The Windows file contains the builder's user folder name**, in paths of the Rust standard library under `.rustup`. The remapping above does not cover that folder. Add it before anyone publishes a file.
+
+`src/main.rs` looks at stdout before `main` on Linux, because the Rust runtime replaces a closed stdout with `/dev/null`.
 
 **Linux ARM64** needs the `aarch64-unknown-linux-musl` Rust target and an ARM64 musl C compiler. Neither is installed on this computer.
 
@@ -72,6 +79,5 @@ SQLite 3.54.1, the same source ID as in the Go prototype. The compile options di
 
 ## Open
 
-- The two Rust versions differ between Windows and WSL. Use one version before the results count.
 - No file has run on native Debian 13 or Alpine.
 - The plan's clean-profile starts, offline proof and runtime module loads are not done.

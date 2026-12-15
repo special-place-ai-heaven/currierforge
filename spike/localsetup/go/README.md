@@ -4,25 +4,36 @@ One program with SQLite inside, for the LOCALSETUP comparison. It follows [the s
 
 ## Build
 
-Needs Go 1.26.1. No C compiler. Run in this folder. `OUT` is a folder outside the checkout.
+Needs Go 1.26.1. No C compiler. `go.mod` names that version, but Go still uses a newer installed version. `GOTOOLCHAIN` makes it exact. Run in this folder. `OUT` is a folder outside the checkout.
 
 PowerShell:
 
 ```powershell
-$env:CGO_ENABLED = "0"
+$env:CGO_ENABLED = "0"; $env:GOTOOLCHAIN = "go1.26.1"
 $env:GOOS = "windows"; $env:GOARCH = "amd64"
 go build -trimpath -buildvcs=false -ldflags "-s -w" -o OUT\cf-go-windows-amd64.exe .
 ```
 
-For the Linux files, set `GOOS` to `linux`, `GOARCH` to `amd64` or `arm64`, and change the output name. All three were built on Windows.
+Linux, with `GOARCH` `amd64` or `arm64`:
+
+```powershell
+$env:GOOS = "linux"; $env:GOARCH = "amd64"
+go build -trimpath -buildvcs=false -ldflags "-s -w -E main.entry" -o OUT\cf-go-linux-amd64 .
+```
+
+**`-E main.entry` is required on Linux.** Go replaces a closed stdout with `/dev/null` before any Go code runs. `main.entry` is a few lines of assembly that look at stdout first. A Linux file built without the option refuses every command that prints, with `stdout is unavailable`.
+
+On Windows, `modernc.org/libc` stops the program at startup if stdin, stdout or stderr is missing. The `stdio` package runs before it and puts `NUL` in the empty place. This depends on Go's package start order, which sorts by import path.
 
 | Artifact | Build time | Bytes | Linking |
 | --- | --- | --- | --- |
-| Windows x64 | 11.4 s | 6,817,792 | Imports `kernel32.dll` only |
-| Linux x64 | 10.5 s | 6,807,714 | Static, no interpreter |
-| Linux ARM64 | 10.3 s | 6,619,298 | Static, no interpreter |
+| Windows x64 | 12.8 s | 6,819,840 | Imports `kernel32.dll` only |
+| Linux x64 | 11.4 s | 6,807,714 | Static, no interpreter |
+| Linux ARM64 | 14.1 s | 6,619,298 | Static, no interpreter |
 
 Measured once each on 15 December 2026, on the same Windows x64 computer, with an empty build cache and the modules already downloaded.
+
+**Reproducible: yes.** Builds in two different folders gave identical files for all three targets. A build on another operating system was not compared.
 
 ## Use
 

@@ -3,8 +3,9 @@
     python -I -B compare.py a --target go.json --label A1 --out a1.json
     python -I -B compare.py b --target go.json --reference reference.json --work DIR --out b.json
 
-A target file is JSON: {"name": ..., "artifact": PATH, "command": [...], "setup": [...], "store": PATH}.
-"{artifact}" in a list is replaced by the artifact path. README.md states what a prototype must provide.
+A target file is JSON: {"name": ..., "artifact": PATH, "prefix": [...], "command": [...], "setup": [...], "store": PATH}.
+"{artifact}" in a list is replaced by the artifact path. "prefix" is put before every command, for example
+`docker exec` into the clean image where the target runs. README.md states what a prototype must provide.
 """
 
 import argparse
@@ -40,11 +41,11 @@ BODIES = {
     "separators": b"---\n===\n### MSG-fake\n",
     "utf-8": "\ufeffcaf\u00e9 / cafe\u0301 / \U0001f9ea\n".encode("utf-8"),
 }
+DEVIATION = ("The harness is Python. Plan section A allows only the verified executable, so the interpreter is kept "
+             "outside the test profile and off the test user's PATH. The first criterion records that check.")
 NOT_MEASURED = (
     "bundling: link record, imports and runtime module loads",
-    "bundling: SQLite version, source ID and compile options from the running file",
     "bundling: network denied and no sidecar or download",
-    "bundling: identical SHA-256 for the glibc and musl rows of one CPU",
     "A: fresh standard-user profile, offline, without admin rights",
     "A: settings, aliases, listeners and scheduled services unchanged by setup",
     "A: manual actions to first reply",
@@ -56,12 +57,20 @@ class Target:
         spec = json.loads(Path(path).read_text(encoding="utf-8"))
         self.name = spec["name"]
         self.artifact = spec.get("artifact")
+        self.prefix = spec.get("prefix", [])
         self.command = [item.replace("{artifact}", self.artifact or "") for item in spec["command"]]
         self.setup = [item.replace("{artifact}", self.artifact or "") for item in spec.get("setup", [])]
         self.store = spec.get("store") and Path(os.path.expandvars(os.path.expanduser(spec["store"])))
 
     def start(self, arguments, *, store, extra=None):
         """Start one new process. Without a store the target uses the profile's own default store."""
+        return self._start([*self.command, *arguments], store, extra)
+
+    def shell(self, script, *arguments, store, extra=None):
+        """Run a POSIX shell script where the target runs, with the target's environment."""
+        return finish(self._start(["/bin/sh", "-c", script, *arguments], store, extra))
+
+    def _start(self, argv, store, extra):
         if store is None:
             environment = {key: value for key, value in os.environ.items() if key != "BUS_DIR"}
         else:
@@ -72,7 +81,7 @@ class Target:
             if os.name == "nt":
                 environment["SystemRoot"] = os.environ["SystemRoot"]
         environment.update(extra or {})
-        return subprocess.Popen([*self.command, *arguments], env=environment, stdin=subprocess.DEVNULL,
+        return subprocess.Popen([*self.prefix, *argv], env=environment, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=HIDE)
 
     def run(self, *arguments, store, extra=None):
@@ -101,7 +110,7 @@ class Record:
     def check(self, name, function):
         try:
             observed = function()
-            status = "fail" if "fail" in observed else "pass"
+            status = "not measured" if "not_measured" in observed else "fail" if "fail" in observed else "pass"
         except Exception as error:  # one broken check must not hide the others
             status, observed = "error", {"error": f"{type(error).__name__}: {error}"}
         self.rows.append({"criterion": name, "status": status, "observed": observed})
@@ -111,7 +120,7 @@ class Record:
         report = {"section": self.section, "target": self.target.name, "host": host_facts(self.target), **facts,
                   "criteria": rows}
         Path(path).write_text(json.dumps(report, indent=2, sort_keys=True, default=repr) + "\n", encoding="utf-8")
-        return int(any(row["status"] != "pass" for row in self.rows))
+        return int(any(row["status"] in ("fail", "error") for row in self.rows))
 
 
 def expect(condition, message, **observed):
@@ -152,7 +161,8 @@ def executable_kind(path):
 
 def host_facts(target):
     facts = {"platform": platform.platform(), "machine": platform.machine(), "libc": platform.libc_ver(),
-             "harness_python": sys.version.split()[0]}
+             "harness_python": sys.version.split()[0], "harness_interpreter": sys.executable,
+             "harness_sqlite": sqlite3.sqlite_version, "prefix": target.prefix}
     release = Path("/etc/os-release")
     if release.is_file():
         facts["os_release"] = release.read_text(encoding="utf-8", errors="replace")
@@ -278,15 +288,27 @@ def section_a(arguments):
     body_file = Path(arguments.out).resolve().parent / f"body {arguments.label} caf\u00e9.txt"
     body_file.write_bytes(BODIES["utf-8"])
     consoles = console_count()
-    found = [tool for tool in FORBIDDEN_TOOLS if shutil.which(tool)]
-    record.check("A: no excluded tool is on PATH", lambda: expect(
-        not found, "a tool that the clean start excludes is on PATH", found=found,
-        note="keep the harness interpreter outside PATH and outside the profile"))
+
+    def tools():
+        """Look where the target runs, with the test user's PATH. Python is one of the excluded tools."""
+        if os.name == "nt":
+            found = [tool for tool in FORBIDDEN_TOOLS if shutil.which(tool)]
+        else:
+            script = f"for tool in {' '.join(FORBIDDEN_TOOLS)}; do command -v $tool; done; echo checked"
+            lines = target.shell(script, store=None)[1].decode("utf-8", "replace").split()
+            if lines[-1:] != ["checked"]:
+                raise AssertionError("the shell in the target's environment did not run")
+            found = lines[:-1]
+        return expect(not found, "a tool that the clean start excludes is on the test user's PATH", found=found,
+                      path=os.environ.get("PATH") if os.name == "nt" else "PATH of the target's own environment")
+
+    record.check("A: no Python or other excluded tool is on the test user's PATH", tools)
     record.check("A1: no store exists before setup", lambda: expect(
         not target.store.exists(), "a store already exists, so this is not a pristine start", store=str(target.store)))
 
     def setup():
-        process = subprocess.run(target.setup, capture_output=True, timeout=SECONDS, stdin=subprocess.DEVNULL,
+        process = subprocess.run([*target.prefix, *target.setup], capture_output=True, timeout=SECONDS,
+                                 stdin=subprocess.DEVNULL,
                                  env={key: value for key, value in os.environ.items() if key != "BUS_DIR"},
                                  creationflags=HIDE)
         outside = Path(target.artifact).resolve().parent not in target.store.resolve().parents
@@ -303,7 +325,7 @@ def section_a(arguments):
     record.check("A3: owner-only access to the store", lambda: private_access(target.store))
     record.check("A3: no new console window", lambda: expect(
         console_count() == consoles, "the OpenConsole count changed", before=consoles, after=console_count()))
-    return record.write(arguments.out, label=arguments.label)
+    return record.write(arguments.out, label=arguments.label, deviation=DEVIATION)
 
 
 def fresh(work, name):
@@ -463,6 +485,29 @@ def interrupted(candidate, work):
     return expect(good, "an interrupted write was lost after commit, kept before commit, or duplicated", **observed)
 
 
+def running_sqlite(candidate, work):
+    """What the running file itself reports. A version string alone is not the bundling proof."""
+    code, out, _ = candidate.run("version", store=fresh(work, "version"))
+    reported = json.loads(out) if code == 0 else {}
+    wanted = ("toolchain", "sqlite_version", "sqlite_source_id", "compile_options")
+    return expect(all(reported.get(key) for key in wanted), "the running file did not report its SQLite",
+                  exit=code, reported=reported)
+
+
+def closed_stdout(reference, candidate, work):
+    """A post whose output cannot be written. The reference refuses it and commits nothing."""
+    if os.name == "nt":
+        return {"not_measured": "a closed standard output is not passed to a Windows process by this harness"}
+    observed = {}
+    for role, target in (("reference", reference), ("candidate", candidate)):
+        store = fresh(work, f"closed stdout {role}")
+        code, _, _ = target.shell('exec "$0" "$@" >&-', *target.command, "post", "--from=ALICE", "--to=BOB",
+                                  "--request-id=closed", "--body", "x", store=store)
+        observed[role] = {"exit": code, "committed": counts(store)["posts"] if (store / STORE_NAME).exists() else 0}
+    return expect(observed["candidate"] == observed["reference"],
+                  "with standard output closed the candidate does not behave like the reference", **observed)
+
+
 def section_b(arguments):
     reference, candidate = Target(arguments.reference), Target(arguments.target)
     record = Record("B", candidate)
@@ -488,6 +533,10 @@ def section_b(arguments):
     record.check("B: invalid stores are refused unchanged", lambda: invalid_stores(reference, candidate, work))
     record.check("B: contention", lambda: contention(candidate, work))
     record.check("B: interrupted writes", lambda: interrupted(candidate, work))
+    record.check("B: closed standard output behaves like the reference",
+                 lambda: closed_stdout(reference, candidate, work))
+    record.check("bundling: SQLite version, source ID and compile options reported by the running file",
+                 lambda: running_sqlite(candidate, work))
     return record.write(arguments.out, reference_command=reference.command)
 
 
