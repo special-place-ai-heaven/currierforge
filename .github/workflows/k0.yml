@@ -39,7 +39,8 @@ jobs:
           $accounts = @{}
           foreach ($name in 'k0a', 'k0b') {
             $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
-            net user $name $password /add | Out-Null
+            # /y answers the question that net user asks for a password longer than 14 characters.
+            net user $name $password /add /y | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "account $name was not created" }
             $accounts[$name] = [pscredential]::new($name, (ConvertTo-SecureString $password -AsPlainText -Force))
           }
