@@ -270,12 +270,19 @@ def _check_state(command, profile):
     if not original.is_absolute():
         _bad_state(command, "not_absolute")
     default = _default_store()
+    resolved_default = os.path.realpath(default)
     _check_location(command, raw, default)
-    _check_location(command, os.path.realpath(raw), os.path.realpath(default))
+    _check_location(command, os.path.realpath(raw), resolved_default)
+    state = Path(os.path.abspath(raw))
+    for parent in state.parents:
+        resolved = os.path.realpath(parent)
+        if _within(resolved, ROOT):
+            _bad_state(command, "inside_clone")
+        if _within(resolved, resolved_default):
+            _bad_state(command, "default_store")
     for parent in reversed(original.parents):
         if _kind(parent) == "symlink":
             _bad_state(command, "existing_store")
-    state = Path(os.path.abspath(raw))
     kind = _kind(state)
     if kind not in ("missing", "dir"):
         _bad_state(command, "existing_store")
