@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CORE = Path(os.environ.get("CF_CORE", ROOT / "currierforge.py"))
 WAKE = Path(os.environ.get("CF_WAKE_CHECK", ROOT / "tools" / "wake" / "wake_check.py"))
-PINS = {"core": "ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493",
+PINS = {"core": "274abc0a9c14b5631fafc120140c47c8c10a5ed8fd70d0dd4a8e3761e0a22094",
         "wake": "83ad6567f2ceade3c2900ff50fd004d044b6276a1efb7d4eecce6af899e8c778"}
 BUS_DIR = Path(os.environ["BUS_DIR"]).resolve() if os.environ.get("BUS_DIR") else None
 POSDIR = BUS_DIR / ".positions" if BUS_DIR is not None else None
@@ -627,7 +627,7 @@ def cmd_audit(argv):
 
 
 USAGE = """bus.sh (CurrierForge Debian adapter) - same commands as the legacy bus.sh
-  post --from BOT --to "A,B|@ALL" --wake "A,B|none" [--thread ID] [--type T] [--prio P] [--status S] [--re MSGID] [--request-id KEY] (--body TXT | --body-file F)
+  post --from BOT --to A,B (or --to @ALL) --wake A,B (or --wake none) [--thread ID] [--type T] [--prio P] [--status S] [--re MSGID] [--request-id KEY] (--body TXT | --body-file F)
   read --to BOT [--thread ID] [--type T] [--open]        # position read (advances after each fully handled page)
   read [--to BOT] --all [--thread ID] [--type T] [--since ISO] [--open] [--all-hours]   # snapshot, no position
   read --to BOT --recover-open [--raw]                   # older open work, no position; raw only redirected

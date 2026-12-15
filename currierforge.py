@@ -503,6 +503,24 @@ def audience_value(value: str) -> str:
     return ",".join(names)
 
 
+def check_new_names(value: str) -> None:
+    # Stored names keep the older, wider rule so that existing messages stay readable.
+    if "|" in value or ";" in value:
+        raise argparse.ArgumentTypeError("| and ; are not allowed in a name; separate recipients with commas")
+    if any(name.startswith("@") and name != "@ALL" for name in map(str.strip, value.split(","))):
+        raise argparse.ArgumentTypeError("a name cannot start with @; use exactly @ALL to address everyone")
+
+
+def post_sender(value: str) -> str:
+    check_new_names(value)
+    return sender_value(value)
+
+
+def post_audience(value: str) -> str:
+    check_new_names(value)
+    return audience_value(value)
+
+
 def since_value(value: str) -> str:
     if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value):
         raise argparse.ArgumentTypeError("expected HH:MM (00:00 through 23:59)")
@@ -523,8 +541,8 @@ def cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="currierforge", description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command")
     post = commands.add_parser("post", allow_abbrev=False, help="post a message")
-    post.add_argument("--from", dest="sender", required=True, type=sender_value)
-    post.add_argument("--to", required=True, type=audience_value)
+    post.add_argument("--from", dest="sender", required=True, type=post_sender)
+    post.add_argument("--to", required=True, type=post_audience)
     post.add_argument("--thread", type=header_value, default="-")
     post.add_argument("--type", type=header_value, default="FYI")
     post.add_argument("--prio", type=header_value, default="normal")
