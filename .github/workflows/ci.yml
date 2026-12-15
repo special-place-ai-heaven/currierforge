@@ -60,6 +60,25 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - &adapter_pins
+        name: Adapter pins match the core
+        shell: python
+        run: |
+          import hashlib, pathlib, re, sys
+          core = hashlib.sha256(pathlib.Path("currierforge.py").read_bytes()).hexdigest()
+          pins = {
+              "examples/debian-adapter/cf_bus.py": r'"core": "([0-9a-f]{64})"',
+              "examples/debian-adapter/cf_import_debian.py": r'^CORE_SHA = "([0-9a-f]{64})"$',
+          }
+          stale = []
+          for name, pattern in pins.items():
+              found = re.findall(pattern, pathlib.Path(name).read_text(encoding="utf-8"), re.MULTILINE)
+              print(f"{name}: pin {found}, core {core}")
+              if found != [core]:
+                  stale.append(name)
+          if stale:
+              print(f"::error::the core SHA-256 pin is missing or stale in {', '.join(stale)}")
+              sys.exit(1)
 
   test-linux:
     if: *linux_eligible
@@ -77,3 +96,4 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - *adapter_pins

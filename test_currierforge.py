@@ -1284,6 +1284,65 @@ class CurrierForge(unittest.TestCase):
         message = self.message_id(self.post(body.decode(), store=store))
         self.assert_message(self.read('B', store=store, linux=True), message, body)
 
+    @staticmethod
+    def files(store):
+        if not store.exists():
+            return None
+        return {str(path.relative_to(store)): path.read_bytes() for path in sorted(store.rglob('*')) if path.is_file()}
+
+    POST_REFUSALS = (
+        ('--to', 'B|C', b'|'),
+        ('--to', 'B,C|D', b'|'),
+        ('--from', 'A|B', b'|'),
+        ('--to', 'B;C', b';'),
+        ('--from', 'A;B', b';'),
+        ('--to', '@all', b'@ALL'),
+        ('--to', '@Team', b'@ALL'),
+    )
+
+    def test_post_refuses_pipe_semicolon_and_other_at_names_and_writes_nothing(self):
+        for index, (option, value, hint) in enumerate(self.POST_REFUSALS):
+            for existing in (False, True):
+                with self.subTest(option=option, value=value, existing=existing):
+                    store = self.root / f'refused {index} {existing}'
+                    if existing:
+                        self.post('seed', store=store)
+                    before = self.files(store)
+                    names = {'--from': 'A', '--to': 'B', option: value}
+                    result = self.call('post', '--from', names['--from'], '--to', names['--to'], '--thread', 'alpha',
+                                       '--type', 'TASK', '--body', 'never stored', store=store, check=False)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(hint, result.stderr)
+                    self.assertEqual(result.stdout, b'')
+                    self.assertEqual(self.files(store), before)
+
+    def test_comma_list_reaches_each_recipient_and_pipes_stay_allowed_in_thread_and_body(self):
+        message = self.message_id(self.post('to both | left as text', to='B,C', thread='left|right'))
+        for name in ('B', 'C'):
+            self.assert_message(self.read(name), message, b'to both | left as text')
+            self.assertEqual(self.call('ack', message, '--from', name).stdout, b'ok\n')
+
+    def store_for_literal_name(self, name, body):
+        """Store a message for `name` through the unchanged storage path, as a piped --to was stored before."""
+        code = ("import sys\nfrom datetime import datetime\nimport currierforge as cf\n"
+                "args = cf.cli().parse_args(['post', '--from', 'A', '--to', 'B', '--thread', 'alpha',"
+                " '--type', 'TASK', '--body', sys.argv[2]])\n"
+                "args.to = cf.audience_value(sys.argv[1])\n"
+                "with cf.open_store() as db:\n"
+                "    event = cf.add_event(db, args, datetime.fromisoformat(sys.argv[3]))\n"
+                "sys.stdout.buffer.write(event.encode() + b'\\n')\n")
+        env = dict(os.environ, BUS_DIR=str(self.bus), PYTHONPATH=str(CLI.parent), TZ='UTC')
+        result = command([sys.executable, '-X', 'utf8', '-c', code, name, body, NOW], env)
+        self.assertEqual(result.returncode, 0, result.stderr.decode('utf-8', 'replace'))
+        return self.message_id(result)
+
+    def test_message_stored_for_a_literal_pipe_name_stays_readable_and_ackable(self):
+        message = self.store_for_literal_name('B|C', 'stored before the fix')
+        self.assert_message(self.read('B|C'), message, b'stored before the fix')
+        self.assertEqual(self.call('ack', message, '--from', 'B|C').stdout, b'ok\n')
+        _, rows = self.stored_rows(self.bus)
+        self.assertEqual(sum('B|C' in row and 'ACK' in row for row in rows), 1)
+
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--invoke-cli']:

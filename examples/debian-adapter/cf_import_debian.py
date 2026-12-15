@@ -13,7 +13,7 @@ import argparse, collections, fcntl, hashlib, json, os, re, shutil, sqlite3, sta
 from datetime import datetime
 from pathlib import Path
 
-CORE_SHA = "ef39aae99ca033798b8b2263b7a96ab636c64bcfaa96d867f9e2f1f310c42493"
+CORE_SHA = "274abc0a9c14b5631fafc120140c47c8c10a5ed8fd70d0dd4a8e3761e0a22094"
 WAKE_SHA = "83ad6567f2ceade3c2900ff50fd004d044b6276a1efb7d4eecce6af899e8c778"
 RANK = {"OPEN": 0, "ACK": 1, "DONE": 2, "REJECTED": 2}
 STUB = re.compile(r"([^ ]+) (ACK|DONE) on (MSG-\S+)")
