@@ -1,4 +1,13 @@
-"""Private creation and read-only preflight for the SQLite relay store."""
+"""Private creation and read-only preflight for the SQLite relay store.
+
+On Linux, closing any descriptor of a file drops every POSIX lock that the process holds on that file.
+SQLite locks the store and its sidecars this way. An ordinary open and close here would therefore let
+another process write during a transaction of this one. Two rules prevent that:
+
+- Checks use O_PATH descriptors. Closing one does not touch locks.
+- A descriptor that can read or create the store is never closed. Each process keeps one per store file
+  in _KEPT_DESCRIPTORS and uses it again. The kept descriptor also keeps the inode number from being reused.
+"""
 
 import errno
 import os
@@ -9,6 +18,7 @@ import sys
 
 _HEADER = b"SQLite format 3\0"
 _SIDECARS = ("-wal", "-shm", "-journal")
+_KEPT_DESCRIPTORS = {}
 
 
 def _check_header(header, version):
@@ -59,21 +69,40 @@ def _owner_file(info, owner):
         raise PermissionError("unsafe relay file")
 
 
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
 def _linux_regular(directory, name, owner):
     # Do not open a device, pipe, symlink, or nonprivate existing file.
     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     _owner_file(info, owner)
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-                 dir_fd=directory)
+    fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
     try:
         current = os.fstat(fd)
         _owner_file(current, owner)
-        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+        if _identity(current) != _identity(info):
             raise PermissionError("relay path changed during open")
     except BaseException:
         os.close(fd)
         raise
     return fd
+
+
+def _linux_header(checked, directory, name):
+    expected = _identity(os.fstat(checked))
+    fd = _KEPT_DESCRIPTORS.get(expected)
+    try:
+        usable = fd is not None and _identity(os.fstat(fd)) == expected
+    except OSError:
+        usable = False
+    if not usable:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+        current = _identity(os.fstat(fd))
+        _KEPT_DESCRIPTORS[current] = fd
+        if current != expected:
+            raise PermissionError("relay path changed during open")
+    return os.pread(fd, 100, 0)
 
 
 def _linux_directory(root, owner):
@@ -135,16 +164,14 @@ def _prepare_linux(path, version):
         except FileNotFoundError:
             if has_sidecars:
                 raise PermissionError("orphaned relay sidecars")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
             fd = os.open(path.name, flags, 0o600, dir_fd=directory)
-            try:
-                os.fchmod(fd, 0o600)
-                _owner_file(os.fstat(fd), owner)
-            finally:
-                os.close(fd)
+            _KEPT_DESCRIPTORS[_identity(os.fstat(fd))] = fd
+            os.fchmod(fd, 0o600)
+            _owner_file(os.fstat(fd), owner)
             return True
         try:
-            _check_header(os.read(fd, 100), version)
+            _check_header(_linux_header(fd, directory, path.name), version)
         finally:
             os.close(fd)
         return False
