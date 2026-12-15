@@ -1,6 +1,7 @@
 """Offline checks for CI activity alongside the hand-maintained ledger."""
 
 import hashlib
+from itertools import permutations
 from pathlib import Path
 import re
 import sys
@@ -203,47 +204,109 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(ledger.writes, [])
                 self.assertEqual(ledger.data, data)
 
-    def test_signal_is_not_ci_and_late_ci_replaces_missing_result(self):
+    def assert_records(self, ledger, expected, sha=FIRST):
+        actual = rows(ledger, sha)
+        self.assertEqual(len(actual), len(expected))
+        found = {}
+        for row in actual:
+            self.assertIn("association unresolved", row.lower())
+            [identity] = [key for key in expected if key in row]
+            self.assertNotIn(identity, found)
+            found[identity] = row
+            ref, result = expected[identity]
+            self.assertIn(f"<code>{ref}</code>", row)
+            if not ref.startswith("refs/"):
+                self.assertNotRegex(row, r"refs/(heads|tags)/")
+            if result is None:
+                self.assertIn("no ci observed", row.lower())
+                self.assertNotRegex(row.lower(), r"/attempts/|\b(pending|success|failure|cancelled)\b")
+            else:
+                self.assertIn(f"CI {identity.split('/')[3]} ", row)
+                self.assertIn(f"[{result}]({URL}{identity}", row)
+                self.assertNotIn("no ci observed", row.lower())
+        self.assertEqual(found.keys(), expected.keys())
+        return found
+
+    def test_signal_stays_separate_when_ci_starts_and_completes(self):
         ledger = Ledger()
         sync(signal(), ledger)
-        [row] = rows(ledger)
-        self.assertIn("no ci observed", row.lower())
-        self.assertNotRegex(row.lower(), r"pending|success")
+        key = "/actions/runs/201)"
+        expected = {key: ("feature/one", None)}
+        original = self.assert_records(ledger, expected)[key]
         self.assert_no_write(ledger, signal())
-        sync(event("requested"), ledger)
-        [row] = rows(ledger)
-        self.assertIn("pending", row.lower())
-        sync(event(), ledger)
-        [row] = rows(ledger)
-        self.assertIn("[success]", row)
-        self.assertIn("/actions/runs/101/attempts/1", row)
-        self.assertNotIn("no ci observed", row.lower())
+        for action, result in (("requested", "pending (queued)"), ("in_progress", "pending (running)"),
+                               ("completed", "success")):
+            sync(event(action), ledger)
+            expected["/actions/runs/101/attempts/1)"] = ("feature/one", result)
+            self.assertEqual(self.assert_records(ledger, expected)[key], original)
         self.assert_no_write(ledger, signal())
 
     def test_ci_first_preserves_latest_attempt_when_signal_arrives(self):
         ledger = Ledger()
         sync(event(attempt=2, conclusion="failure"), ledger)
+        key = "/actions/runs/101/attempts/2)"
+        expected = {key: ("feature/one", "failure")}
+        original = self.assert_records(ledger, expected)[key]
         sync(signal(), ledger)
         self.assert_no_write(ledger, signal())
         self.assert_no_write(ledger, event())
-        [row] = rows(ledger)
-        self.assertIn("/actions/runs/201)", row)
-        self.assertIn("[failure]", row)
-        self.assertIn("/actions/runs/101/attempts/2", row)
+        expected["/actions/runs/201)"] = ("feature/one", None)
+        self.assertEqual(self.assert_records(ledger, expected)[key], original)
 
-    def test_signal_correlation_requires_branch_and_exact_commit(self):
+    def test_signals_and_ci_keep_their_own_branch_and_commit(self):
         ledger = Ledger()
         sync(signal(), ledger)
         sync(signal(202, branch="feature/two"), ledger)
         sync(signal(203, sha=SECOND), ledger)
         sync(event(), ledger)
-        self.assertEqual(len(rows(ledger)), 2)
-        [other] = rows(ledger, SECOND)
-        self.assertIn("no ci observed", other.lower())
-        [first] = [row for row in rows(ledger) if "feature/one" in row]
-        [second] = [row for row in rows(ledger) if "feature/two" in row]
-        self.assertIn("[success]", first)
-        self.assertIn("no ci observed", second.lower())
+        self.assert_records(ledger, {
+            "/actions/runs/201)": ("feature/one", None),
+            "/actions/runs/202)": ("feature/two", None),
+            "/actions/runs/101/attempts/1)": ("feature/one", "success"),
+        })
+        self.assert_records(ledger, {"/actions/runs/203)": ("feature/one", None)}, SECOND)
+
+    def assert_independent_in_any_order(self, observations):
+        for order in permutations(observations):
+            with self.subTest(order=order):
+                ledger = Ledger(EDIT + INITIAL + EDIT, evidence=[push(push_id=999, head=SECOND), push()])
+                expected = {}
+                previous = {}
+                for key in order:
+                    payload, ref, result = observations[key]
+                    sync(payload, ledger)
+                    expected[key] = (ref, result)
+                    current = self.assert_records(ledger, expected)
+                    for existing, row in previous.items():
+                        self.assertEqual(current[existing], row)
+                    previous = current
+                    self.assert_no_write(ledger, payload)
+                self.assertTrue(ledger.data.startswith(EDIT + MANUAL + START))
+                self.assertTrue(ledger.data.endswith(END + b"\n" + EDIT))
+
+    def test_older_signal_cannot_move_a_result_in_any_arrival_order(self):
+        later = signal(202)
+        later["workflow_run"]["created_at"] = "2026-12-15T08:00:06Z"
+        later["workflow_run"]["run_started_at"] = "2026-12-15T08:00:06Z"
+        ci = event()
+        ci["workflow_run"]["created_at"] = "2026-12-15T08:00:07Z"
+        ci["workflow_run"]["run_started_at"] = "2026-12-15T08:00:07Z"
+        self.assert_independent_in_any_order({
+            "/actions/runs/201)": (signal(), "feature/one", None),
+            "/actions/runs/202)": (later, "feature/one", None),
+            "/actions/runs/101/attempts/1)": (ci, "feature/one", "success"),
+        })
+
+    def test_ten_and_eleven_seconds_do_not_establish_a_match(self):
+        for seconds in (10, 11):
+            with self.subTest(seconds=seconds):
+                ci = event()
+                ci["workflow_run"]["created_at"] = f"2026-12-15T08:00:{seconds}Z"
+                ci["workflow_run"]["run_started_at"] = ci["workflow_run"]["created_at"]
+                self.assert_independent_in_any_order({
+                    "/actions/runs/201)": (signal(), "feature/one", None),
+                    "/actions/runs/101/attempts/1)": (ci, "feature/one", "success"),
+                })
 
     def test_distinct_signal_runs_for_same_commit_are_not_redeliveries(self):
         ledger = Ledger()
@@ -288,25 +351,32 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(ledger.writes, [])
                 self.assertEqual(ledger.data, damaged)
 
-    def test_manual_evidence_correlates_with_signal_and_ci_in_either_order(self):
-        for order in ((dispatch(), signal(), event()), (event(), signal(), dispatch()),
-                      (signal(), dispatch(), event()), (dispatch(), event(), signal())):
-            with self.subTest(first=order[0].get("action"), last=order[-1].get("action")):
-                ledger = Ledger(EDIT + INITIAL + EDIT, evidence=[push(push_id=999, head=SECOND), push()])
-                for payload in order:
-                    sync(payload, ledger)
-                    [row] = rows(ledger)
-                    if payload is order[0] and "inputs" in payload:
-                        self.assertIn("no ci observed", row.lower())
-                        self.assertIn("feature/one", row)
-                        self.assertIn("2026-12-15T08:00:00Z", row)
-                self.assertIn("[success]", row)
-                self.assertIn("push 301", row)
-                self.assertIn("/actions/runs/201)", row)
-                self.assertIn("/actions/runs/101/attempts/1", row)
-                self.assertTrue(ledger.data.startswith(EDIT + MANUAL + START))
-                self.assertTrue(ledger.data.endswith(END + b"\n" + EDIT))
-                self.assert_no_write(ledger, dispatch())
+    def test_manual_signal_and_ci_at_identical_times_remain_independent(self):
+        self.assert_independent_in_any_order({
+            "push 301": (dispatch(), "refs/heads/feature/one", None),
+            "/actions/runs/201)": (signal(), "feature/one", None),
+            "/actions/runs/101/attempts/1)": (event(), "feature/one", "success"),
+        })
+
+    def test_manual_push_and_ci_can_share_a_number_without_a_signal(self):
+        self.assert_independent_in_any_order({
+            "push 301": (dispatch(), "refs/heads/feature/one", None),
+            "/actions/runs/301/attempts/1)": (event(run_id=301), "feature/one", "success"),
+        })
+
+    def test_same_named_tag_and_branch_retain_exact_manual_refs(self):
+        ledger = Ledger(evidence=[push(), dict(push(push_id=302, ref="refs/tags/feature/one"), id="9002")])
+        sync(dispatch(), ledger)
+        sync(dispatch("302"), ledger)
+        sync(event(), ledger)
+        records = self.assert_records(ledger, {
+            "push 301": ("refs/heads/feature/one", None),
+            "push 302": ("refs/tags/feature/one", None),
+            "/actions/runs/101/attempts/1)": ("feature/one", "success"),
+        })
+        for key in ("push 301", "push 302"):
+            self.assertIn("2026-12-15T08:00:00Z", records[key])
+        self.assert_no_write(ledger, dispatch("302"))
 
     def test_manual_tag_push_is_recorded_without_inventing_ci(self):
         ledger = Ledger(evidence=[push(ref="refs/tags/v1.2.3")])

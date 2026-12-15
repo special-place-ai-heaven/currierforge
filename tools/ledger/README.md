@@ -1,11 +1,11 @@
 # Ledger sync
 
-`sync.py` records source pushes and their CI results in the shared ledger, `docs/wiki/Ledger.md` on the `wiki-ledger` branch. It changes only the section between two markers. It never verifies a milestone, and nobody should merge `wiki-ledger` into `main`.
+`sync.py` records pushes and CI runs, as separate rows, in the shared ledger, `docs/wiki/Ledger.md` on the `wiki-ledger` branch. It changes only the section between two markers. It never verifies a milestone, and nobody should merge `wiki-ledger` into `main`.
 
 | Workflow | Job |
 | --- | --- |
 | [Ledger push](../../.github/workflows/ledger-push.yml) | Runs on each push and does nothing. It has no permissions, checkout or secrets. Its run tells the writer that a push happened. |
-| [Ledger sync](../../.github/workflows/ledger-sync.yml) | The only writer. It runs code from `main` when a CI or Ledger push run changes state, or when someone starts a catch-up by hand. |
+| [Ledger sync](../../.github/workflows/ledger-sync.yml) | The only writer. It runs code from `main` when a CI run changes state, when a Ledger push run completes, or when someone starts a catch-up by hand. |
 
 ## The automated section
 
@@ -22,29 +22,29 @@ To recover, compare the section with the page's Git history and restore the last
 
 ## What a row means
 
-Each push has one row, with the newest first.
+Each row is one GitHub record, with the newest first. One push can give up to three rows:
+
+| Record | Meaning | Identified by |
+| --- | --- | --- |
+| `signal` | A Ledger push run completed, so a push happened. | Its run ID, linked |
+| `push` | A push event that someone added by hand. | Its `push_id` |
+| `CI` | A CI run for a push. | Its run ID. The status links to the attempt. |
+
+**Rows are never linked.** GitHub gives these records no shared push ID. The same name, commit or a similar time does not prove that they come from the same push, because a commit can be pushed to the same name more than once. Every row therefore says `association unresolved`. Do not count rows as pushes, and do not read a CI result as the result of a signal or push row.
 
 | Column | Content |
 | --- | --- |
-| Push observed (UTC) | When GitHub created the `signal` run, the push event from a catch-up, or both. `not observed` means that only CI was seen. |
-| Branch or tag | The pushed name. GitHub's run data does not say which of the two it is. |
+| Record created (UTC) | GitHub's creation time, then the record |
+| Branch or tag | A `push` row has the exact ref, such as `refs/heads/main` or `refs/tags/v1`. The other rows have only the short name from the run. GitHub's run data does not say whether that is a branch or a tag. |
 | Commit | The full SHA, linked to the source |
-| CI result | The result, linked to that attempt, then the time of the first event that set it, and when the CI run was created. `no CI observed` means that no CI event has arrived. It does not say why. |
+| CI status | On a `CI` row, the result and the time of the first event that set it. On other rows, `no CI observed for this record`. That does not mean that CI did not run. Look for separate `CI` rows. |
 
-Results are `pending (queued)`, `pending (running)`, `success`, `failure` or `cancelled`. Other failures show their cause, such as `failure (timed_out)`. `neutral`, `skipped` and `stale` keep their own names and never count as success. A push without CI never shows as pending or success.
+CI results are `pending (queued)`, `pending (running)`, `success`, `failure` or `cancelled`. Other failures show their cause, such as `failure (timed_out)`. `neutral`, `skipped` and `stale` keep their own names and never count as success.
 
-- **Reruns and late events.** A later CI attempt replaces an earlier one. Within an attempt, completed replaces running, and running replaces queued. Older or repeated events change nothing, and a new time alone does not cause a write.
+- **Reruns and late events.** A later CI attempt replaces an earlier one in the row of that run. Within an attempt, completed replaces running, and running replaces queued. Older or repeated events change nothing, and a new time alone does not cause a write.
+- **Signals.** Only a completed Ledger push run is recorded. Failed and cancelled runs count too, because the push happened either way. This saves writer jobs, but the row appears only after that run has waited for a runner and finished. If GitHub does not deliver the completed event, there is no signal row.
 - **Simultaneous edits.** Each write names the exact file revision it read. If someone saved in between, GitHub refuses it, and the tool reads the page and checks it again, up to 8 times. It never forces a write.
 - **Retention.** The section keeps the 200 newest rows. Older rows remain in the Git history of `wiki-ledger`.
-
-### How pushes are matched
-
-GitHub gives the signal, the push event and the CI run no shared push ID. The tool puts them in one row only when the name and full SHA match and GitHub created them within 10 seconds of the first one. It sorts everything it knows by creation time, then kind, then ID, and gives each item to the earliest row that fits and has no item of that kind. It repeats this for every change, so the order in which events arrive does not matter.
-
-Pushing the same commit to the same name again gives another row. Two limits remain:
-
-- If the same commit is pushed to the same name twice within 10 seconds and one signal or CI run is missing, the CI result can appear on the wrong one of the two rows.
-- If GitHub creates the runs of one push more than 10 seconds apart, that push gets two rows. In 49 pushes checked on two public repositories in December 2026, the gap was at most 1 second.
 
 ## Catch-up by hand
 
@@ -54,19 +54,19 @@ For one push that was missed, open **Actions**, **Ledger sync**, **Run workflow*
 gh api "repos/special-place-ai-heaven/currierforge/events?per_page=100" --jq '.[] | select(.type=="PushEvent") | [.payload.push_id, .payload.ref, .payload.head, .created_at] | @tsv'
 ```
 
-The number is the only input. The tool takes the name, commit and time from GitHub's own event. It writes nothing if it does not find exactly one matching push, or if that push is out of scope, deletes a branch or has malformed data. A catch-up records the push only. It does not look up CI results.
+The number is the only input. The tool takes the ref, commit and time from GitHub's own event. It writes nothing if it does not find exactly one matching push, or if that push is out of scope, deletes a branch or has malformed data. A catch-up adds one `push` row. It does not look up CI results or connect the row to others.
 
 This does not replace a service that receives every push. GitHub's event list is short, delayed and incomplete. In December 2026 it showed 7 push events for this repository while dozens of push runs existed. A push that creates a branch can appear as a create event instead, which this tool does not accept.
 
 ## What it does not record
 
 - **Pushes that start no workflow.** `[skip ci]` in a commit message skips the signal as well as CI. So do disabled Actions and pushes made with the Actions token. GitHub also starts no tag runs when one push contains more than three tags.
-- **Commits without the signal file.** GitHub uses the workflow files in the pushed commit. A branch that does not contain `ledger-push.yml` sends no signal. Its push appears only if CI runs.
+- **Commits without the signal file.** GitHub uses the workflow files in the pushed commit. A branch that does not contain `ledger-push.yml` sends no signal. If CI runs, only a `CI` row appears.
 - **Pushes outside the scope.** These are pushes to `wiki-ledger`, pushes by `github-actions[bot]` or `dependabot[bot]`, forks, pull request runs and deleted branches. Pushes by `openbotgit[bot]` are recorded.
 - **Earlier pushes.** Nothing is filled in from before the merge, apart from a catch-up by hand.
 - **Lost events.** If GitHub does not deliver an event, or all 8 tries fail, that state is missing until a later event for the same run. Rerun the failed Ledger sync job to try the same event again.
 
-Recording every push, including skipped ones, needs a trusted receiver outside GitHub Actions. That is not part of this tool.
+Recording every push, including skipped ones, and proving which CI run belongs to which push, needs a trusted receiver outside GitHub Actions. That is not part of this tool.
 
 A row repeats what that branch's own CI reported. A branch can change its `ci.yml`, so `success` is not a review and not proof that the usual checks ran.
 
@@ -94,7 +94,7 @@ Have someone other than the author check the following at one commit, and record
 
 1. Both workflows: triggers, `if` conditions, permissions, runner and the pinned checkout action.
 2. That no step uses the pushed commit, its artifacts, event text or the catch-up number in a command.
-3. The marker, digest, matching and ordering rules in `sync.py`, with the tests run on Windows and Linux.
+3. The marker, digest and ordering rules in `sync.py`, and that no row takes data from another record. Run the tests on Windows and Linux.
 4. That the only write is to `docs/wiki/Ledger.md` on `wiki-ledger`.
 
 ## Live check after approval
@@ -102,13 +102,13 @@ Have someone other than the author check the following at one commit, and record
 The writer works only from the default branch, so this can be checked only after the merge. The ledger owner approves it first.
 
 1. Confirm the two markers, and save a copy of the ledger.
-2. Push a harmless commit to a short-lived test branch made from the new `main`. Expect one row with a signal, and a CI result that goes from pending to success.
+2. Push a harmless commit to a short-lived test branch made from the new `main`. Expect one `signal` row and one `CI` row that goes from pending to success. Both say `association unresolved`.
 3. Compare the ledger with the saved copy. Everything outside the markers must be identical.
-4. Rerun that CI run. Expect the same row with attempt 2.
+4. Rerun that CI run. Expect the same `CI` row with attempt 2.
 5. Start another run and cancel it. Expect `cancelled`.
-6. Push two commits close together. Expect two rows.
+6. Push two commits close together. Expect two `signal` rows and two `CI` rows.
 7. Edit a manual line while a run finishes. Expect both changes to survive.
-8. Start a catch-up with a listed `push_id`. Expect the push in its existing row, or a new row if it was missing. Start one with `1`. Expect a failed job and no change.
+8. Start a catch-up with a listed `push_id`. Expect one `push` row with the exact ref. Start one with `1`. Expect a failed job and no change.
 9. Confirm that the tool's own commits on `wiki-ledger` start none of the three workflows.
 
 To stop it, disable the Ledger sync and Ledger push workflows in GitHub Actions. The section can stay or be removed by hand.

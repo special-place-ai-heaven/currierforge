@@ -1,9 +1,9 @@
-"""Record source pushes and their CI results in the automated section of the shared ledger."""
+"""Record push and CI observations as separate rows in the automated section of the shared ledger."""
 
 import base64
 import binascii
 from collections import namedtuple
-from datetime import datetime, timedelta
+from datetime import datetime
 import hashlib
 from http.client import HTTPException
 import json
@@ -22,7 +22,6 @@ WORKFLOWS = {
     ("Ledger push", ".github/workflows/ledger-push.yml"): "signal",
 }
 KINDS = ("signal", "event", "ci")
-SAME_PUSH = timedelta(seconds=10)
 LEDGER_BRANCH = "wiki-ledger"
 LEDGER_PATH = "docs/wiki/Ledger.md"
 SKIPPED_ACTORS = {"github-actions[bot]", "dependabot[bot]"}
@@ -41,9 +40,10 @@ CONTENTS = f"{API}/contents/{LEDGER_PATH}"
 HEADER = (
     "",
     "_Written by `tools/ledger/sync.py`. Do not edit between the markers."
-    " These rows repeat what GitHub reported and verify no milestone._",
+    " Each row is one separate GitHub record. Nothing proves which push and CI records belong together."
+    " These rows verify no milestone._",
     "",
-    "| Push observed (UTC) | Branch or tag | Commit | CI result |",
+    "| Record created (UTC) | Branch or tag | Commit | CI status |",
     "| --- | --- | --- | --- |",
 )
 
@@ -57,15 +57,16 @@ CONCLUSIONS = {
 RESULT_PHASE = {"pending (queued)": 0, "pending (running)": 1, **dict.fromkeys(CONCLUSIONS.values(), 2)}
 SHA = re.compile(r"[0-9a-f]{40}")
 TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-NUMBER = r"([1-9][0-9]*)"
-SOURCE_CELLS = re.compile(r"\| <code>([^<>|]+)</code> \| \[`([0-9a-f]{40})`\]")
-SIGNAL_CELL = re.compile(rf"({TIME.pattern}) \[signal\]\(\S+/runs/{NUMBER}\)")
-EVENT_CELL = re.compile(rf"({TIME.pattern}) push {NUMBER}(?![0-9])")
-CI_CELL = re.compile(rf"\[([a-z_ ()]+)\]\(\S+/runs/{NUMBER}/attempts/{NUMBER}\)"
-                     rf" ({TIME.pattern}), created ({TIME.pattern}) \|")
+NUMBER = r"[1-9][0-9]*"
+ROW = re.compile(
+    rf"\| (?P<created>{TIME.pattern}) (?:\[signal\]\(\S+/runs/(?P<signal>{NUMBER})\)"
+    rf"|push (?P<event>{NUMBER})|CI (?P<ci>{NUMBER})) \| <code>(?P<name>[^<>|]+)</code>"
+    rf" \| \[`(?P<sha>{SHA.pattern})`\]\(\S+\) \|"
+    rf" (?:\[(?P<text>[a-z_ ()]+)\]\(\S+/attempts/(?P<attempt>{NUMBER})\) (?P<updated>{TIME.pattern}),)?[^|]*\|"
+)
 DIGEST = re.compile(rb"<!-- ledger-digest sha256:([0-9a-f]{64}) -->\r?\n\Z")
 
-Fact = namedtuple("Fact", "kind number created branch sha ci", defaults=(None,))
+Fact = namedtuple("Fact", "kind number created name sha ci", defaults=(None,))
 Result = namedtuple("Result", "attempt updated text")
 
 
@@ -88,28 +89,24 @@ def _valid_time(value):
     if type(value) is not str or TIME.fullmatch(value) is None:
         return False
     try:
-        _time(value)
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
         return False
     return True
-
-
-def _time(value):
-    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
 
 
 def _positive(value):
     return type(value) is int and value > 0
 
 
-def _source(branch, sha, created):
-    """Check the fields that identify one push."""
-    _require(type(branch) is str and 0 < len(branch) <= 255
-             and not any(char.isspace() or not char.isprintable() for char in branch),
-             "the event has an invalid branch name")
+def _source(name, sha, created):
+    """Check the source fields that every record has."""
+    _require(type(name) is str and 0 < len(name) <= 300
+             and not any(char.isspace() or not char.isprintable() for char in name),
+             "the event has an invalid branch or tag name")
     _require(type(sha) is str and SHA.fullmatch(sha) and sha.strip("0"), "the event has an invalid commit SHA")
     _require(_valid_time(created), "the event has an invalid time")
-    return created, branch, sha
+    return created, name, sha
 
 
 def parse(event):
@@ -121,7 +118,7 @@ def parse(event):
     if (kind is None or _at(event, "repository", "full_name") != REPOSITORY
             or _at(run, "head_repository", "full_name") != REPOSITORY
             or _at(run, "event") != "push" or _at(run, "head_branch") == LEDGER_BRANCH
-            or action not in ("requested", "in_progress", "completed")):
+            or action not in (("completed",) if kind == "signal" else (*PHASES, "completed"))):
         return None
     actor = _at(run, "actor", "login")
     _require(type(actor) is str and actor, "the event has no actor")
@@ -160,7 +157,7 @@ def _catch_up(event, client):
     _require(_at(push, "repo", "name") == REPOSITORY and match, "the push is not to a branch or tag of this repository")
     _require(type(actor) is str and actor and actor not in SKIPPED_ACTORS and match[1] != LEDGER_BRANCH,
              "this push is outside the ledger's scope")
-    return Fact("event", int(push_id), *_source(match[1], _at(push, "payload", "head"), _at(push, "created_at")))
+    return Fact("event", int(push_id), *_source(ref, _at(push, "payload", "head"), _at(push, "created_at")))
 
 
 def _supersedes(new, known):
@@ -171,59 +168,33 @@ def _supersedes(new, known):
     return (new.updated, new.text) > (known.updated, known.text)
 
 
-def _rows(facts):
-    """Group all observations into one row per push. The result does not depend on arrival order."""
-    rows = []
-    for fact in sorted(facts.values(), key=lambda item: (item.created, KINDS.index(item.kind), item.number)):
-        for row in rows:
-            first = next(iter(row.values()))
-            if (fact.kind not in row and (fact.branch, fact.sha) == (first.branch, first.sha)
-                    and _time(fact.created) - _time(first.created) <= SAME_PUSH):
-                row[fact.kind] = fact
-                break
-        else:
-            rows.append({fact.kind: fact})
-    return rows[-MAX_ROWS:][::-1]
-
-
-def _render_row(row):
-    first = next(iter(row.values()))
-    branch = re.sub(r"[^A-Za-z0-9._/-]", lambda match: f"&#{ord(match[0])};", first.branch)
-    seen = []
-    if "signal" in row:
-        seen.append(f"{row['signal'].created} [signal]({SITE}/actions/runs/{row['signal'].number})")
-    if "event" in row:
-        seen.append(f"{row['event'].created} push {row['event'].number}")
-    result = "no CI observed"
-    if "ci" in row:
-        run = row["ci"]
-        result = (f"[{run.ci.text}]({SITE}/actions/runs/{run.number}/attempts/{run.ci.attempt})"
-                  f" {run.ci.updated}, created {run.created}")
-    return (f"| {'<br>'.join(seen) or 'not observed'} | <code>{branch}</code> |"
-            f" [`{first.sha}`]({SITE}/commit/{first.sha}) | {result} |")
+def _render_row(fact):
+    name = re.sub(r"[^A-Za-z0-9._/-]", lambda match: f"&#{ord(match[0])};", fact.name)
+    run = f"{SITE}/actions/runs/{fact.number}"
+    record = {"signal": f"[signal]({run})", "event": f"push {fact.number}", "ci": f"CI {fact.number}"}[fact.kind]
+    status = "no CI observed for this record"
+    if fact.ci is not None:
+        status = f"[{fact.ci.text}]({run}/attempts/{fact.ci.attempt}) {fact.ci.updated}"
+    return (f"| {fact.created} {record} | <code>{name}</code> | [`{fact.sha}`]({SITE}/commit/{fact.sha}) |"
+            f" {status}, association unresolved |")
 
 
 def _render(facts, newline):
-    lines = (*HEADER, *(_render_row(row) for row in _rows(facts)), "")
+    order = sorted(facts.values(), key=lambda item: (item.created, KINDS.index(item.kind), item.number))
+    lines = (*HEADER, *(_render_row(fact) for fact in order[-MAX_ROWS:][::-1]), "")
     body = "".join(line + newline for line in lines).encode("ascii")
     digest = hashlib.sha256(body).hexdigest()
     return body + f"<!-- ledger-digest sha256:{digest} -->{newline}".encode("ascii")
 
 
 def _parse_row(line):
-    source = SOURCE_CELLS.search(line)
-    _require(source, "the automated section has a row that this tool did not write")
-    branch = re.sub(r"&#([0-9]{1,6});", lambda code: chr(int(code[1])), source[1])
-    facts = [Fact(kind, int(cell[2]), cell[1], branch, source[2])
-             for kind, pattern in (("signal", SIGNAL_CELL), ("event", EVENT_CELL))
-             if (cell := pattern.search(line))]
-    cell = CI_CELL.search(line)
-    if cell:
-        _require(cell[1] in RESULT_PHASE, "the automated section has an unknown CI result")
-        facts.append(Fact("ci", int(cell[2]), cell[5], branch, source[2], Result(int(cell[3]), cell[4], cell[1])))
-    _require(facts and all(_valid_time(fact.created) for fact in facts),
+    row = ROW.fullmatch(line)
+    kind = row and next(item for item in KINDS if row[item])
+    _require(row and _valid_time(row["created"]) and (row["text"] in RESULT_PHASE if kind == "ci" else not row["text"]),
              "the automated section has a row that this tool did not write")
-    return facts
+    name = re.sub(r"&#([0-9]{1,6});", lambda code: chr(int(code[1])), row["name"])
+    result = Result(int(row["attempt"]), row["updated"], row["text"]) if kind == "ci" else None
+    return Fact(kind, int(row[kind]), row["created"], name, row["sha"], result)
 
 
 def _section(ledger):
@@ -254,9 +225,9 @@ def _read_facts(section, newline):
         raise LedgerError("the automated section has text that this tool did not write") from None
     facts = {}
     for line in lines[len(HEADER):-2]:
-        for fact in _parse_row(line):
-            _require((fact.kind, fact.number) not in facts, "the automated section repeats an observation")
-            facts[fact.kind, fact.number] = fact
+        fact = _parse_row(line)
+        _require((fact.kind, fact.number) not in facts, "the automated section repeats a record")
+        facts[fact.kind, fact.number] = fact
     _require(_render(facts, newline) == section,
              "the automated section has text that this tool did not write")
     return facts
@@ -269,7 +240,7 @@ def update(ledger, fact):
     key = fact.kind, fact.number
     known = facts.get(key)
     if known is not None:
-        _require(known[:5] == fact[:5], "a recorded run or push has a different branch, commit or creation time")
+        _require(known[:5] == fact[:5], "a recorded run or push has a different name, commit or creation time")
         if fact.ci is None or not _supersedes(fact.ci, known.ci):
             return ledger
     return ledger[:start] + _render({**facts, key: fact}, newline) + ledger[end:]
