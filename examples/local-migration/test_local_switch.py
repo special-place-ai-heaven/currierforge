@@ -302,6 +302,7 @@ RULE_10 = (
     b"    again. Anything else, or no output: check with bus read first. Never pipe a bus call:\n"
     b"    a pipe hides the exit code.\n"
 )
+RULE_11 = b"11. After a break of more than an hour, read once with --open --all-hours.\n"
 PROTOCOL_TEXT = (
     "# Synthetic bus protocol\n\n"
     "## Commands (bus is the SOLE writer)\n"
@@ -1638,7 +1639,10 @@ class LocalSwitchCases(unittest.TestCase):
                 result = json.loads(self.success(self.upgrade()))
                 self.assertEqual(result["status"], "upgraded")
                 self.assert_upgraded()
-                self.assertEqual(outside(), untouched)
+                after = outside()
+                lock = after.pop(str(self.legacy_root / ".lock"))
+                self.assertEqual(after, untouched, "only the empty .lock may appear outside the pinned files")
+                self.assertEqual((lock["sha256"], lock["mode"]), (digest(b""), 0o600))
                 backup = self.backup()
                 self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
                 saved = {path.name: path for path in backup.iterdir()}
@@ -1655,9 +1659,9 @@ class LocalSwitchCases(unittest.TestCase):
                 self.assertFalse(list(self.legacy_root.glob(".currierforge-*")))
                 self.assert_serves(pipe_refused=True)
 
-    def test_the_new_protocol_is_exactly_the_three_approved_edits(self):
+    def test_the_new_protocol_is_exactly_the_four_approved_edits(self):
         expected = [("replace", [EXAMPLE_OLD], [EXAMPLE_NEW]), ("replace", [RULE_8_OLD], RULE_8_NEW.splitlines(True)),
-                    ("insert", [], RULE_10.splitlines(True))]
+                    ("insert", [], (RULE_10 + RULE_11).splitlines(True))]
         for layout in LAYOUTS:
             with self.subTest(layout=layout):
                 self.prepare_switched(layout)
@@ -1670,7 +1674,7 @@ class LocalSwitchCases(unittest.TestCase):
                 edits = [(tag, old[i1:i2], new[j1:j2]) for tag, i1, i2, j1, j2
                          in difflib.SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes() if tag != "equal"]
                 self.assertEqual(edits, expected, "the protocol may change only by the three approved edits")
-                self.assertEqual(new[-len(expected[2][2]):], expected[2][2], "rule 10 must be appended at the end")
+                self.assertEqual(new[-len(expected[2][2]):], expected[2][2], "rules 10 and 11 must be appended at the end")
                 review = json.loads(self.pinned_bytes()["review.json"])
                 self.assertEqual(review["protocol_sha256"], digest(installed))
 
@@ -2156,6 +2160,29 @@ class LocalSwitchCases(unittest.TestCase):
                 self.assert_closed()
                 self.success(self.rollback())
                 self.assertEqual((self.pinned_bytes(), self.pinned_modes()), (before, modes))
+
+    def test_a_core_started_on_the_legacy_folder_refuses_after_the_upgrade(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                store = self.switch_root / "store"
+                before, modes, stored = self.pinned_bytes(), self.pinned_modes(), snapshot_files(store)
+                self.success(self.upgrade())
+                legacy, stored = snapshot_files(self.legacy_root), snapshot_files(store)
+                direct = self.invoke((
+                    sys.executable, "-I", "-B", self.switch_root / "currierforge.py", "post", "--from", "FIXTURE_SENDER",
+                    "--to", AUDIENCE, "--thread", THREAD, "--type", "TASK", "--body", "Never stored in the legacy folder.",
+                ), store=self.legacy_root)
+                self.refused(direct)
+                self.assertEqual(snapshot_files(self.legacy_root), legacy)
+                self.assertEqual(snapshot_files(store), stored)
+                lock = self.legacy_root / ".lock"
+                self.assertEqual(lock.read_bytes(), b"")
+                self.success(self.rollback())
+                self.assertEqual((self.pinned_bytes(), self.pinned_modes()), (before, modes))
+                self.assertEqual(snapshot_files(store), stored)
+                self.assertEqual(lock.read_bytes(), b"", "rollback leaves the protective .lock in place")
 
     def test_a_second_upgrade_changes_nothing(self):
         for layout in LAYOUTS:

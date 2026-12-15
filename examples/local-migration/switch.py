@@ -54,6 +54,8 @@ PROTOCOL_RULE = b"""\
     again. Anything else, or no output: check with bus read first. Never pipe a bus call:
     a pipe hides the exit code.
 """
+PROTOCOL_BREAK_RULE = b"11. After a break of more than an hour, read once with --open --all-hours.\n"
+LEGACY_LOCK = ".lock"
 UPGRADE_WAIT = 15
 BUS_CLOSED = ". THE BUS IS CLOSED FOR EVERYBODY. Repeat upgrade, or run upgrade-rollback, to open it."
 
@@ -702,7 +704,8 @@ def target_files(args, old):
         if not old[PROTOCOL].endswith(b"\n"):
             raise MigrationError("the installed protocol does not end with a complete line")
         protocol = replace_once(old[PROTOCOL], PROTOCOL_EXAMPLE, PROTOCOL_FIXED)
-        new[PROTOCOL] = replace_once(protocol, PROTOCOL_QUEUE_RULE, PROTOCOL_STORE_RULE) + PROTOCOL_RULE
+        protocol = replace_once(protocol, PROTOCOL_QUEUE_RULE, PROTOCOL_STORE_RULE)
+        new[PROTOCOL] = protocol + PROTOCOL_RULE + PROTOCOL_BREAK_RULE
     return new
 
 
@@ -799,6 +802,14 @@ def save_upgrade_backup(backup, old, new, core_pin):
     write_once(backup / f"target-{core_pin}.json", json_bytes(fingerprints(new)))
 
 
+def mark_legacy_folder(args):
+    """Make a core that is started directly on the launcher's folder refuse it as a legacy store."""
+    lock = args.legacy_root / LEGACY_LOCK
+    if not os.path.lexists(lock):
+        atomic_file(lock, b"", 0o600)
+    file_info(lock)
+
+
 def install_set(args, old, target, order, core_pin):
     """Replace the pinned files while the saved phase keeps every launcher closed. Safe to repeat after any stop."""
     paths = installed_paths(args)
@@ -860,13 +871,15 @@ def upgrade(args):
         "core_sha256": args.core_sha256, "backup": str(backup), "order": [STATE, *UPGRADE_ORDER, STATE],
         "files": {name: {"path": str(path), "now": sha256(current[name]), "after": new_marks[name]}
                   for name, path in paths.items()},
-        "unexpected": sorted({path.name for path in args.legacy_root.iterdir()} - {LAUNCHER, PROTOCOL}),
+        "legacy_lock": os.path.lexists(args.legacy_root / LEGACY_LOCK),
+        "unexpected": sorted({path.name for path in args.legacy_root.iterdir()} - {LAUNCHER, PROTOCOL, LEGACY_LOCK}),
     }
     if args.check:
         return {"status": "ready", "direct_cores": len(direct_core_processes(args.root)), **result}
     wait_direct_core(args)
     verify_upgrade_store(args, old)
     save_upgrade_backup(backup, old, new, args.core_sha256)
+    mark_legacy_folder(args)
     changed = install_set(args, old, new, UPGRADE_ORDER, args.core_sha256)
     write_protocol_copy(args, copy_now, new[PROTOCOL])
     return {"status": "upgraded" if changed else "already upgraded", **result}
