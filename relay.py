@@ -251,6 +251,8 @@ class Relay:
         self._store_handles = ExitStack()
         try:
             created = prepare_store(path, _SCHEMA_VERSION, self._store_handles)
+            self._path = path
+            self._opened = self._store_identity()
             self._db = sqlite3.connect(path, isolation_level=None, timeout=10)
         except ValueError:
             self._store_handles.close()
@@ -331,12 +333,27 @@ class Relay:
     def __exit__(self, *_):
         self.close()
 
+    def _store_identity(self):
+        try:
+            info = os.lstat(self._path)
+        except OSError:
+            raise RelayError("reconcile") from None
+        return info.st_dev, info.st_ino
+
+    def _require_store(self):
+        """Refuse once the path no longer names the file that was opened."""
+        if self._store_identity() != self._opened:
+            raise RelayError("reconcile")
+
     @contextmanager
     def _transaction(self):
         try:
             self._db.execute("BEGIN IMMEDIATE")
+            self._require_store()
             yield
+            self._require_store()
             self._db.commit()
+            self._require_store()
         except BaseException as error:
             if self._db.in_transaction:
                 self._db.rollback()
