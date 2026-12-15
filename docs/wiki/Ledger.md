@@ -1,8 +1,8 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 12:01 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 12:56 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
-**11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
+**10 of 29 verified.** R1 was reopened on 15 December after a Linux locking defect was reproduced. Four are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
 **Ledger owner: OpenBot Chief of Staff.** This page on the `wiki-ledger` branch is the single shared record. [Revision history](https://github.com/special-place-ai-heaven/currierforge/commits/wiki-ledger/docs/wiki/Ledger.md) · [Current CI runs](https://github.com/special-place-ai-heaven/currierforge/actions)
 
@@ -13,8 +13,9 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
 | D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required · Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
-| K0 | Assigned to Build Lead as test owner, not started | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
+| K0 | [Draft PR #14](https://github.com/special-place-ai-heaven/currierforge/pull/14) in review · Build Lead. Open: security read, real Windows reboot, native Debian 13. Debian key protection is owner and mode only, accepted for the manual pilot and re-decided before P1 | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial · Build Lead | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
+| R1 | Reopened · Build Lead | C1, RETRY | Verified at `2117c168`, reopened 15 December. On Linux a second open of the relay store in one process drops its locks, so another process can write during an open transaction: reproduced 5 of 5 on `e1adbe7d`, control 0 of 5, Windows not affected. Fix the store open once and add regressions for relay and outbox. PARENT, G-B, G-C and PRE-C3 stay verified pending that fix. |
 
 ## Verified scope
 
@@ -25,7 +26,6 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | EXAMPLE | L0 | Two isolated stores · `4447adf3` |
 | C1 | EXAMPLE | Offline contract and five reviews · `4447adf3`, later [v2 fixtures](https://github.com/special-place-ai-heaven/currierforge/pull/8) |
 | RETRY | C1 | Retry after restart and recovery model · `30461e72` |
-| R1 | C1, RETRY | Local relay queue and confirmation · `2117c168` |
 | PARENT | R1 | Save the parent task before reply or completion · `5a95893a` |
 | G-B | R1 | Private relay files from creation · `5a95893a` |
 | G-C | R1 | Relay-controlled time and expiry · `5a95893a` |
@@ -36,7 +36,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | Requires | Acceptance outcome | Planned owner |
 |---|---|---|---|
-| A1 | C1, K0 | Device enrollment, recovery and routes | Build Lead |
+| A1 | C1, K0 | Device enrollment, recovery and routes. Decides what creates device keys, K0 proves storage and use only | Build Lead |
 | G-A | A1, PARENT, PRE-C3 | Server attributes delivery to the authenticated recipient | Build Lead, gate review with Security Reviewer |
 | J1 | A1, D1, G-A, G-B, G-C, R1 | One exact task after reconnect and retry | Build Lead |
 | J2 | J1 | Linked replies and receipts in both directions | Build Lead |
