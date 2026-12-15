@@ -64,7 +64,7 @@ _Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is
 
 | Record created (UTC) | Branch or tag | Commit | CI status |
 | --- | --- | --- | --- |
-| 2026-12-15T17:27:29Z CI 49602557264 | <code>main</code> | [`e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f`](https://github.com/special-place-ai-heaven/currierforge/commit/e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f) | [pending (queued)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49602557264/attempts/1) 2026-12-15T17:27:29Z, association unresolved |
+| 2026-12-15T17:27:29Z CI 49602557264 | <code>main</code> | [`e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f`](https://github.com/special-place-ai-heaven/currierforge/commit/e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f) | [pending (running)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49602557264/attempts/1) 2026-12-15T17:27:42Z, association unresolved |
 | 2026-12-15T17:27:29Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49602557449) | <code>main</code> | [`e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f`](https://github.com/special-place-ai-heaven/currierforge/commit/e91e68dc2ff8e9e85bdb0e0b13f0a7d623dce49f) | no CI observed for this record, association unresolved |
 | 2026-12-15T17:18:45Z CI 49600681414 | <code>feat/local-bus-upgrade</code> | [`ec7983dd384afd6a7a0192e4d169673f5bcc282d`](https://github.com/special-place-ai-heaven/currierforge/commit/ec7983dd384afd6a7a0192e4d169673f5bcc282d) | [success](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49600681414/attempts/1) 2026-12-15T17:23:52Z, association unresolved |
 | 2026-12-15T17:18:45Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49600681438) | <code>feat/local-bus-upgrade</code> | [`ec7983dd384afd6a7a0192e4d169673f5bcc282d`](https://github.com/special-place-ai-heaven/currierforge/commit/ec7983dd384afd6a7a0192e4d169673f5bcc282d) | no CI observed for this record, association unresolved |
@@ -141,7 +141,7 @@ _Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is
 | 2026-12-15T12:03:52Z CI 49535654252 | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | [success](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654252/attempts/1) 2026-12-15T12:06:21Z, association unresolved |
 | 2026-12-15T12:03:52Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654130) | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | no CI observed for this record, association unresolved |
 
-<!-- ledger-digest sha256:c62e70b203d563a57ea182b5a8a28b233ca7d5762395473ece4c5e71dfef50ba -->
+<!-- ledger-digest sha256:9e548e6f72a771927decf9fc320d9b1bf622095332607fde3183217be93ad316 -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
