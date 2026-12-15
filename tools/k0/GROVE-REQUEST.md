@@ -1,6 +1,6 @@
 # K0 request: native Debian 13 run
 
-Use this when the container evidence from `.github/workflows/k0.yml` is not accepted. It repeats the same checks on a real Debian 13 host, with a real restart.
+Use this when the container evidence from `.github/workflows/k0.yml` is not accepted. It repeats the same checks on Debian 13 outside GitHub. There is no bare-metal Debian: by the owner's ruling of 15 December 2026 a container is the available Debian platform, and GROVE ran a Debian 13.8 container.
 
 ## What to check out
 
@@ -8,10 +8,10 @@ Use this when the container evidence from `.github/workflows/k0.yml` is not acce
 |---|---|
 | Repository | `special-place-ai-heaven/currierforge` |
 | Branch | `feat/k0-account-identity` |
-| Revision | `<REVISION: full commit ID, filled in when the branch is committed>` |
-| `tools/k0/identity.py` SHA-256 | `<FILL AT COMMIT>` |
-| `tools/k0/test_identity.py` SHA-256 | `<FILL AT COMMIT>` |
-| `_relay_store.py` SHA-256 | `<FILL AT COMMIT>` |
+| Revision | `c24c503e477353a363a665fac906e8c22494dc50` |
+| `tools/k0/identity.py` SHA-256 | `d5718f04c6932321e1bae8751e02541b2cf31343e28c96826142168772f60f6c` |
+| `tools/k0/test_identity.py` SHA-256 | `4d4abdcf870f1aa383124025fcfe3e5b239d3729181241b3532956a9b7b72628` |
+| `_relay_store.py` SHA-256 | `0cf6931fbaee3029a3562cee648208ff220809cd9e27c9a2580a30bc643f9375` |
 
 Confirm before running:
 
@@ -20,14 +20,14 @@ git rev-parse HEAD
 sha256sum tools/k0/identity.py tools/k0/test_identity.py _relay_store.py
 ```
 
-Both outputs must equal the table. Stop if they differ.
+The three files must equal the table. A later revision of the branch is fine when these three files are unchanged; stop if they differ.
 
 ## Host
 
-- Debian 13 (trixie), installed on the machine. Not a container and not WSL.
+- Debian 13 (trixie) in a container, the available Debian platform by the owner's ruling. Not WSL. Step 4 then restarts the container, not a host.
 - Packages `python3` and `openssl` from Debian.
 - Two ordinary accounts without sudo rights. The commands call them `k0a` and `k0b`.
-- A directory on a local disk (ext4 or xfs, not tmpfs and not a network share). The commands use `/var/lib/k0`.
+- A directory on a local ext4 disk. The store refuses every other file system, xfs, tmpfs and network shares included. The commands use `/var/lib/k0`.
 - No live store, no real credential. Every key is made during the test and expires after two days.
 
 Prepare once, as root:
@@ -59,7 +59,7 @@ Send back the complete output of each step, the output of the prepare block, and
 
 Clean up afterwards, as root: `userdel -r k0a; userdel -r k0b; rm -r /var/lib/k0 /var/lib/k0-b /var/lib/k0-root`.
 
-`/var/lib/k0/copy` is a copy of the stored files that every account can read. Step 6 uses it to prove that the second account is refused even when it holds the files.
+`/var/lib/k0/copy` is a copy of the stored files that every account can read. On Debian, step 6 proves only that our loader refuses the second account when it holds the files. It does not prove the key is safe: with the copy and its passphrase file, plain `openssl` opens the key. Step 7, `Permission denied` on the stored key, is the real proof.
 
 ## What this does not cover
 

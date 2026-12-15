@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -16,8 +17,8 @@ from identity import CERTIFICATE, load, new_passphrase, store  # noqa: E402
 
 DIRECTORY = Path.home() / ".currierforge-k0-reboot-check"
 _PEM = re.compile(rb"-----BEGIN ([A-Z ]+)-----.+?-----END \1-----\s*", re.DOTALL)
-_OPENSSL = (
-    "openssl", "req", "-x509", "-newkey", "rsa:3072", "-sha256", "-days", "90",
+_REQUEST = (
+    "req", "-x509", "-newkey", "rsa:3072", "-sha256", "-days", "90",
     "-subj", "/CN=k0-reboot-check", "-addext", "subjectAltName=DNS:localhost",
     "-passout", "stdin", "-keyout", "-",
 )
@@ -36,11 +37,21 @@ def boot_time():
     return datetime.fromtimestamp(started, timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+def find_openssl():
+    """Return the full path of openssl from PATH. Refuse one from the current directory."""
+    found = shutil.which("openssl.exe" if os.name == "nt" else "openssl")
+    if found is None or not os.path.isabs(found) or os.path.samefile(os.path.dirname(found), os.curdir):
+        raise FileNotFoundError("no openssl outside the current directory")
+    return found
+
+
 def create(directory):
+    openssl = find_openssl()
     passphrase = new_passphrase()
     made = subprocess.run(
-        _OPENSSL, input=passphrase.encode("ascii") + b"\n", stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=60, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        (openssl, *_REQUEST), cwd=os.path.dirname(openssl), input=passphrase.encode("ascii") + b"\n",
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).stdout
     blocks = {match[1]: match[0] for match in _PEM.finditer(made)}
     store(directory, certificate=blocks[b"CERTIFICATE"], key=blocks[b"ENCRYPTED PRIVATE KEY"],

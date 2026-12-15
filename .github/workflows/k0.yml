@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           docker volume create k0-store
-          docker run -d --name k0 -v k0-store:/shared -v "$PWD":/src:ro debian:13 sleep infinity
+          docker run -d --name k0 -v k0-store:/shared -v "$PWD":/src:ro debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2 sleep infinity
           docker exec k0 sh -ec '
             apt-get update -q
             apt-get install -qy --no-install-recommends python3 openssl

@@ -52,7 +52,7 @@ python tools/k0/reboot_check.py store
 python tools/k0/reboot_check.py verify
 ```
 
-Use `python3` on Debian. Run `store` now and `verify` after the next restart, under the same account. `store` needs the `openssl` command, version 1.1.1 or later. Both commands complete a local TLS handshake with the stored identity and print only `pass` or `refuse` and the time when the computer started. The check proves a reboot only if the two start times differ clearly. On Windows, a normal shutdown with fast startup is not a full restart, so choose **Restart**.
+Use `python3` on Debian. Run `store` now and `verify` after the next restart, under the same account. `store` needs the `openssl` command, version 1.1.1 or later, on PATH. It refuses an `openssl` that lies in the current directory, so that a planted program cannot run. Both commands complete a local TLS handshake with the stored identity and print only `pass` or `refuse` and the time when the computer started. The check proves a reboot only if the two start times differ clearly. On Windows, a normal shutdown with fast startup is not a full restart, so choose **Restart**.
 
 The throwaway identity is in `.currierforge-k0-reboot-check` in your user profile and expires after 90 days. `store` does not replace it. Delete that directory when you are done. Until `verify` has passed after a real restart, reboot stays an open evidence gap.
 
