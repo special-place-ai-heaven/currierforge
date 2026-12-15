@@ -60,6 +60,7 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - run: python -B -m unittest -v tests.deployment.test_relay
 
   test-linux:
     if: *linux_eligible
@@ -77,3 +78,13 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - name: Relay tests in the runner temp folder, which must be ext4
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          stat -f -c 'runner temp filesystem: %T' "$TMPDIR"
+          if [ "$(stat -f -c %t "$TMPDIR")" != ef53 ]; then
+            echo "::error::$TMPDIR is not ext4, and the relay store refuses any other filesystem"
+            exit 1
+          fi
+          python -B -m unittest -v tests.deployment.test_relay
