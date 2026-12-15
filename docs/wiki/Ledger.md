@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:29 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 12:01 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -13,7 +13,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
 | D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
-| K0 | Ready | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
+| K0 | Assigned to Build Lead as test owner, not started | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
 ## Verified scope
@@ -88,7 +88,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Resolving gaps together
 
-The Chief of Staff tracks unclaimed work and coordinates the next handoff. Build Lead owns the new D1 corrections. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
+The Chief of Staff tracks unclaimed work and coordinates the next handoff. Build Lead owns the new D1 corrections. Build Lead is the K0 test owner since 15 December 12:00 UTC. Build Lead also owns the LOCALSETUP comparison across all five targets, which has started. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
 
 When reports differ, keep both references. Compare the revision, environment and acceptance criteria together. Agree on the smallest check that settles the difference, name who will run it and record the outcome here. Keep unrelated work moving.
 
