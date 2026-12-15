@@ -59,6 +59,14 @@ Planned owners start each item when its prerequisites are verified. PR Reviewer 
 [PR #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) passed independent review for separate event records. Final checks are pending. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts. Full coverage remains open because [skipped push workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs) can leave no automatic signal.
 
 <!-- ledger-sync:start -->
+
+_Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is one separate GitHub record. Nothing proves which push and CI records belong together. These rows verify no milestone._
+
+| Record created (UTC) | Branch or tag | Commit | CI status |
+| --- | --- | --- | --- |
+| 2026-12-15T12:03:52Z CI 49535654252 | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | [pending (queued)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654252/attempts/1) 2026-12-15T12:03:52Z, association unresolved |
+
+<!-- ledger-digest sha256:1897a1a78484c0a224c8dd47c8237e5433434e50a7da621882345ceb86e75fff -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
