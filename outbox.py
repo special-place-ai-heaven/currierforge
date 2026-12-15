@@ -18,7 +18,7 @@ from currierforge import APP_ID, BUSY_TIMEOUT_SECONDS, STORE_NAME, BusError, add
 from relay import RelayError, _identity, _label, _payload, _position, _text, _wire
 
 
-_SCHEMA_VERSION = 3
+_SCHEMA_VERSION = 4
 _CORE_SCHEMA = 3
 _CORE = Path(currierforge.__file__).resolve()
 _CORE_SECONDS = 60
@@ -39,6 +39,7 @@ _SCHEMA = (
     """CREATE TABLE outgoing (
         position INTEGER PRIMARY KEY, kind TEXT NOT NULL, identity_key TEXT NOT NULL,
         payload BLOB NOT NULL, digest TEXT NOT NULL, source_id TEXT UNIQUE, event_id TEXT UNIQUE,
+        submitted INTEGER NOT NULL DEFAULT 0,
         attempted_after INTEGER, observed_id TEXT, applied INTEGER NOT NULL DEFAULT 0, held TEXT,
         UNIQUE (kind, identity_key)
     )""",
@@ -259,6 +260,7 @@ class Outbox:
             yield
             self._require_files()
             self._db.commit()
+            self._require_files()
         except BaseException as error:
             if self._db.in_transaction:
                 self._db.rollback()
@@ -578,29 +580,78 @@ class Outbox:
                     items.append((item["position"], item["payload"]))
         return items
 
+    def _outgoing(self, position):
+        item = self._row("outgoing", "position", position)
+        if item is None:
+            raise OutboxError("invalid")
+        return item
+
+    def _check_unused(self, item, event_id):
+        if not _text(event_id):
+            raise OutboxError("invalid")
+        if (item["event_id"] is not None or self._row("outgoing", "event_id", event_id)
+                or self._row("incoming", "event_id", event_id)):
+            raise _Contradiction("outgoing", "position", item["position"])
+
+    def _admit(self, position, event_id):
+        """Save one assigned event ID. A captured receipt already has its local row, so it is mapped now."""
+        self._db.execute("UPDATE outgoing SET event_id = ? WHERE position = ?", (event_id, position))
+        item = self._outgoing(position)
+        if item["kind"] == "receipt":
+            parent_id, parent = self._parent("receipt", self._intact(item), "out")
+            self._map("outgoing", item, "out", item["source_id"], parent_id, parent)
+
     def accept(self, position, event_id):
         """Record the event ID that the relay assigned to this position."""
         if not _position(position, 1) or not _text(event_id):
             raise OutboxError("invalid")
         with self._session("outgoing", "position", position):
-            item = self._row("outgoing", "position", position)
-            if item is None:
-                raise OutboxError("invalid")
+            item = self._outgoing(position)
             if item["held"]:
                 raise OutboxError("conflict")
             if item["event_id"] == event_id:
                 return "replay"
-            if (item["event_id"] is not None or self._row("outgoing", "event_id", event_id)
-                    or self._row("incoming", "event_id", event_id)):
-                raise _Contradiction()
+            self._check_unused(item, event_id)
             self._require_open("outgoing", "out", position)
-            self._db.execute("UPDATE outgoing SET event_id = ? WHERE position = ?", (event_id, position))
-            if item["kind"] == "receipt":
-                parent_id, parent = self._parent("receipt", self._intact(item), "out")
-                item = self._row("outgoing", "position", position)
-                self._map("outgoing", item, "out", item["source_id"], parent_id, parent)
+            self._admit(position, event_id)
         self._boundary("accepted")
         return "accepted"
+
+    def submit(self, position, send):
+        """Send one saved event through send(raw) while no hold can be added, and save its event ID."""
+        if not _position(position, 1):
+            raise OutboxError("invalid")
+        with self._session():
+            item = self._outgoing(position)
+            if item["event_id"] is not None:
+                return item["event_id"]
+            self._require_open("outgoing", "out", position)
+            self._db.execute("UPDATE outgoing SET submitted = 1 WHERE position = ?", (position,))
+        self._boundary("submitting")
+        return self._exchange(position, send, sending=True)
+
+    def recover(self, position, lookup):
+        """Save the event ID of an earlier admission, found by lookup(raw), without sending anything."""
+        if not _position(position, 1):
+            raise OutboxError("invalid")
+        return self._exchange(position, lookup, sending=False)
+
+    def _exchange(self, position, call, *, sending):
+        with self._holding(), self._transaction():
+            with self._core() as core:
+                self._verify(core)
+            item = self._outgoing(position)
+            if item["event_id"] is not None:
+                return item["event_id"]
+            if sending:
+                self._require_open("outgoing", "out", position)
+            event_id = call(item["payload"])
+            if event_id is None and not sending:
+                return None
+            self._check_unused(item, event_id)
+            self._admit(position, event_id)
+        self._boundary("accepted")
+        return event_id
 
     def materialize(self, position):
         """Create or recover the sender's local copy of an accepted event."""
@@ -760,7 +811,11 @@ class Outbox:
         return output
 
     def _check_frame(self, local_id, payload, expected):
-        frame = self._run(["fetch", local_id, "--to", payload["to"][0], "--raw"])
+        self._require_files()
+        try:
+            frame = self._run(["fetch", local_id, "--to", payload["to"][0], "--raw"])
+        finally:
+            self._require_files()
         if frame != render_event(dict(expected, message_id=local_id), raw=True).encode("utf-8"):
             raise _Contradiction()
 
@@ -830,6 +885,12 @@ class Outbox:
                 "SELECT position FROM outgoing WHERE event_id IS NOT NULL AND applied = 0 ORDER BY position")
             incoming = self._db.execute("SELECT event_id FROM incoming WHERE applied = 0 ORDER BY position")
             return {"outgoing": [row[0] for row in outgoing], "incoming": [row[0] for row in incoming]}
+
+    def uncertain(self):
+        """Return positions and exact bytes that may have been sent but have no event ID, also behind holds."""
+        with self._session():
+            return [(row["position"], row["payload"]) for row in self._db.execute(
+                "SELECT * FROM outgoing WHERE submitted = 1 AND event_id IS NULL ORDER BY position")]
 
     def check(self):
         """Verify the binding and every retained event."""

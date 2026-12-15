@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from outbox import Outbox, OutboxError
+from relay import Relay
 
 
 class Interrupted(BaseException):
@@ -42,6 +43,11 @@ def sized_message(template, size):
     groups, extra = divmod(size - len(message(template, b"")), 4)
     body = BODY.ljust(groups * 3 - 1, b"x") + b"\n"
     return message(template, body, thread=template["thread"] + "x" * extra), body
+
+
+def relay_state(path):
+    with closing(sqlite3.connect(path)) as db:
+        return tuple(db.iterdump())
 
 
 def blocked_owner(path, store, actor, operation, marker):
@@ -158,6 +164,16 @@ class OutboxTests(unittest.TestCase):
         position = box.enqueue(message(self.fixture["multi_task"]))
         box.accept(position, "event-1")
         return box.materialize(position)
+
+    def relay(self, *actors):
+        """Open a disposable real relay. Return its path and one authenticated session for each actor."""
+        devices = {"LEAD": "left", "BUILDER": "right"}
+        tokens = {actor: os.urandom(32) for actor in actors}
+        path = Path(tempfile.mkdtemp(dir=self.root)) / "relay" / "relay.sqlite"
+        relay = self.enterContext(Relay(path, relay_id="r1", routes=self.fixture["routing"], credentials={
+            ("A", devices[actor]): hashlib.sha256(token).digest() for actor, token in tokens.items()}))
+        return path, [relay.authenticate(project="A", device=devices[actor], credential=tokens[actor])
+                      for actor in actors]
 
     def test_lost_acceptance_retries_the_original_bytes_and_position(self):
         with self.box("LEAD") as box, self.interrupt("enqueued"):
@@ -536,6 +552,191 @@ class OutboxTests(unittest.TestCase):
                         self.assertEqual(peer.event_id(original), "event-1")
                 self.assertEqual(self.history(), before)
                 self.assertEqual(self.rows("SELECT message_id FROM events"), [(original,)])
+
+    def test_core_swap_after_last_identity_check_reconciles_without_mapping(self):
+        for kind in ("post", "done"):
+            for point in ("commit", "core_committed"):
+                with self.subTest(kind=kind, point=point):
+                    self.fresh()
+                    actor = "LEAD" if kind == "done" else "BUILDER"
+                    path = self.store / "currierforge.sqlite3"
+                    aside = self.store / "original.sqlite3"
+                    replacement = self.store / "replacement.sqlite3"
+                    connect = sqlite3.connect
+                    swaps = []
+
+                    def swap():
+                        if swaps:
+                            return
+                        swaps.append(None)
+                        try:
+                            path.rename(aside)
+                        except PermissionError as error:
+                            swaps[0] = error
+                        else:
+                            replacement.rename(path)
+
+                    def boundary(name):
+                        if name == point:
+                            swap()
+
+                    def observe_connect(database, *args, **kwargs):
+                        db = connect(database, *args, **kwargs)
+                        if point == "commit" and "mode=rw" in str(database):
+                            # The trace runs before COMMIT and after the guard of the last statement.
+                            db.set_trace_callback(
+                                lambda statement: statement.strip().upper().startswith("COMMIT") and swap())
+                        return db
+
+                    refusal = None
+                    with self.box(actor) as box:
+                        if kind == "done":
+                            self.sent(box)
+                            box.receive("current", self.receipt("done"))
+                        else:
+                            box.receive("current", self.task)
+                        replacement.write_bytes(path.read_bytes())
+                        before = self.history()
+                        with patch.object(box, "_boundary", boundary), patch.object(sqlite3, "connect", observe_connect):
+                            try:
+                                box.apply("current")
+                            except OutboxError as error:
+                                refusal = error
+                    if swaps and swaps[0] is not None:
+                        if os.name != "nt":
+                            raise swaps[0]
+                        self.skipTest("Windows prevents renaming the open database")
+                    self.assertEqual(swaps, [None])
+                    self.assertFalse(replacement.exists())
+                    self.assertRegex(str(refusal), "^reconcile$")
+                    self.assertEqual(self.history(), before)
+                    with closing(sqlite3.connect(self.path)) as db:
+                        self.assertEqual(db.execute("SELECT applied, held FROM incoming WHERE event_id = 'current'")
+                                         .fetchall(), [(0, None)])
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM mappings WHERE event_id = 'current'")
+                                         .fetchone()[0], 0)
+                    path.rename(replacement)
+                    aside.rename(path)
+                    with self.box(actor) as box:
+                        local = box.apply("current")
+                        self.assertEqual(box.event_id(local), "current")
+                    self.assertEqual(len(self.history()[0]), len(before[0]) + 1)
+
+    def test_observed_multicast_id_survives_interrupted_and_refused_retries(self):
+        for step in ("attempting", "core_committed", "checked"):
+            for lose_key in (False, True):
+                with self.subTest(step=step, lose_key=lose_key):
+                    self.fresh()
+                    raw = message(self.fixture["multi_task"])
+                    with self.box() as builder:
+                        builder.receive("event-1", raw)
+                        original = builder.apply("event-1")
+                    self.path = self.path.parent.parent / "peer" / "outbox.sqlite3"
+                    for interrupted in ("attempting", step):
+                        with self.box("PEER", device="third") as peer:
+                            peer.receive("event-1", raw)
+                            with self.interrupt(interrupted):
+                                peer.apply("event-1")
+                    self.assertEqual(self.rows("SELECT message_id FROM events"), [(original,)])
+                    if lose_key:
+                        with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as db, db:
+                            self.assertEqual(db.execute("DELETE FROM post_requests WHERE message_id=?",
+                                                        (original,)).rowcount, 1)
+                    before = self.history()
+                    if lose_key:
+                        # A refused retry must not forget the observed ID, or the next one posts a second copy.
+                        for _ in range(2):
+                            with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                                with self.box("PEER", device="third") as peer:
+                                    peer.apply("event-1")
+                    else:
+                        with self.box("PEER", device="third") as peer:
+                            self.assertEqual(peer.apply("event-1"), original)
+                            self.assertEqual(peer.event_id(original), "event-1")
+                    self.assertEqual(self.history(), before)
+                    self.assertEqual(self.rows("SELECT message_id FROM events"), [(original,)])
+
+    def test_admission_interrupted_before_its_id_is_saved_is_recovered_by_lookup(self):
+        task = wire(self.fixture["task"])
+        for held in (False, True):
+            with self.subTest(held_parent=held):
+                self.fresh()
+                relay, (lead, builder) = self.relay("LEAD", "BUILDER")
+                parent_id = lead.submit(task)
+                page = json.loads(builder.pull())
+                self.assertEqual([entry["event_id"] for entry in page["entries"]], [parent_id])
+                raw = wire(dict(self.fixture["receipts"]["ack"], event=parent_id))
+                admitted = []
+
+                def send(payload):
+                    admitted.append(builder.submit(payload))
+                    raise Interrupted("admitted")
+
+                with self.box() as box:
+                    box.receive(parent_id, task)
+                    parent = box.apply(parent_id)
+                    builder.apply(scope=page["scope"], position=page["entries"][0]["position"])
+                    self.core("ack", parent, "--from", "BUILDER")
+                    [position] = box.capture()["captured"]
+                    self.assertEqual(box.pending(), [(position, raw)])
+                    with self.assertRaisesRegex(Interrupted, "^admitted$"):
+                        box.submit(position, send)
+                    if held:
+                        with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                            box.receive(parent_id, message(self.fixture["task"], BODY[:-1]))
+                [event_id] = admitted
+                before = relay_state(relay)
+                with self.box() as box:
+                    self.assertEqual(box.uncertain(), [(position, raw)])
+                    self.assertEqual(box.recover(position, builder.lookup), event_id)
+                    self.assertEqual(box.uncertain(), [])
+                    self.assertEqual(box.recover(position, builder.lookup), event_id)
+                self.assertEqual(relay_state(relay), before)
+                self.assertEqual([entry["event_id"] for entry in json.loads(lead.pull())["entries"]], [event_id])
+
+    def test_unavailable_lookup_reports_and_never_resubmits_past_a_hold(self):
+        relay, (lead,) = self.relay("LEAD")
+        first_raw, second_raw = wire(self.fixture["task"]), wire(self.fixture["next_task"])
+        sent = []
+
+        def send(payload):
+            sent.append(payload)
+            return lead.submit(payload)
+
+        def interrupted_send(payload):
+            raise Interrupted(send(payload))
+
+        def unavailable(payload):
+            raise OSError("relay unreachable")
+
+        with self.box("LEAD") as box:
+            first, second = box.enqueue(first_raw), box.enqueue(second_raw)
+            first_id = box.submit(first, send)
+            with self.assertRaises(Interrupted) as admitted:
+                box.submit(second, interrupted_send)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(first, "event-other")
+        self.assertEqual(sent, [first_raw, second_raw])
+        before = relay_state(relay)
+        with self.box("LEAD") as box:
+            self.assertEqual(box.uncertain(), [(second, second_raw)])
+            with self.assertRaises((OutboxError, OSError)) as reported:
+                box.recover(second, unavailable)
+            if isinstance(reported.exception, OutboxError):
+                self.assertRegex(str(reported.exception), "^unavailable$")
+        with self.box("LEAD") as box:
+            self.assertEqual(box.uncertain(), [(second, second_raw)])
+            self.assertEqual(box.pending(), [])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.submit(second, send)
+            self.assertEqual(sent, [first_raw, second_raw])
+            self.assertEqual(relay_state(relay), before)
+            self.assertEqual(box.recover(second, lead.lookup), str(admitted.exception))
+            self.assertEqual(box.uncertain(), [])
+        self.assertNotEqual(str(admitted.exception), first_id)
+        self.assertEqual(sent, [first_raw, second_raw])
+        self.assertEqual(relay_state(relay), before)
+        self.assertEqual(self.history(), ([], []))
 
     def test_verification_does_not_rescan_all_keys_for_each_identical_candidate(self):
         counts = []

@@ -703,6 +703,43 @@ class RelayTests(unittest.TestCase):
         self.reject("forbidden", lambda: remote.pull())
         self.assertEqual(self.submit(self.fixture["task"]), local_id)
 
+    def test_d1_lookup_returns_only_the_callers_exact_admission_and_changes_nothing(self):
+        task = self.fixture["multi_task"]
+        raw = wire(task)
+        lead = self.session(LEAD)
+        self.assertTrue(callable(getattr(lead, "lookup", None)), "D1 requires the read-only admission lookup")
+        before = self.saved()
+        self.assertIsNone(lead.lookup(raw))
+        self.assertEqual(self.saved(), before)
+        event = self.submit(task)
+        before = self.saved()
+        self.assertEqual(lead.lookup(raw), event)
+        for principal in (BUILDER, PEER):
+            with self.subTest(caller=principal):
+                self.reject("forbidden", lambda: self.session(principal).lookup(raw))
+        for changed in (
+            wire(dict(task, to=list(reversed(task["to"])))),
+            wire(dict(task, body_b64=base64.b64encode(b"other\n").decode())),
+            raw + b"\n", raw[:-1], b"", wire([task["request_id"]]), wire(dict(project="A", sender="LEAD")),
+        ):
+            with self.subTest(changed=changed):
+                self.reject(("conflict", "invalid"), lambda: lead.lookup(changed))
+        for request_id in ("multi-", "multi-%", "*", "%"):
+            with self.subTest(request_id=request_id):
+                try:
+                    found = lead.lookup(wire(dict(task, request_id=request_id)))
+                except self.RelayError as error:
+                    found = None
+                    self.assertEqual(error.code, "invalid")
+                self.assertIsNone(found)
+        self.assertEqual(self.saved(), before)
+        self.assertEqual(self.submit(task), event)
+        self.assertEqual(self.saved(), before)
+        page = self.pull(BUILDER)
+        self.assertEqual([(item["event_id"], wire(item["payload"])) for item in page["entries"]], [(event, raw)])
+        self.reopen()
+        self.reject("forbidden", lambda: lead.lookup(raw))
+
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])
         page = self.pull(BUILDER)
