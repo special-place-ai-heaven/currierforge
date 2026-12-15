@@ -1094,13 +1094,24 @@ class InstallerTests(unittest.TestCase):
                 for step in ("apply", "retry", "undo"):
                     with self.subTest(step=step):
                         command = "undo" if step == "undo" else "apply"
-                        _, result = self._invoke(self._with_source(updated), case, profile, command)
+                        code, result = self._invoke(self._with_source(updated), case, profile, command)
+                        self.assertEqual(code, 0, result)
                         self.assertEqual(result["command"], command)
                         self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
                         self.assertTrue(backup.is_file())
                         self.assertEqual(backup.read_bytes(), contents)
                         if step != "undo":
                             self.assertEqual(json.loads(manifest.read_bytes())["files"].get(rel), recorded)
+                            self.assertIn(MANAGED if scenario == "no_upgrade_intent" else rel, result["kept"])
+                        else:
+                            self.assertIn(rel, result["kept"])
+                            self.assertNotIn(rel, result["removed"])
+                            if scenario == "no_upgrade_intent":
+                                self.assertIn(MANAGED, result["kept"])
+                                self.assertEqual((state / MANAGED).read_bytes(), updated)
+                            else:
+                                self.assertIn(MANAGED, result["removed"])
+                                self.assertFalse((state / MANAGED).exists())
                         self.assertTrue(os.path.samestat(before, backup.stat()))
                         self.assertEqual(backup.stat().st_mtime_ns, before.st_mtime_ns)
 
@@ -1166,6 +1177,46 @@ class InstallerTests(unittest.TestCase):
                 after = self._inventory(clone)
                 self.assertEqual(sorted(set(after[0]) - set(before[0])), [])
                 self.assertEqual(after, before)
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() != 0, "requires nonroot POSIX")
+    def test_undo_restores_private_manifest_under_restrictive_umask(self):
+        for deny_mode in (False, True):
+            with self.subTest(deny_mode=deny_mode):
+                module, case, profile, state = self._installed()
+                manifest = state / "manifest.json"
+                saved = manifest.read_bytes()
+                remove = os.rmdir
+                hit = []
+
+                def busy(path, *args, **kwargs):
+                    if Path(path) == state:
+                        hit.append(True)
+                        raise PermissionError("directory busy")
+                    return remove(path, *args, **kwargs)
+
+                mask = os.umask(0o777)
+                try:
+                    with mock.patch.object(os, "rmdir", busy), contextlib.ExitStack() as stack:
+                        if deny_mode:
+                            stack.enter_context(mock.patch.object(
+                                os, "fchmod", side_effect=PermissionError("mode refused")
+                            ))
+                        code, result = self._invoke(module, case, profile, "undo")
+                finally:
+                    os.umask(mask)
+                self.assertTrue(hit)
+                self.assertEqual(code, 1, result)
+                self.assertEqual(result["status"], "fail")
+                if deny_mode:
+                    self.assertIn("manifest.json could not be put back", result["message"])
+                    self.assertFalse(manifest.exists())
+                    continue
+                self.assertNotIn("manifest.json", result["removed"])
+                self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+                self.assertEqual(manifest.read_bytes(), saved)
+                code, result = self._invoke(self._load_setup(), case, profile, "undo")
+                self.assertEqual(code, 0, result)
+                self.assertFalse(state.exists())
 
     def test_failed_final_removal_keeps_undo_recoverable(self):
         for late in (False, True):
@@ -1278,6 +1329,7 @@ class InstallerTests(unittest.TestCase):
             for interrupted, retained, issue in cases:
                 with self.subTest(destination=rel, interrupted=interrupted, retained=retained, issue=issue):
                     module, case, profile, state, original, updated = self._upgrade()
+                    committed = (state / "manifest.json").read_bytes()
                     replace = os.replace
                     hit = []
 
@@ -1300,7 +1352,10 @@ class InstallerTests(unittest.TestCase):
                                 self._invoke(module, case, profile, "apply")
                         else:
                             code, _ = self._invoke(module, case, profile, "apply")
-                            self.assertNotEqual(code, 0)
+                            self.assertEqual(code, 2)
+                            self.assertEqual((state / MANAGED).read_bytes(), original)
+                            self.assertEqual((state / "manifest.json").read_bytes(), committed)
+                            self.assertFalse((state / "previous" / MANAGED).exists())
                     self.assertEqual(hit, [rel])
                     self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
                     if rel == "pending":

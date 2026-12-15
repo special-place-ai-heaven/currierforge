@@ -27,15 +27,25 @@ The installer refuses a UNC path, a Windows drive that is remote, unknown or mis
 
 `apply`, `doctor` and `undo` run one at a time for each `state_dir`. `plan` takes no lock. A command waits about 30 seconds for its turn, then refuses without changing anything. That limit covers only the wait, not the running command. When several commands wait, the later ones can time out even though the installer is working normally. Run them again. The lock writes no file and ends with the process.
 
+The lock coordinates installer commands only. It does not stop a person or another program. Nobody should change anything in `state_dir` while any installer command runs, `plan` included.
+
 On Linux the lock is on the parent of `state_dir`. Commands for other state directories under the same parent therefore wait for each other, and so does any other program that locks that directory. Your account must be able to read the parent. Choose a parent on a local disk that only accounts you trust can change, and do not move, replace or unmount it while a command runs. The lock does not protect against an account that swaps the parent.
 
 If a first apply is killed after it creates the directories and before it writes `manifest.json`, the installer then refuses that directory. When it holds nothing you need, remove the directory yourself and run apply again.
 
 An upgrade first records its old and new hashes as `pending` in `manifest.json`. It then replaces the backup, the core and finally `manifest.json`, which clears the record. If a step fails, apply puts the earlier files back. If it cannot, it names the file it could not restore or remove, and the record stays. Only one earlier version is kept.
 
-If an upgrade is killed, or the record stays after a failure, run `apply` again from the same clone version. Until then, `undo` refuses and `doctor` fails. Apply finishes the upgrade only when every file matches the record and the files it already replaced belong to you and are still private. Otherwise it refuses and leaves the files alone. If you put a file of your own at `previous/core/currierforge.py` in the meantime, move it out and run `apply` again.
+If an upgrade is killed, or the record stays after a failure, run `apply` again from the same clone version. Until then, `undo` refuses and `doctor` fails. Apply finishes the upgrade only when every file matches the record and the files it already replaced belong to you and are still private. Otherwise it refuses and leaves the files alone.
 
-Without that record, the installer never treats a file as its own because the contents match. It keeps a copy you placed at `previous/core/currierforge.py`, or a tracked backup you changed, and does not upgrade until you move it or restore the original bytes. An upgrade killed by an earlier draft of this installer left no record, so its files are kept as your edits.
+If it refuses because `previous/core/currierforge.py` changed, make sure no installer command is running and nothing else is editing these files. Copy your version to a safe place outside `state_dir` first. Then compare the SHA-256 of `core/currierforge.py` with the hashes in `manifest.json`:
+
+- **Core matches `files`, and `files` lists no backup:** move your version out, leave the backup path empty and run `apply` again.
+- **Core matches `files`, and `files` lists a backup:** put back the exact bytes of that listed backup and run `apply` again. An empty path is refused. If the upgrade had already replaced that backup and you no longer have those bytes, the next rule applies instead.
+- **Core matches `pending`:** the backup must be the file the installer wrote, with the hash listed for it in `pending`. An empty path is refused. On Linux you can put back the exact bytes with mode `0600`. On Windows a copy you put back normally inherits its access list, and `apply` refuses it.
+
+If you do not have the required bytes, stop. Keep every file, including `manifest.json`, exactly as it is, and do not run `apply` or `undo` again.
+
+Without a `pending` record, the installer never treats a file as its own because the contents match. When such a file blocks an upgrade, `apply` does not refuse. It exits 0 with `status` `ok`, lists the file in `kept` and does not upgrade. With a `pending` record that does not match, `apply` refuses and exits 2. If you placed a copy at `previous/core/currierforge.py` and `files` lists no backup, apply keeps your copy and does not upgrade until you move it elsewhere. If `files` lists a backup and you changed it, moving it is not enough. Save your version elsewhere, then put back the exact listed bytes. If you do not have them, leave everything in place and stop. An upgrade killed by an earlier draft of this installer left no record, so its files are kept as your edits.
 
 One case cannot be told apart: during an interrupted upgrade, a private copy you place there with exactly the recorded bytes is taken for the installer's own backup.
 
@@ -53,4 +63,6 @@ A profile in this step has `runtime` `windows` or `linux`, `relay.mode` `none` a
 
 `undo` deletes a managed file only when its bytes still match the manifest. It keeps and reports project data, edited files and unmanaged directories, even empty ones. It retains the manifest while those items remain, so you can run `undo` again. When nothing remains, it removes `state_dir`. If any directory cannot be read, `undo` refuses and removes nothing.
 
-If a directory cannot be removed, or a file appears there while `undo` runs, `undo` exits 1 with `status` `fail` and says why. It keeps `manifest.json`, or puts it back, so you can run `undo` again. It never writes over a `manifest.json` that someone else put there, and does not put its own back if `state_dir` was replaced. The message says when the manifest could not be put back. If `undo` is killed between removing the manifest and removing `state_dir`, an empty `state_dir` can remain. Remove it yourself or run `apply` again.
+If a directory cannot be removed, or a file appears there while `undo` runs, `undo` exits 1 with `status` `fail` and says why. It keeps `manifest.json`, or tries to put it back. Run `undo` again only when the message says so. It never writes over a `manifest.json` that someone else put there, and does not put its own back if `state_dir` was replaced. The message says when the manifest could not be put back. On Linux that includes a failure to set its mode to `0600`. On Windows, `undo` puts the manifest back but does not report a failure to tighten its access list. The next `apply` checks and repairs that list.
+
+If `undo` is killed after it removes the manifest, or cannot put it back, `state_dir` can remain without a manifest. Do not assume it is empty. Make sure no installer command is running and nothing else is writing there, then list everything in it, hidden files included. Move anything you find to a safe place. `undo` refuses a directory without a manifest, and `apply` accepts one only when it is completely empty. Remove the directory yourself only after you have confirmed that it is empty.

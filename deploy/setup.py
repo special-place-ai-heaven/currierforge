@@ -598,6 +598,8 @@ def _write_new(path, data):
                 if written <= 0:
                     raise OSError("incomplete write")
                 view = view[written:]
+            if os.name != "nt":
+                os.fchmod(fd, 0o600)
             os.fsync(fd)
         finally:
             os.close(fd)
