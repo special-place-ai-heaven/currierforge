@@ -24,6 +24,15 @@ RECIPIENT = "QA_SYNTHETIC"
 FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 PY = [sys.executable, "-I", "-B"]
 RUN = subprocess.run
+# The only reasons a writer may give a reader. A crash of the pinned child must not look like one of them.
+RETRYABLE = (
+    rb"\Awake_check: (store database changed (before|during) the check"
+    rb"|store database size does not match its page count"
+    rb"|database is locked"
+    rb"|CurrierForge check failed \(exit 1\): (currierforge|wake_check): "
+    rb"(store busy; retry|store database changed (before|during) the check"
+    rb"|store database size does not match its page count))\r?\n\Z"
+)
 
 
 def sha(path):
@@ -175,7 +184,7 @@ class WriterOverlap(unittest.TestCase):
                 if reader.returncode:
                     self.assertEqual(reader.returncode, 1)
                     self.assertEqual(read_out, b"")
-                    self.assertRegex(read_err, rb"\Awake_check: [^\r\n]+\r?\n\Z")
+                    self.assertRegex(read_err, RETRYABLE)
                 else:
                     self.assertEqual(read_err, b"")
                     self.assertIn(json.loads(read_out)["status"], ("idle", "work"))
