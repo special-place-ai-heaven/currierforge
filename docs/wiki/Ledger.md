@@ -64,6 +64,7 @@ _Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is
 
 | Record created (UTC) | Branch or tag | Commit | CI status |
 | --- | --- | --- | --- |
+| 2026-12-15T14:02:25Z CI 49557871002 | <code>ci-proof/r1-red-on-main</code> | [`382a6b57e40768a8215fab459e52058e443e68af`](https://github.com/special-place-ai-heaven/currierforge/commit/382a6b57e40768a8215fab459e52058e443e68af) | [pending (queued)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49557871002/attempts/1) 2026-12-15T14:02:25Z, association unresolved |
 | 2026-12-15T14:02:23Z CI 49557864697 | <code>fix/relay-store-lock</code> | [`931937989a5340e521c5d77302eb7ba14126298e`](https://github.com/special-place-ai-heaven/currierforge/commit/931937989a5340e521c5d77302eb7ba14126298e) | [pending (queued)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49557864697/attempts/1) 2026-12-15T14:02:23Z, association unresolved |
 | 2026-12-15T13:55:21Z CI 49556447332 | <code>ci-proof/r1-red-on-main</code> | [`c6073109546150ce6e592ec5afa72662c85aaa44`](https://github.com/special-place-ai-heaven/currierforge/commit/c6073109546150ce6e592ec5afa72662c85aaa44) | [failure](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49556447332/attempts/1) 2026-12-15T13:57:47Z, association unresolved |
 | 2026-12-15T13:55:21Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49556447242) | <code>ci-proof/r1-red-on-main</code> | [`c6073109546150ce6e592ec5afa72662c85aaa44`](https://github.com/special-place-ai-heaven/currierforge/commit/c6073109546150ce6e592ec5afa72662c85aaa44) | no CI observed for this record, association unresolved |
@@ -89,7 +90,7 @@ _Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is
 | 2026-12-15T12:03:52Z CI 49535654252 | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | [success](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654252/attempts/1) 2026-12-15T12:06:21Z, association unresolved |
 | 2026-12-15T12:03:52Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654130) | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | no CI observed for this record, association unresolved |
 
-<!-- ledger-digest sha256:ae8282439dd8eb91a479da251b33453a72221e34ecb2e6e08c58ca738cef0c55 -->
+<!-- ledger-digest sha256:66467cb931ddad7f8ff15a0fcfeecb77b9490d4557af15b23eb3217616d9ae03 -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
