@@ -1,0 +1,26 @@
+Base b5e32137e28e107588607b1ccdeecb6e15405f60
+Archive of that commit. It has no deploy/setup.py. The installer test file from candidate 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7 was copied in, and nothing else.
+The suite fails because the installer is missing. That is missing behaviour, not a defect in shipped code.
+The failure text is: deploy/setup.py is missing: installer behaviour is not implemented, not a defect in shipped code.
+Not a ship verdict. A skip is not a pass.
+
+Windows native Python 3.12.10.
+tests.deployment.test_installer ran 23 methods, fail 23, error 0, skip 0, exit 1.
+Failure records: 25. The Windows SID method records one failure for each of its three SIDs. Those records are not extra methods. No method passed.
+The real default store was compared by name, size and time, and was not opened. It was not created or changed.
+
+Ubuntu 24.04 private ext4 (magic 0xef53) Python 3.14.4.
+tests.deployment.test_installer ran 23, pass 0, fail 22, error 0, skip 1, exit 1.
+Skip: test_windows_write_grant_by_sid_fails_doctor_privacy, Windows access lists.
+The 22 failures are the same missing-behaviour text.
+The real default store was unchanged and was not opened.
+
+On this base the SID test does not reach a privacy check. On Windows it fails because the installer is missing. On Ubuntu it skips. The SID result on the candidate is in installer-green.txt.
+
+Second part. CI before candidate 945d3cd912b98aa09ad6fd9b8d40315320c8ddc3.
+
+On 66cdecf6, Linux CI failed because the installer test required the scratch filesystem to be ext4. The hosted Linux runner was not ext4.
+
+On 8eb87883, that precondition was gone and Linux CI passed. Windows CI failed a first apply with error=bad_state_dir reason=existing_store. The hosted runner is an elevated administrator, so a directory it creates is owned by the Administrators group and the installer refused its own directory.
+
+Before the left field, on the work tree of 8eb87883, test_refused_apply_keeps_file_that_appeared_and_reports_it failed on Windows and on Ubuntu. The planted file remained, the directories that the run created were gone, left was absent, and the message was: patched step refused; could not remove state_dir. foreign_owner skipped on both: another owner cannot be created without root or an administrator prompt.
