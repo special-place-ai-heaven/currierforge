@@ -33,7 +33,7 @@ MAX_RESPONSE = 16_777_216
 
 START = b"<!-- ledger-sync:start -->"
 END = b"<!-- ledger-sync:end -->"
-MARKER_NAME = b"ledger-sync:"
+MARKER_LINE = re.compile(rb"^[^\S\n]*<!--[^\S\n]*ledger-sync:(?:(?!-->)[^\n])*-->[^\S\n]*$", re.MULTILINE)
 SITE = f"https://github.com/{REPOSITORY}"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 CONTENTS = f"{API}/contents/{LEDGER_PATH}"
@@ -199,17 +199,11 @@ def _parse_row(line):
 
 def _section(ledger):
     """Return the section's bounds and newline. Refuse any ambiguous marker."""
-    _require(ledger.count(START) == ledger.count(END) == 1 and ledger.count(MARKER_NAME) == 2,
-             "the ledger needs each ledger-sync marker exactly once")
-    start, end = ledger.index(START), ledger.index(END)
-    _require(start < end, "the ledger-sync markers are in the wrong order")
-    body = start + len(START)
-    newline = next((item for item in (b"\r\n", b"\n") if ledger.startswith(item, body)), None)
-    after = ledger[end + len(END):]
-    _require(newline and (start == 0 or ledger[start - 1:start] == b"\n") and ledger[end - 1:end] == b"\n"
-             and (not after or after.startswith((b"\n", b"\r\n"))),
-             "each ledger-sync marker needs its own line")
-    return body + len(newline), end, newline.decode("ascii")
+    markers = list(MARKER_LINE.finditer(ledger))
+    _require([marker[0].removesuffix(b"\r") for marker in markers] == [START, END],
+             "the ledger needs the ledger-sync start and end markers exactly once, in order, each alone on its line")
+    start, end = markers
+    return start.end() + 1, end.start(), "\r\n" if start[0].endswith(b"\r") else "\n"
 
 
 def _read_facts(section, newline):
