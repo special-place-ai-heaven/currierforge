@@ -1,0 +1,36 @@
+name: Ledger sync
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [requested, in_progress, completed]
+    branches-ignore: [wiki-ledger]
+
+permissions: {}
+
+jobs:
+  record:
+    if: >-
+      github.repository == 'special-place-ai-heaven/currierforge' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.head_branch != 'wiki-ledger' &&
+      github.event.workflow_run.actor.login != 'github-actions[bot]' &&
+      github.event.workflow_run.actor.login != 'dependabot[bot]'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # For workflow_run, github.sha is the default branch commit, not the pushed one.
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: tools/ledger
+      - name: Record the CI fact
+        env:
+          LEDGER_TOKEN: ${{ github.token }}
+        run: python -I -B tools/ledger/sync.py
