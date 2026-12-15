@@ -250,10 +250,19 @@ jobs:
               TEMP = "$folder\AppData\Local\Temp"; TMP = "$folder\AppData\Local\Temp"
               PATH = "$env:SystemRoot\System32;$env:SystemRoot"
             }
-            $process = Start-Process -FilePath $python -ArgumentList (@('-I', '-B', $harness) + $Arguments) `
-              -Credential $accounts[$Name] -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
-              -Environment $own -Wait -PassThru `
-              -RedirectStandardOutput "$shared\results\$Log.out" -RedirectStandardError "$shared\results\$Log.log"
+            # Start-Process -Environment appends the machine and user PATH to the given one (run 49551008988),
+            # so the process is started through .NET, which passes the environment block unchanged.
+            $info = [System.Diagnostics.ProcessStartInfo]::new($python)
+            foreach ($argument in @('-I', '-B', $harness) + $Arguments) { $info.ArgumentList.Add($argument) }
+            $info.UserName = $Name; $info.Domain = '.'; $info.Password = $accounts[$Name].Password
+            $info.LoadUserProfile = $true; $info.UseShellExecute = $false; $info.WorkingDirectory = $shared
+            $info.WindowStyle = 'Hidden'; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+            foreach ($key in $own.Keys) { $info.Environment[$key] = $own[$key] }
+            $process = [System.Diagnostics.Process]::Start($info)
+            $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            [System.IO.File]::WriteAllText("$shared\results\$Log.out", $out.Result)
+            [System.IO.File]::WriteAllText("$shared\results\$Log.log", $err.Result)
             Write-Output "--- $Log as $Name, exit code $($process.ExitCode)"
             Get-Content "$shared\results\$Log.out", "$shared\results\$Log.log"
           }
