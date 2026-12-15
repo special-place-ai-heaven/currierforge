@@ -162,7 +162,13 @@ class RelayTests(unittest.TestCase):
                     self.tokens[key] = secrets.token_bytes(32)
                 credentials[key] = hashlib.sha256(self.tokens[key]).digest()
         relay_type = self.ClockedRelay if clocked else self.Relay
-        return relay_type(path, relay_id=RELAY_ID, routes=deepcopy(roster), credentials=credentials)
+        try:
+            return relay_type(path, relay_id=RELAY_ID, routes=deepcopy(roster), credentials=credentials)
+        except self.RelayError as error:
+            # The relay answers "reconcile" for any storage error. A failed test must show which one it was.
+            if error.__context__ is not None:
+                error.add_note(f"hidden cause: {error.__context__!r}")
+            raise
 
     def session(self, principal, relay=None):
         host = self.relay if relay is None else relay

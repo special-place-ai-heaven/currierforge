@@ -1141,13 +1141,21 @@ class CurrierForge(unittest.TestCase):
 
     def test_post_waits_out_a_short_lock(self):
         self.post('Committed before the short lock')
-        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as holder, ThreadPoolExecutor(1) as pool:
-            holder.execute('BEGIN IMMEDIATE')
-            waiting = pool.submit(self.post, 'Sent while the store was locked', check=False)
-            time.sleep(1)
-            finished_early = waiting.done()
-            holder.rollback()
-            posted = waiting.result()
+        for _ in range(5):
+            with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as holder, ThreadPoolExecutor(1) as pool:
+                holder.execute('BEGIN IMMEDIATE')
+                locked = time.monotonic()
+                waiting = pool.submit(self.post, 'Sent while the store was locked', check=False)
+                time.sleep(1)
+                finished_early = waiting.done()
+                holder.rollback()
+                held = time.monotonic() - locked
+                posted = waiting.result()
+            # A stalled machine can hold the lock past the promised wait of two seconds. Then a refusal is right.
+            if held < 2:
+                break
+        else:
+            self.fail('this machine never released the lock within two seconds')
         self.assertFalse(finished_early, posted.stderr)
         self.assert_message(self.read('B'), self.message_id(posted), b'Sent while the store was locked')
 
