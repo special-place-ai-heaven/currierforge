@@ -5,3 +5,5 @@
 - [Storage and compatibility](Storage-and-compatibility)
 - [Migration and rollback](Migration-and-rollback)
 - [Troubleshooting and recovery](Troubleshooting-and-recovery)
+
+- [Delivery ledger](Ledger.md)

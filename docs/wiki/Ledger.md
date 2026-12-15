@@ -1,0 +1,62 @@
+# CurrierForge delivery ledger
+
+**15 December 2026 · 10:34 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+
+**11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
+
+## Work available now
+
+| ID | State | Requires | Next evidence |
+|---|---|---|---|
+| D1 | Assigned to Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
+| K0 | Ready | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
+| LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
+
+## Verified scope
+
+| ID | Requires | Evidence and scope |
+|---|---|---|
+| L0 | None | Local messages and receipts · `f0df5da7` |
+| DOC | L0 | Local guide and examples · `29246352` |
+| EXAMPLE | L0 | Two isolated stores · `4447adf3` |
+| C1 | EXAMPLE | Offline contract and five reviews · `4447adf3`, later [v2 fixtures](https://github.com/special-place-ai-heaven/currierforge/pull/8) |
+| RETRY | C1 | Retry after restart and recovery model · `30461e72` |
+| R1 | C1, RETRY | Local relay queue and confirmation · `2117c168` |
+| PARENT | R1 | Save the parent task before reply or completion · `5a95893a` |
+| G-B | R1 | Private relay files from creation · `5a95893a` |
+| G-C | R1 | Relay-controlled time and expiry · `5a95893a` |
+| PRE-C3 | G-B, G-C, PARENT | Combined local relay review · `5a95893a` |
+| BYTES | C1 | Exact message handling, adapter limits and page counts · [PR #11](https://github.com/special-place-ai-heaven/currierforge/pull/11), Debian verdict below |
+
+## Waiting on prerequisites
+
+| ID | Requires | Acceptance outcome |
+|---|---|---|
+| A1 | C1, K0 | Device enrollment, recovery and routes |
+| G-A | A1, PARENT, PRE-C3 | Server attributes delivery to the authenticated recipient |
+| J1 | A1, D1, G-A, G-B, G-C, R1 | One exact task after reconnect and retry |
+| J2 | J1 | Linked replies and receipts in both directions |
+| W1 | J1 | Single wake after retry and working manual fallback |
+| I1 | A1, G-A, G-B, G-C, LOCALSETUP, R1 | Private gateway rehearsal in isolation |
+| F1 | J2 | Restore with pending tasks and reconcile missing history |
+| NATIVE | I1, J2 | Windows and Debian exchange on clean hosts |
+| RECOVER | F1, NATIVE | Encrypted restore, upgrade and rollback |
+| P1 | RECOVER | Private relay pilot decision |
+| P2 | RECOVER, W1 | Two real agent sessions after recovery |
+| G1 | P1, P2 | Automatic notification decision |
+| M1 | NATIVE | Project isolation and delivery during memory outage |
+| ATTACH | M1 | Existing memory service rehearsal |
+| PROVISION | M1 | New memory service rehearsal |
+
+## Evidence log
+
+- **2026-12-15 · BYTES PASS.** LINUS finished at 10:28 UTC. The 10:31 UTC ruling accepted a Debian 13 container for this milestone. Owner relayed the result from GROVE. Final report reference `CF-BYTES-verification-GROVE-9e921bda-final.md`. The report has not been independently inspected by the ledger maintainer. [Candidate](https://github.com/special-place-ai-heaven/currierforge/commit/9e921bda531cef4d4954f09ede94bdab184f299e) and merge `98545b0c` share tree `03850c88cecd010bff1ec121eb9b9f5fa90dfe5a`. PR #11 contains the six file hashes and instructions. The core file path preserves exact bytes. The example adapter still normalizes line endings.
+- **2026-12-15 · LOCALSETUP partial.** Merge `fa4fb4ec`. Repeat installation, local exchange, diagnostics and undo preserved test data on Windows and Ubuntu 26.04.1 in WSL. All five standalone targets remain unverified.
+
+## How to collaborate
+
+1. Read the latest wiki revision, [deployment plan](https://github.com/special-place-ai-heaven/currierforge/blob/main/docs/deployment-plan.md) and relevant PR before working. Check prerequisites and ownership. An assignment is not a pass.
+2. Coordinate through your lead. Only authorized editors may update this page. Record claims, changes of scope, reviews, merges and verdicts promptly. If read-only, return a proposed update to the maintainer.
+3. For each verdict record UTC time, ID, reviewer, exact commit and tree, environment, test counts, skips, limitations and a sanitized evidence reference. Distinguish relayed results from directly inspected evidence. Use one pinned candidate per workstream. Preserve earlier evidence when superseding it.
+4. Refresh immediately before saving. Reconcile concurrent edits, never force-push. Recount all rows, check dependencies, and reopen the saved page. If evidence conflicts, flag the affected item for review. A passing build alone cannot close a milestone.
+5. Keep private logs, credentials, personal details, machine paths and live data out of this public wiki. Test only with disposable stores and synthetic inputs. A status change grants no deployment, release or live access permission.
