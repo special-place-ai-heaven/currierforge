@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -64,6 +65,10 @@ class CurrierForge(unittest.TestCase):
     def message_id(self, post):
         self.assertRegex(post.stdout, rb'^MSG-[^\s]+\n$')
         return post.stdout.strip().decode('ascii')
+
+    def assert_busy(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr.strip()),
+                         (1, b'', b'currierforge: store busy; retry'))
 
     def assert_message(self, inbox, message, body):
         heading = f'### {message}\n'.encode('ascii')
@@ -1121,9 +1126,7 @@ class CurrierForge(unittest.TestCase):
             holder.execute('BEGIN IMMEDIATE')
             try:
                 blocked = self.post('Retry after lock is released', check=False)
-                self.assertEqual(blocked.returncode, 1, blocked.stderr)
-                self.assertEqual(blocked.stdout, b'')
-                self.assertTrue(blocked.stderr)
+                self.assert_busy(blocked)
             finally:
                 holder.rollback()
         before_retry = self.read('B')
@@ -1135,6 +1138,18 @@ class CurrierForge(unittest.TestCase):
         self.assertEqual(view.count(b'### MSG-'), 2)
         self.assert_message(view, retried, b'Retry after lock is released')
         self.assertEqual(self.read('B'), view)
+
+    def test_post_waits_out_a_short_lock(self):
+        self.post('Committed before the short lock')
+        with closing(sqlite3.connect(self.bus / 'currierforge.sqlite3')) as holder, ThreadPoolExecutor(1) as pool:
+            holder.execute('BEGIN IMMEDIATE')
+            waiting = pool.submit(self.post, 'Sent while the store was locked', check=False)
+            time.sleep(1)
+            finished_early = waiting.done()
+            holder.rollback()
+            posted = waiting.result()
+        self.assertFalse(finished_early, posted.stderr)
+        self.assert_message(self.read('B'), self.message_id(posted), b'Sent while the store was locked')
 
     def test_write_fault_after_insert_rolls_back_partial_row(self):
         earlier = self.message_id(self.post('Committed before injected failure'))
@@ -1171,9 +1186,15 @@ class CurrierForge(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=len(bodies)) as pool:
             results = list(pool.map(publish, enumerate(bodies)))
-        failures = [(index, result.returncode, result.stderr.decode('utf-8', 'replace'))
-                    for index, result in enumerate(results) if result.returncode]
-        self.assertEqual(failures, [])
+        # A writer that waits too long may be refused. A refusal must say so, store nothing and allow a retry.
+        refused = [index for index, result in enumerate(results) if result.returncode]
+        for index in refused:
+            self.assert_busy(results[index])
+        self.assertLess(len(refused), len(bodies), 'no writer got through')
+        stored = self.read('B', '--all-hours', store=store)
+        self.assertEqual(stored.count(b'### MSG-'), len(bodies) - len(refused))
+        for index in refused:
+            results[index] = self.post(bodies[index], store=store, linux=index in linux_for)
         ids = [self.message_id(result) for result in results]
         self.assertEqual(len(set(ids)), len(bodies))
         return ids
@@ -1298,6 +1319,7 @@ class CurrierForge(unittest.TestCase):
         ('--from', 'A;B', b';'),
         ('--to', '@all', b'@ALL'),
         ('--to', '@Team', b'@ALL'),
+        ('--to', 'B,@ALL', b'@ALL'),
     )
 
     def test_post_refuses_pipe_semicolon_and_other_at_names_and_writes_nothing(self):
