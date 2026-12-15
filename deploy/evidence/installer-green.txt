@@ -1,0 +1,158 @@
+Candidate 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7
+Tree b48171c072a24cc35ae2ce70fc2987175165ee04
+Parent b5e32137e28e107588607b1ccdeecb6e15405f60
+Local only, not pushed. Not a ship verdict. A skip is not a pass.
+
+Green is a git archive of that commit, with no object database.
+tests.deployment.test_offline also ran on a git checkout of the same commit, because its digest tests differ with and without git. Both ways passed.
+Windows native Python 3.12.10. Ubuntu 24.04 private ext4 (magic 0xef53) Python 3.14.4.
+HOME, LOCALAPPDATA and XDG_STATE_HOME were redirected for every run.
+The real default store was compared by name, size and time, and was not opened. It was not created or changed. That was true for every suite below.
+
+Test file tests/deployment/test_installer.py
+SHA-256 168b9f0712e531578fda9e0098e383fa2555465d0e346e2fd4f0d9cf3fa75011
+44115 bytes, LF, 0 CR.
+SymForge does not index this checkout. The check used the git archive and the git checkout.
+
+Windows archive, exit 0 unless noted:
+- test_currierforge ran 47, pass 38, fail 0, error 0, skip 9
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0
+- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1
+- tests.deployment.test_installer ran 23, pass 23, fail 0, error 0, skip 0
+- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0
+- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1
+- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0
+- discover examples/debian-adapter ran 36, pass 0, fail 0, error 0, skip 36
+- discover examples/local-migration ran 33, pass 1, fail 0, error 0, skip 32
+- scenario A0, A1 and V2 exit 0, status pass
+
+Windows git checkout:
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
+
+Ubuntu 24.04 archive, exit 0 unless noted:
+- test_currierforge ran 47, pass 43, fail 0, error 0, skip 4
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0
+- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1
+- tests.deployment.test_installer ran 23, pass 22, fail 0, error 0, skip 1
+- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0
+- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1
+- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0
+- discover examples/debian-adapter ran 36, pass 36, fail 0, error 0, skip 0
+- discover examples/local-migration ran 46, pass 38, fail 0, error 0, skip 8
+- scenario A0, A1 and V2 exit 0, status pass
+
+Ubuntu 24.04 git checkout, HEAD 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7:
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
+
+Windows SID test, separate from the 23, and also inside them:
+test_windows_write_grant_by_sid_fails_doctor_privacy ran 1, pass 1, fail 0, error 0, skip 0, exit 0.
+After apply, write was granted by SID on three separate installs: *S-1-1-0, *S-1-5-11, *S-1-5-32-545.
+doctor --local exited 1 with checks.privacy.status fail. The real store was unchanged.
+
+Ubuntu SID test, separate, and the one skip inside the 23:
+ran 1, pass 0, fail 0, error 0, skip 1, exit 0.
+Reason: Windows access lists. A skip is not a pass.
+A non-English Windows was not run, so the language case is argued from the code, not tested.
+
+Skips, Windows:
+- test_closed_stdout_rejects_post_before_creating_store: requires closing POSIX stdout before exec
+- test_concurrent_windows_and_wsl_posts_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_post_with_full_output_device_reports_storage_outcome: requires /dev/full
+- test_receipt_full_device_reports_commit_and_retry_keeps_one_row: requires /dev/full
+- test_receipt_with_closed_stdout_leaves_no_rows: requires closing POSIX stdout before exec
+- test_request_id_recovers_post_when_output_was_lost: requires /dev/full
+- test_windows_and_wsl_share_updates_and_receipts: requires a Windows NTFS scratch root
+- test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_c1_database_and_wal_sidecars_are_private_under_permissive_umask: POSIX file modes
+- test_without_process_handles_the_owner_is_still_watched: the fallback reads /proc
+- examples/debian-adapter, all 36: the Debian adapter requires Linux
+- test_bad_pid_suffixes_are_neither_probed_nor_deleted
+- test_contended_import_does_not_unlink_lock
+- test_corrected_source_can_retry_at_the_same_paths
+- test_counted_frame_cannot_borrow_terminator_from_later_record_or_file
+- test_counted_frames_preserve_body_and_combined_byte_cursor
+- test_duplicate_dispute_cannot_excuse_missing_retained_task
+- test_failed_dispute_write_cleans_own_partial_and_retry_works
+- test_fresh_window_follows_utc_hours_across_spring_forward
+- test_import_never_removes_unowned_dead_pid_stage
+- test_import_reconcile_and_explicit_public_reader
+- test_incomplete_records_are_rejected_at_each_physical_boundary
+- test_invalid_byte_cursor_never_confirms_skipped_work
+- test_legitimate_receipt_frames_still_deduplicate
+- test_literal_message_marker_in_legacy_body_is_preserved
+- test_malformed_body_counts_and_wrong_boundaries_are_rejected
+- test_migrated_cursor_with_no_visible_anchor_preserves_older_work
+- test_mixed_input_preserves_receipts_metadata_and_combined_cursor
+- test_named_answer_links_to_direct_question_and_retry_does_not_wake_again
+- test_named_answer_links_to_task_and_retry_does_not_wake_again
+- test_named_answer_rejects_bad_link_and_wrong_audience
+- test_normal_read_preserves_a_task_posted_at_utc_rollover
+- test_normal_reads_escape_controls_and_raw_recovery_requires_redirect
+- test_plain_quoted_headings_do_not_hide_genuine_reconcile_differences
+- test_reader_failure_preserves_cursor_and_does_not_report_idle
+- test_reconcile_rejects_a_changed_initial_position_without_writing
+- test_reconcile_validates_target_even_when_no_recipients
+- test_rejected_receipt_frame_does_not_claim_valid_task_id
+- test_repeated_id_cursor_respects_the_actual_occurrence
+- test_repeated_id_past_eof_is_refused_without_publishing
+- test_retained_audience_controls_ledger_completion_for_all_actual_recipients
+- test_retained_copy_controls_status_before_and_after_reconciliation
+- test_saved_id_cursor_stops_at_the_retained_frame
+- test_torn_uncounted_body_cannot_absorb_reordered_task
+- test_unavailable_and_empty_sources_are_rejected
+- test_unreadable_input_is_rejected
+- test_valid_byte_cursor_counts_whole_frames_across_archive_and_current
+- LinuxLauncher setUpClass: the launcher is a Linux script; Windows uses the callers
+- test_a_command_without_maintenance_state_does_not_copy_the_guard: migration fixtures require Linux and Bash
+- test_a_guard_whose_hash_differs_from_the_review_is_refused: migration fixtures require Linux and Bash
+- test_a_later_review_that_drops_the_guard_or_names_another_pin_is_refused: migration fixtures require Linux and Bash
+- test_a_review_without_a_guard_copies_nothing_and_stores_no_pin: migration fixtures require Linux and Bash
+- test_a_reviewed_guard_is_copied_and_a_repeat_keeps_it: migration fixtures require Linux and Bash
+- test_bad_launcher_pin_refuses_to_write_or_fall_back: migration fixtures require Linux and Bash
+- test_baseline_legacy_reader_drains_queue_and_keeps_recipient_pending: migration fixtures require Linux and Bash
+- test_baseline_real_legacy_lock_timeout_queues_and_preserves_receipt: migration fixtures require Linux and Bash
+- test_default_read_preserves_late_drained_and_still_queued_posts: migration fixtures require Linux and Bash
+- test_docs_say_how_an_existing_installation_adds_the_guard: migration fixtures require Linux and Bash
+- test_dry_run_and_import_preserve_history_and_pending: migration fixtures require Linux and Bash
+- test_failed_pause_refuses_unknown_bus_filename_and_can_resume: migration fixtures require Linux and Bash
+- test_hash_reviewed_orphan_stays_out_of_inbox_and_nested_header_stays_in_body: migration fixtures require Linux and Bash
+- test_import_refuses_changed_source_wrong_pin_and_existing_destination: migration fixtures require Linux and Bash
+- test_interrupted_legacy_drain_keeps_gate_closed_and_retains_queue: migration fixtures require Linux and Bash
+- test_launcher_aliases_isolation_paging_fetch_and_retry: migration fixtures require Linux and Bash
+- test_manifest_refuses_ambiguous_malformed_and_unauthorized_history: migration fixtures require Linux and Bash
+- test_operator_exchange_retires_legacy_and_rollback_restores_exact_layout: migration fixtures require Linux and Bash
+- test_operator_pause_drains_actual_writer_and_resume_restores_original_callers: migration fixtures require Linux and Bash
+- test_operator_refuses_changed_protocol_without_closing_entrypoint: migration fixtures require Linux and Bash
+- test_operator_refuses_rollback_after_first_post_to_default: migration fixtures require Linux and Bash
+- test_operator_refuses_rollback_after_first_post_to_isolated_store: migration fixtures require Linux and Bash
+- test_operator_refuses_wrong_review_idle_lock_changed_history_and_database_pin: migration fixtures require Linux and Bash
+- test_operator_retry_after_write_uses_import_pin_and_keeps_rollback_fenced: migration fixtures require Linux and Bash
+- test_operator_retry_before_write_and_rollback: migration fixtures require Linux and Bash
+- test_operator_retry_requires_directory_identities_protocol_and_layout: migration fixtures require Linux and Bash
+- test_operator_retry_requires_each_persisted_import_pin: migration fixtures require Linux and Bash
+- test_operator_retry_requires_every_reviewed_caller: migration fixtures require Linux and Bash
+- test_operator_retry_requires_intact_database_before_any_write: migration fixtures require Linux and Bash
+- test_operator_retry_while_maintenance_launcher_is_installed: migration fixtures require Linux and Bash
+- test_native_wrappers_preserve_body_and_store_routing: set CURRIERFORGE_TEST_WSL_DISTRO to a disposable registered test distro
+
+Skips, Ubuntu 24.04:
+- test_concurrent_windows_and_wsl_posts_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_windows_and_wsl_share_updates_and_receipts: requires a Windows NTFS scratch root
+- test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
+- test_windows_store_and_live_sidecars_inherit_an_owner_only_directory: Windows access rules
+- test_windows_write_grant_by_sid_fails_doctor_privacy: Windows access lists
+- test_owner_that_refuses_access_is_unwatched_not_gone: Linux opens a handle on any process, so access is never refused
+- test_cmd_forwards_a_linux_token_path_unchanged: the callers are Windows shims
+- test_each_caller_refuses_a_guarded_write_without_a_token: the callers are Windows shims
+- test_baseline_legacy_reader_drains_queue_and_keeps_recipient_pending: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+- test_baseline_real_legacy_lock_timeout_queues_and_preserves_receipt: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+- test_interrupted_legacy_drain_keeps_gate_closed_and_retains_queue: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+- test_operator_exchange_retires_legacy_and_rollback_restores_exact_layout: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+- test_operator_pause_drains_actual_writer_and_resume_restores_original_callers: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
+- test_native_wrappers_preserve_body_and_store_routing: wrappers require native Windows Python
+
+Covered: installer plan, apply, doctor and undo on temp directories; the Windows SID privacy failure; the existing suites on the archive; offline digests on both an archive and a checkout.
+
+Not covered: a non-English Windows was not run. A full disk, a directory owned by someone else, and a remote drive were not simulated. Native Debian was not run. No mutual TLS, pairing, console, memory gateway, relay, sync, background service, or network. No numeric free-space quota. tmpfs is not a network path. The tests launch setup.py hidden and cannot see whether setup.py hides its own children. A remote block device that still looks like local NTFS or ext4 is not detected. The Linux host-shared probe runs only when /proc/mounts shows 9p, drvfs, cifs, nfs, nfs4, smb3, virtiofs, fuse.sshfs, or fuse.drvfs, and the magic is not 0xEF53. Not a ship verdict.

@@ -1,0 +1,18 @@
+Base b5e32137e28e107588607b1ccdeecb6e15405f60
+Archive of that commit. It has no deploy/setup.py. The installer test file from candidate 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7 was copied in, and nothing else.
+The suite fails because the installer is missing. That is missing behaviour, not a defect in shipped code.
+The failure text is: deploy/setup.py is missing: installer behaviour is not implemented, not a defect in shipped code.
+Not a ship verdict. A skip is not a pass.
+
+Windows native Python 3.12.10.
+tests.deployment.test_installer ran 23 methods, fail 23, error 0, skip 0, exit 1.
+Failure records: 25. The Windows SID method records one failure for each of its three SIDs. Those records are not extra methods. No method passed.
+The real default store was compared by name, size and time, and was not opened. It was not created or changed.
+
+Ubuntu 24.04 private ext4 (magic 0xef53) Python 3.14.4.
+tests.deployment.test_installer ran 23, pass 0, fail 22, error 0, skip 1, exit 1.
+Skip: test_windows_write_grant_by_sid_fails_doctor_privacy, Windows access lists.
+The 22 failures are the same missing-behaviour text.
+The real default store was unchanged and was not opened.
+
+On this base the SID test does not reach a privacy check. On Windows it fails because the installer is missing. On Ubuntu it skips. The SID result on the candidate is in installer-green.txt.
