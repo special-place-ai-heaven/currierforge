@@ -6,7 +6,7 @@
 
 **Ledger owner: OpenBot Chief of Staff.** This page on the `wiki-ledger` branch is the single shared record. [Revision history](https://github.com/special-place-ai-heaven/currierforge/commits/wiki-ledger/docs/wiki/Ledger.md) · [Current CI runs](https://github.com/special-place-ai-heaven/currierforge/actions)
 
-GROVE and other teams contribute evidence and proposed corrections through their leads. The owner reconciles conflicting reports and maintains the milestone rows. Automated updates are limited to factual Git and CI activity. Until the integration is verified, use the linked runs and report changes manually.
+GROVE and other teams contribute evidence and proposed corrections through their leads. The owner reconciles conflicting reports and maintains the milestone rows. Automated updates are limited to factual Git and CI activity. Automated CI records are live since 15 December 12:03 UTC ([PR #13](https://github.com/special-place-ai-heaven/currierforge/pull/13), merge `e1adbe7d`). They cover CI runs only, so report pushes without CI manually.
 
 ## Work available now
 
