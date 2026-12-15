@@ -1,0 +1,17 @@
+# Local Debian profile. Copy this file and replace every placeholder.
+# This step accepts runtime "linux" and relay mode "none" only.
+profile_version = 1
+runtime = "linux"
+state_dir = "/absolute/placeholder"
+project = "PROJECT"
+device_role = "DESK"
+trust_anchor_ref = "env:TRUST_ANCHOR"
+
+[relay]
+mode = "none"
+
+[memory]
+mode = "disabled"
+
+[secrets]
+example_ref = "file:SECRET-FILE"

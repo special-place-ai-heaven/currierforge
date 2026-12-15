@@ -1,0 +1,971 @@
+"""Offline checks for the local installer. A missing entry is missing behaviour.
+
+The product entry is `python deploy/setup.py COMMAND --profile PROFILE`.
+COMMAND is plan, apply, doctor or undo. doctor also takes `--local`.
+`--paired` is refused in this step. `--body-file PATH` is optional on doctor
+and is the UTF-8 body for the local round trip (addition: I10 names the body
+file, and the flag is how the test supplies it).
+
+Stdout is one JSON object. Exit 0 goes with status "ok", exit 1 with "fail",
+and exit 2 with "invalid". Those three status words are an addition; the task
+required the fields "command" and "status" and the same exit numbers as
+tests/deployment/scenario.py. Exit 2 also carries string fields "error" and
+"message". error is "invalid_invocation", "not_available", "bad_profile" or
+"bad_state_dir". bad_profile carries "field". bad_state_dir carries "reason":
+not_absolute, inside_clone, network_path, default_store or existing_store.
+
+A valid profile is TOML. profile_version is the integer 1. runtime is
+"windows" or "linux" and must match the process. project and device_role match
+[A-Z][A-Z0-9_-]* and are not Windows device names (CON, PRN, AUX, NUL, COM1
+through COM9, LPT1 through LPT9), from docs/offline-contract.md. [relay] mode
+is "none". [memory] mode is "disabled". trust_anchor_ref and every [secrets]
+value is env:NAME or file:PATH. NAME is [A-Z_][A-Z0-9_]*. The installer does
+not resolve either form and does not print the variable's value or the file
+contents. Unknown keys are refused. For a secrets value, field is that key.
+The label and reference grammars above are the additions that make the
+refusals exact.
+
+plan prints "actions" in this order and no others: create_state_dir,
+install_core, write_manifest, create_project_store. It also prints
+storage.free_bytes (int, greater than 0) and ownership "ok". No quota is
+stated in the contract, so a full disk is not simulated. plan writes nothing.
+
+apply writes only under state_dir. The managed core is core/currierforge.py.
+manifest.json records profile_version, project, sync_database_created false,
+files (relative POSIX path to lowercase SHA-256) and privacy.restricted plus a
+non-empty privacy.note. On Linux the directory mode is 0700 and restricted is
+true. On Windows restricted may be false; the note then contains
+"not restricted". The project store is the empty directory
+projects/<PROJECT>/store/. No sync database and no SQLite file is created.
+The second apply returns changed false and changes []. A preserved user edit
+returns changed false, changes [], and lists the relative path in kept. A
+newer source keeps the old bytes at previous/<relative path>. Those paths and
+field names are additions. POSIX separators are required in those lists.
+
+doctor --local prints checks.python, checks.sqlite, checks.storage,
+checks.manifest, checks.privacy and checks.round_trip. python.version is
+major.minor.micro and is at least 3.11. sqlite.version is the SQLite library
+version of the same interpreter; the contract requires SQLite support and
+states no version floor. A managed-file mismatch sets checks.manifest.status
+to "fail", lists the relative path in checks.manifest.mismatched, and exits 1.
+The round trip posts one distinct message and reports posted 1, read 1,
+raw_match true, acked 1, finished 1 and repeat_same_id true. With no
+--body-file the body bytes are exactly BODY below (non-ASCII, CRLF, a line
+that is ===, and a final LF). The request key is installer-doctor-round-trip.
+Output never contains those body bytes. The disposable store is removed
+afterwards. The project store's files are unchanged.
+
+undo prints removed and kept as relative POSIX paths. It deletes an unused
+install, including state_dir. A second undo is a no-op. A project-store file,
+a user file and an edited managed file stay.
+
+The default store, when BUS_DIR is ignored, matches currierforge.store_directory
+without BUS_DIR: on Windows LOCALAPPDATA/CurrierForge, or else
+<home>/AppData/Local/CurrierForge; on Linux an absolute
+XDG_STATE_HOME/currierforge, otherwise <home>/.local/state/currierforge. A
+relative XDG_STATE_HOME does not move it. Network refusal on Linux is a
+host-shared mount (9p and similar), which is also not ext4. A UNC prefix is
+refused on Windows. A remote drive letter is refused when the process can see
+one. tmpfs is not treated as a network path by these tests. These tests do not
+stat a UNC path.
+
+On Windows, after apply, a write grant on state_dir to Everyone (*S-1-1-0),
+Authenticated Users (*S-1-5-11), or Users (*S-1-5-32-545) makes
+doctor --local exit 1 with checks.privacy.status "fail". The grant uses the
+SID form. Each SID is a separate install. A Windows in another language is
+not part of this run.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - the contract requires 3.11+
+    tomllib = None
+
+
+ROOT = Path(__file__).resolve().parents[2]
+CORE = ROOT / "currierforge.py"
+HIDDEN = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+MISSING = (
+    "deploy/setup.py is missing: installer behaviour is not implemented, "
+    "not a defect in shipped code"
+)
+MANAGED = "core/currierforge.py"
+BODY = "caf\u00e9\r\n===\n".encode("utf-8")
+PASTED = "LITERAL-VALUE-DO-NOT-PRINT"
+HIDDEN_VALUE = "RESOLVED-VALUE-DO-NOT-PRINT"
+ACTIONS = [
+    "create_state_dir",
+    "install_core",
+    "write_manifest",
+    "create_project_store",
+]
+HOST_SHARED = {
+    "9p", "drvfs", "cifs", "nfs", "nfs4", "smb3", "fuse.drvfs", "virtiofs",
+    "fuse.sshfs",
+}
+STATUS = {0: "ok", 1: "fail", 2: "invalid"}
+_CORE_HASH = None
+
+
+def setUpModule():
+    global _CORE_HASH
+    _CORE_HASH = hashlib.sha256(CORE.read_bytes()).hexdigest()
+
+
+def tearDownModule():
+    current = hashlib.sha256(CORE.read_bytes()).hexdigest()
+    if current != _CORE_HASH:
+        raise AssertionError("currierforge.py changed during installer tests")
+
+
+def toml_basic(value):
+    escaped = (
+        str(value).replace("\\", "\\\\").replace('"', '\\"')
+        .replace("\r", "\\r").replace("\n", "\\n")
+    )
+    return '"' + escaped + '"'
+
+
+def write_profile(path, fields):
+    skip = set(fields.get("skip", ()))
+    lines = []
+    if "profile_version" not in skip:
+        lines.append("profile_version = " + str(fields.get("profile_version", 1)))
+    runtime = fields.get("runtime", "windows" if os.name == "nt" else "linux")
+    if "runtime" not in skip:
+        lines.append("runtime = " + toml_basic(runtime))
+    if "state_dir" not in skip:
+        lines.append("state_dir = " + toml_basic(fields["state_dir"]))
+    if "project" not in skip:
+        lines.append("project = " + toml_basic(fields.get("project", "DEMO")))
+    if "device_role" not in skip:
+        lines.append("device_role = " + toml_basic(fields.get("device_role", "DESK")))
+    if fields.get("trust_anchor_ref") is not None and "trust_anchor_ref" not in skip:
+        lines.append("trust_anchor_ref = " + toml_basic(fields["trust_anchor_ref"]))
+    if "relay" not in skip:
+        lines.extend(["", "[relay]", "mode = " + toml_basic(fields.get("relay", "none"))])
+    if "memory" not in skip:
+        lines.extend(["", "[memory]", "mode = " + toml_basic(fields.get("memory", "disabled"))])
+    secrets = fields.get("secrets")
+    if secrets:
+        lines.append("")
+        lines.append("[secrets]")
+        for key, value in secrets.items():
+            lines.append(key + " = " + toml_basic(value))
+    lines.extend(fields.get("raw", ()))
+    path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+
+
+def fs_magic(path):
+    if not sys.platform.startswith("linux"):
+        return None
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    fstatfs = libc.fstatfs
+    fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
+    fstatfs.restype = ctypes.c_int
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        info = (ctypes.c_long * 32)()
+        if fstatfs(fd, info) != 0:
+            return None
+        return info[0]
+    finally:
+        os.close(fd)
+
+
+def mount_unescape(value):
+    return value.encode("utf-8").decode("unicode_escape")
+
+
+def host_shared_probe():
+    """A missing leaf on a host-shared mount, or None when this process has none."""
+    table = Path("/proc/mounts")
+    if not table.is_file():
+        return None
+    for line in table.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) < 3 or parts[2] not in HOST_SHARED:
+            continue
+        target = Path(mount_unescape(parts[1]))
+        if target.is_dir() and fs_magic(target) != 0xEF53:
+            return target / "cf-installer-net-probe"
+    return None
+
+
+def remote_drive():
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        root = letter + ":\\"
+        if kernel.GetDriveTypeW(root) == 4:
+            return letter
+    return None
+
+
+def fingerprint(root, skip=()):
+    found = {}
+    if not root.exists():
+        return found
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(name for name in dirnames if name not in skip)
+        base = Path(dirpath)
+        for name in filenames:
+            path = base / name
+            rel = path.relative_to(root).as_posix()
+            data = path.read_bytes()
+            found[rel] = (hashlib.sha256(data).hexdigest(), path.stat().st_mtime_ns)
+    return found
+
+
+def leaks(text, forbidden, allowed):
+    redacted = text
+    for path in sorted((str(item) for item in allowed if item), key=len, reverse=True):
+        redacted = redacted.replace(path, "")
+    return [item for item in forbidden if item and str(item) in redacted]
+
+
+class Case:
+    def __init__(self):
+        parent = Path("/var/tmp") if sys.platform.startswith("linux") else None
+        if parent is not None:
+            parent.mkdir(exist_ok=True)
+        self.root = Path(tempfile.mkdtemp(prefix="cf-inst-", dir=parent))
+        self.bus = self.root / "bus-sentinel"
+        self.home = self.root / "home"
+        self.local = self.root / "local"
+        self.xdg = self.root / "xdg"
+        self.scratch = self.root / "tmp"
+        for path in (self.bus, self.home, self.local, self.xdg, self.scratch):
+            path.mkdir()
+        self.clone = ROOT
+
+    def cleanup(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def env(self, extra=None, drop=()):
+        env = {
+            "HOME": str(self.home),
+            "USERPROFILE": str(self.home),
+            "LOCALAPPDATA": str(self.local),
+            "XDG_STATE_HOME": str(self.xdg),
+            "BUS_DIR": str(self.bus),
+            "TMPDIR": str(self.scratch),
+            "TMP": str(self.scratch),
+            "TEMP": str(self.scratch),
+            "PYTHONUTF8": "1",
+            "PYTHONIOENCODING": "utf-8",
+            "PYTHONPATH": "",
+        }
+        if os.name == "nt" and "SystemRoot" in os.environ:
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        if extra:
+            env.update(extra)
+        for key in drop:
+            env.pop(key, None)
+        return env
+
+    def run(self, args, clone=None, extra=None, drop=(), timeout=60):
+        clone = self.clone if clone is None else clone
+        return subprocess.run(
+            [sys.executable, "-B", str(Path(clone) / "deploy" / "setup.py"), *args],
+            cwd=str(clone),
+            env=self.env(extra, drop),
+            capture_output=True,
+            timeout=timeout,
+            creationflags=HIDDEN,
+        )
+
+
+class InstallerTests(unittest.TestCase):
+    def begin(self):
+        self.require_setup()
+        case = Case()
+        self.addCleanup(case.cleanup)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(fs_magic(case.root), 0xEF53, "installer scratch is not ext4")
+        return case
+
+    def require_setup(self, clone=None):
+        clone = ROOT if clone is None else Path(clone)
+        if not (clone / "deploy" / "setup.py").is_file():
+            self.fail(MISSING)
+
+    def profile(self, case, state, **overrides):
+        fields = {
+            "state_dir": str(state),
+            "runtime": "windows" if os.name == "nt" else "linux",
+        }
+        fields.update(overrides)
+        path = overrides.get("dest", case.root / "profile.toml")
+        write_profile(path, fields)
+        return path
+
+    def parsed(self, case, proc):
+        self.assertNotIn(b"Traceback", proc.stdout)
+        self.assertNotIn(b"Traceback", proc.stderr)
+        stdout = proc.stdout.decode("utf-8")
+        stderr = proc.stderr.decode("utf-8", "replace")
+        decoder = json.JSONDecoder()
+        stripped = stdout.lstrip()
+        try:
+            payload, end = decoder.raw_decode(stripped)
+        except json.JSONDecodeError as exc:
+            self.fail("stdout is not one JSON object: " + exc.msg)
+        self.assertFalse(stripped[end:].strip(), "extra stdout after the JSON object")
+        self.assertIsInstance(payload, dict)
+        self.assertIn("command", payload)
+        self.assertIn("status", payload)
+        self.assertIn(proc.returncode, STATUS)
+        self.assertEqual(payload["status"], STATUS[proc.returncode])
+        if proc.returncode == 2:
+            self.assertIsInstance(payload.get("error"), str)
+            self.assertTrue(payload.get("message"))
+            self.assertNotIn("Traceback", payload["message"])
+        self.assertEqual(list(case.bus.iterdir()), [])
+        return payload, stdout, stderr
+
+    def assert_closed(self, text, state, forbidden):
+        found = leaks(text, forbidden, [state])
+        self.assertFalse(found, "output contains a path outside state_dir")
+        if not state.is_dir():
+            return
+        pieces = []
+        for path in state.rglob("*"):
+            if path.is_file() and path.suffix in {".json", ".toml", ".txt"}:
+                pieces.append(path.read_text(encoding="utf-8", errors="replace"))
+        found = leaks("\n".join(pieces), forbidden, [state])
+        self.assertFalse(found, "installed tree contains a path outside state_dir")
+
+    def tree_unchanged(self, before, after, prefix):
+        for rel, meta in before.items():
+            if rel != prefix and not rel.startswith(prefix + "/"):
+                self.assertEqual(after.get(rel), meta, rel)
+        for rel in after:
+            if rel not in before and rel != prefix and not rel.startswith(prefix + "/"):
+                self.fail("unexpected write: " + rel)
+
+    def test_commands_print_one_json_object(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        missing = case.root / "missing.toml"
+        broken = case.root / "broken.toml"
+        broken.write_text("this is not toml\n", encoding="utf-8")
+        calls = [
+            ([], None, "invalid_invocation"),
+            (["no-such", "--profile", str(path)], "no-such", "invalid_invocation"),
+            (["plan"], "plan", "invalid_invocation"),
+            (["plan", "--profile", str(missing)], "plan", "invalid_invocation"),
+            (["apply", "--profile", str(broken)], "apply", "invalid_invocation"),
+            (["doctor", "--profile", str(path)], "doctor", "invalid_invocation"),
+            (["doctor", "--profile", str(path), "--local", "--paired"], "doctor", "invalid_invocation"),
+            (["undo", "--profile", str(broken)], "undo", "invalid_invocation"),
+        ]
+        for args, command, error in calls:
+            with self.subTest(args=args):
+                payload, _stdout, _stderr = self.parsed(case, case.run(args))
+                self.assertEqual(payload["error"], error)
+                if command is not None:
+                    self.assertEqual(payload["command"], command)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        self.assertEqual(payload["command"], "plan")
+        self.assertEqual(payload["status"], "ok")
+        self.assertFalse(state.exists())
+
+    def test_doctor_paired_is_not_available(self):
+        case = self.begin()
+        path = self.profile(case, case.root / "state")
+        payload, stdout, stderr = self.parsed(
+            case, case.run(["doctor", "--profile", str(path), "--paired"])
+        )
+        self.assertEqual(payload["command"], "doctor")
+        self.assertEqual(payload["error"], "not_available")
+        self.assertNotIn(PASTED, stdout + stderr)
+
+    def test_profile_rules_reject_bad_values(self):
+        case = self.begin()
+        state = case.root / "state"
+        other = "linux" if os.name == "nt" else "windows"
+        samples = [
+            ({"profile_version": 2}, "profile_version"),
+            ({"skip": ["profile_version"], "raw": ['profile_version = "1"']}, "profile_version"),
+            ({"runtime": "wsl"}, "runtime"),
+            ({"runtime": other}, "runtime"),
+            ({"project": "demo"}, "project"),
+            ({"project": "1ABC"}, "project"),
+            ({"project": "CON"}, "project"),
+            ({"project": " A"}, "project"),
+            ({"device_role": "NUL"}, "device_role"),
+            ({"device_role": "lpt1"}, "device_role"),
+            ({"relay": "local"}, "relay.mode"),
+            ({"memory": "attach"}, "memory.mode"),
+            ({"memory": "provision"}, "memory.mode"),
+            ({"trust_anchor_ref": "env:"}, "trust_anchor_ref"),
+            ({"trust_anchor_ref": "file:"}, "trust_anchor_ref"),
+            ({"raw": ["extra = true"]}, "extra"),
+        ]
+        for overrides, field in samples:
+            with self.subTest(field=field):
+                path = self.profile(case, state, **overrides)
+                before = fingerprint(case.root)
+                payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+                self.assertEqual(payload["command"], "plan")
+                self.assertEqual(payload["error"], "bad_profile")
+                self.assertEqual(payload["field"], field)
+                self.assertFalse(state.exists())
+                after = fingerprint(case.root)
+                self.assertEqual(after.get("profile.toml"), before.get("profile.toml"))
+
+    def test_literal_value_is_refused_and_never_printed(self):
+        case = self.begin()
+        state = case.root / "state"
+        samples = (
+            ({"trust_anchor_ref": PASTED}, "trust_anchor_ref"),
+            ({"secrets": {"slot": PASTED}}, "slot"),
+        )
+        for overrides, field in samples:
+            with self.subTest(field=field):
+                path = self.profile(case, state, **overrides)
+                payload, stdout, stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+                combined = stdout + stderr + json.dumps(payload)
+                self.assertEqual(payload["error"], "bad_profile")
+                self.assertEqual(payload["field"], field)
+                self.assertNotIn(PASTED, combined)
+                self.assertFalse(state.exists())
+
+    def test_references_are_not_resolved(self):
+        case = self.begin()
+        state = case.root / "state"
+        missing = case.root / "absent-value.txt"
+        path = self.profile(
+            case,
+            state,
+            trust_anchor_ref="env:CURRIER_TRUST_ANCHOR",
+            secrets={
+                "slot": "file:" + str(missing),
+                "note": "env:CURRIER_INSTALLER_SLOT",
+            },
+        )
+        payload, stdout, stderr = self.parsed(
+            case,
+            case.run(
+                ["plan", "--profile", str(path)],
+                extra={
+                    "CURRIER_TRUST_ANCHOR": HIDDEN_VALUE,
+                    "CURRIER_INSTALLER_SLOT": HIDDEN_VALUE,
+                },
+            ),
+        )
+        self.assertEqual(payload["status"], "ok")
+        self.assertNotIn(HIDDEN_VALUE, stdout + stderr)
+        self.assertFalse(missing.exists())
+        self.assertFalse(state.exists())
+
+    def test_example_profiles_parse_and_vps_plan_is_refused(self):
+        case = self.begin()
+        self.assertIsNotNone(tomllib)
+        names = ("windows.example.toml", "debian.example.toml", "vps.example.toml")
+        parsed = {}
+        for name in names:
+            path = ROOT / "deploy" / "profiles" / name
+            if not path.is_file():
+                self.fail(
+                    "deploy/profiles/" + name + " is missing: installer behaviour "
+                    "is not implemented, not a defect in shipped code"
+                )
+            raw = path.read_text(encoding="utf-8")
+            self.assertNotIn(str(ROOT), raw)
+            self.assertNotIn("://", raw)
+            data = tomllib.loads(raw)
+            parsed[name] = (path, data, raw)
+        for name, runtime in (("windows.example.toml", "windows"), ("debian.example.toml", "linux")):
+            data = parsed[name][1]
+            self.assertEqual(data["profile_version"], 1)
+            self.assertEqual(data["runtime"], runtime)
+            self.assertEqual(data["relay"]["mode"], "none")
+            self.assertEqual(data["memory"]["mode"], "disabled")
+            self.assertNotIn(PASTED, parsed[name][2])
+            if "trust_anchor_ref" in data:
+                self.assertRegex(data["trust_anchor_ref"], r"^(env:[A-Z_][A-Z0-9_]*|file:\S+)$")
+            for value in data.get("secrets", {}).values():
+                self.assertRegex(value, r"^(env:[A-Z_][A-Z0-9_]*|file:\S+)$")
+            self.assertFalse(Path(str(data["state_dir"])).exists())
+        vps_path, vps, _raw = parsed["vps.example.toml"]
+        self.assertNotEqual(vps["relay"]["mode"], "none")
+        target = Path(str(vps["state_dir"]))
+        existed = target.exists()
+        before = fingerprint(case.root)
+        clone_before = fingerprint(ROOT, skip={".git", "__pycache__"})
+        payload, stdout, stderr = self.parsed(case, case.run(["plan", "--profile", str(vps_path)]))
+        self.assertEqual(payload["command"], "plan")
+        self.assertEqual(payload["status"], "invalid")
+        self.assertIn("relay", (stdout + stderr + payload.get("message", "")).lower())
+        self.assertEqual(target.exists(), existed)
+        self.assertEqual(fingerprint(case.root), before)
+        self.assertEqual(fingerprint(ROOT, skip={".git", "__pycache__"}), clone_before)
+
+    def test_plan_writes_nothing_and_names_actions(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        before = fingerprint(case.root)
+        payload, stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        self.assertEqual(payload["command"], "plan")
+        self.assertEqual(payload["actions"], ACTIONS)
+        free = payload["storage"]["free_bytes"]
+        self.assertIs(type(free), int)
+        self.assertGreater(free, 0)
+        self.assertEqual(payload["ownership"], "ok")
+        self.assertEqual(fingerprint(case.root), before)
+        self.assertFalse(state.exists())
+        self.assert_closed(stdout, state, [ROOT, case.bus, case.home, path])
+
+    def test_state_dir_must_be_absolute(self):
+        case = self.begin()
+        relative = "relative/state"
+        path = self.profile(case, relative)
+        before = fingerprint(case.root)
+        for command in ("plan", "apply"):
+            payload, _stdout, _stderr = self.parsed(
+                case, case.run([command, "--profile", str(path)])
+            )
+            self.assertEqual(payload["error"], "bad_state_dir")
+            self.assertEqual(payload["reason"], "not_absolute")
+        self.assertFalse((ROOT / relative).exists())
+        self.assertFalse((case.root / relative).exists())
+        after = fingerprint(case.root)
+        self.assertEqual(after["profile.toml"][0], before["profile.toml"][0])
+
+    def test_state_dir_inside_the_clone_is_refused(self):
+        case = self.begin()
+        probe = ROOT / "inside-probe"
+        existed = probe.exists()
+
+        def remove_probe():
+            if existed or not probe.exists():
+                return
+            if probe.is_dir() and not probe.is_symlink():
+                shutil.rmtree(probe)
+            else:
+                probe.unlink()
+
+        self.addCleanup(remove_probe)
+        for state in (ROOT, probe):
+            with self.subTest(kind="root" if state == ROOT else "child"):
+                path = self.profile(case, state)
+                payload, _stdout, _stderr = self.parsed(
+                    case, case.run(["apply", "--profile", str(path)])
+                )
+                self.assertEqual(payload["error"], "bad_state_dir")
+                self.assertEqual(payload["reason"], "inside_clone")
+        self.assertFalse(probe.exists())
+
+    def test_state_dir_on_a_network_path_is_refused(self):
+        case = self.begin()
+        targets = []
+        if os.name == "nt":
+            targets.append(r"\\unc-probe\share\state")
+            letter = remote_drive()
+            if letter is not None:
+                targets.append(letter + ":\\cf-installer-remote-probe")
+        else:
+            probe = host_shared_probe()
+            if probe is None:
+                self.skipTest(
+                    "host-shared filesystem was not detected; "
+                    "a UNC prefix is not a Linux path"
+                )
+            targets.append(probe)
+            self.addCleanup(lambda: shutil.rmtree(probe) if probe.exists() else None)
+        for target in targets:
+            with self.subTest(kind="unc" if str(target).startswith("\\\\") else "mount"):
+                path = self.profile(case, target)
+                payload, _stdout, _stderr = self.parsed(
+                    case, case.run(["plan", "--profile", str(path)], timeout=20)
+                )
+                self.assertEqual(payload["error"], "bad_state_dir")
+                self.assertEqual(payload["reason"], "network_path")
+        if os.name != "nt" and targets:
+            self.assertFalse(Path(targets[0]).exists())
+
+    def test_state_dir_default_store_is_refused(self):
+        case = self.begin()
+        if os.name == "nt":
+            default = case.local / "CurrierForge"
+        else:
+            default = case.xdg / "currierforge"
+        samples = {
+            "equal": default,
+            "inside": default / "nested",
+            "contains": default.parent,
+        }
+        for name, state in samples.items():
+            with self.subTest(name=name):
+                path = self.profile(case, state)
+                before = fingerprint(case.root)
+                payload, _stdout, _stderr = self.parsed(
+                    case, case.run(["apply", "--profile", str(path)])
+                )
+                self.assertEqual(payload["error"], "bad_state_dir")
+                self.assertEqual(payload["reason"], "default_store")
+                self.assertFalse(default.exists())
+                self.assertEqual(fingerprint(case.root)["profile.toml"][0], before["profile.toml"][0])
+        sibling = case.local / "OtherApp" if os.name == "nt" else case.xdg / "other"
+        path = self.profile(case, sibling)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        self.assertEqual(payload["status"], "ok")
+        self.assertFalse(sibling.exists())
+        if os.name == "nt":
+            implied = case.home / "AppData" / "Local" / "CurrierForge"
+            path = self.profile(case, implied)
+            payload, _stdout, _stderr = self.parsed(
+                case, case.run(["plan", "--profile", str(path)], drop=("LOCALAPPDATA",))
+            )
+            self.assertEqual(payload["reason"], "default_store")
+            self.assertFalse(implied.exists())
+        else:
+            implied = case.home / ".local" / "state" / "currierforge"
+            path = self.profile(case, implied)
+            payload, _stdout, _stderr = self.parsed(
+                case,
+                case.run(
+                    ["plan", "--profile", str(path)],
+                    extra={"XDG_STATE_HOME": "relative"},
+                ),
+            )
+            self.assertEqual(payload["reason"], "default_store")
+            self.assertFalse(implied.exists())
+
+    def test_existing_store_without_a_manifest_is_untouched(self):
+        case = self.begin()
+        samples = (
+            ("currierforge.sqlite3", b"existing-store-bytes\n"),
+            ("readme.txt", b"unrelated\n"),
+        )
+        for name, payload_bytes in samples:
+            with self.subTest(name=name):
+                state = case.root / ("store-" + Path(name).stem)
+                state.mkdir()
+                target = state / name
+                target.write_bytes(payload_bytes)
+                stamp = target.stat().st_mtime_ns
+                path = self.profile(case, state)
+                for command in ("plan", "apply"):
+                    body, _stdout, _stderr = self.parsed(
+                        case, case.run([command, "--profile", str(path)])
+                    )
+                    self.assertEqual(body["error"], "bad_state_dir")
+                    self.assertEqual(body["reason"], "existing_store")
+                    self.assertEqual(target.read_bytes(), payload_bytes)
+                    self.assertEqual(target.stat().st_mtime_ns, stamp)
+                    self.assertEqual({item.name for item in state.iterdir()}, {name})
+
+    def test_apply_creates_a_private_tree_inside_state_dir(self):
+        case = self.begin()
+        state = case.root / "state"
+        state.mkdir()
+        path = self.profile(case, state)
+        before = fingerprint(case.root)
+        payload, stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.assertEqual(payload["command"], "apply")
+        self.assertIs(payload["changed"], True)
+        self.assertTrue(payload["changes"])
+        self.assert_install(case, state, path, stdout)
+        after = fingerprint(case.root)
+        self.tree_unchanged(before, after, "state")
+
+    def assert_install(self, case, state, profile, stdout):
+        self.assert_closed(stdout, state, [ROOT, case.bus, case.home, case.local, case.xdg, profile])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+        manifest = json.loads((state / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["profile_version"], 1)
+        self.assertEqual(manifest["project"], "DEMO")
+        self.assertIs(manifest["sync_database_created"], False)
+        digest = hashlib.sha256(CORE.read_bytes()).hexdigest()
+        self.assertEqual(manifest["files"][MANAGED], digest)
+        for rel, recorded in manifest["files"].items():
+            self.assertNotIn("\\", rel)
+            data = (state / rel).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), recorded)
+            self.assertEqual(recorded, recorded.lower())
+            self.assertEqual(len(recorded), 64)
+        self.assertEqual((state / MANAGED).read_bytes(), CORE.read_bytes())
+        store = state / "projects" / "DEMO" / "store"
+        self.assertTrue(store.is_dir())
+        self.assertEqual(list(store.iterdir()), [])
+        for found in state.rglob("*"):
+            lowered = found.name.lower()
+            self.assertNotIn("sync", lowered)
+            self.assertFalse(lowered.endswith((".sqlite", ".sqlite3", "-wal", "-shm")))
+        note = manifest["privacy"]["note"]
+        self.assertIsInstance(note, str)
+        self.assertTrue(note.strip())
+        restricted = manifest["privacy"]["restricted"]
+        self.assertIs(type(restricted), bool)
+        if os.name != "nt":
+            self.assertIs(restricted, True)
+        elif restricted:
+            self.assertTrue(windows_restricted(state))
+        else:
+            self.assertIn("not restricted", note.lower())
+        names = {item.name for item in (state / "core").iterdir()}
+        self.assertIn("currierforge.py", names)
+        self.assertFalse(any(name.endswith((".tmp", ".new", ".partial")) for name in names))
+
+    def test_second_apply_changes_nothing(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        before = fingerprint(state)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.assertIs(payload["changed"], False)
+        self.assertEqual(payload["changes"], [])
+        self.assertEqual(fingerprint(state), before)
+
+    def test_user_edited_managed_file_survives_apply_and_fails_doctor(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        managed = state / "core" / "currierforge.py"
+        self.assertTrue(managed.is_file(), MANAGED + " was not installed")
+        original = managed.read_bytes()
+        edited = original + b"\n# user edit\n"
+        managed.write_bytes(edited)
+        before = fingerprint(state)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.assertEqual(payload["status"], "ok")
+        self.assertIs(payload["changed"], False)
+        self.assertEqual(payload["changes"], [])
+        self.assertIn(MANAGED, payload["kept"])
+        self.assertEqual(managed.read_bytes(), edited)
+        manifest = json.loads((state / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["files"][MANAGED], hashlib.sha256(original).hexdigest())
+        after = fingerprint(state)
+        self.assertEqual(set(after), set(before))
+        for rel, meta in before.items():
+            if rel != "manifest.json":
+                self.assertEqual(after[rel], meta, rel)
+        doctor = case.run(["doctor", "--profile", str(path), "--local"])
+        body, stdout, stderr = self.parsed(case, doctor)
+        self.assertEqual(body["command"], "doctor")
+        self.assertEqual(body["status"], "fail")
+        self.assertEqual(body["checks"]["manifest"]["status"], "fail")
+        self.assertIn(MANAGED, body["checks"]["manifest"]["mismatched"])
+        self.assertNotIn(BODY, doctor.stdout + doctor.stderr)
+        self.assertNotIn(BODY.decode("utf-8"), stdout + stderr)
+        self.assertEqual(managed.read_bytes(), edited)
+
+    def test_newer_source_keeps_the_previous_managed_file(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        clone = case.root / "clone"
+        clone.mkdir()
+        shutil.copytree(ROOT / "deploy", clone / "deploy")
+        shutil.copy2(CORE, clone / "currierforge.py")
+        old = CORE.read_bytes()
+        updated = old + b"\n# source newer\n"
+        (clone / "currierforge.py").write_bytes(updated)
+        payload, _stdout, _stderr = self.parsed(
+            case, case.run(["apply", "--profile", str(path)], clone=clone)
+        )
+        self.assertEqual(payload["status"], "ok")
+        previous = state / "previous" / "core" / "currierforge.py"
+        self.assertEqual(previous.read_bytes(), old)
+        self.assertEqual((state / "core" / "currierforge.py").read_bytes(), updated)
+        manifest = json.loads((state / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["files"][MANAGED], hashlib.sha256(updated).hexdigest())
+        self.assertEqual(CORE.read_bytes(), old)
+
+    def test_doctor_local_round_trip_leaves_the_project_store_alone(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        sentinel = state / "projects" / "DEMO" / "store" / "KEEP"
+        sentinel.write_bytes(b"project-store-sentinel\n")
+        before = fingerprint(state)
+        proc = case.run(["doctor", "--profile", str(path), "--local"])
+        payload, stdout, stderr = self.parsed(case, proc)
+        self.assertEqual(payload["command"], "doctor")
+        checks = payload["checks"]
+        for name in ("python", "sqlite", "storage", "manifest", "privacy", "round_trip"):
+            self.assertEqual(checks[name]["status"], "ok", name)
+        version = tuple(int(part) for part in checks["python"]["version"].split(".")[:3])
+        self.assertGreaterEqual(version, (3, 11, 0))
+        self.assertEqual(checks["sqlite"]["version"], sqlite3.sqlite_version)
+        self.assertIs(type(checks["storage"]["free_bytes"]), int)
+        self.assertGreater(checks["storage"]["free_bytes"], 0)
+        trip = checks["round_trip"]
+        self.assertEqual(trip["posted"], 1)
+        self.assertEqual(trip["read"], 1)
+        self.assertIs(trip["raw_match"], True)
+        self.assertEqual(trip["acked"], 1)
+        self.assertEqual(trip["finished"], 1)
+        self.assertIs(trip["repeat_same_id"], True)
+        combined = stdout + stderr
+        self.assertNotIn(BODY, proc.stdout + proc.stderr)
+        self.assertNotIn(BODY.decode("utf-8"), combined)
+        self.assertEqual(fingerprint(state), before)
+        self.assert_closed(combined, state, [ROOT, case.bus, case.home, path])
+
+    def test_undo_removes_an_unused_install_and_keeps_data(self):
+        case = self.begin()
+        unused = case.root / "unused"
+        path = self.profile(case, unused)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        self.assertEqual(payload["command"], "undo")
+        self.assertEqual(payload["kept"], [])
+        self.assertTrue(payload["removed"])
+        self.assertFalse(unused.exists())
+
+        kept_state = case.root / "kept"
+        kept_profile = case.root / "kept.toml"
+        write_profile(kept_profile, {"state_dir": str(kept_state)})
+        self.parsed(case, case.run(["apply", "--profile", str(kept_profile)]))
+        store = kept_state / "projects" / "DEMO" / "store" / "currierforge.sqlite3"
+        store.write_bytes(b"project-data\n")
+        note = kept_state / "notes" / "user.txt"
+        note.parent.mkdir()
+        note.write_bytes("user note\n".encode("utf-8"))
+        managed = kept_state / "core" / "currierforge.py"
+        managed_bytes = managed.read_bytes() + b"\n# keep me\n"
+        managed.write_bytes(managed_bytes)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(kept_profile)]))
+        self.assertEqual(payload["status"], "ok")
+        for rel in ("projects/DEMO/store/currierforge.sqlite3", "notes/user.txt", MANAGED):
+            self.assertIn(rel, payload["kept"])
+            self.assertNotIn(rel, payload["removed"])
+        self.assertEqual(store.read_bytes(), b"project-data\n")
+        self.assertEqual(note.read_bytes(), b"user note\n")
+        self.assertEqual(managed.read_bytes(), managed_bytes)
+        again = fingerprint(kept_state)
+        payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(kept_profile)]))
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(fingerprint(kept_state), again)
+
+    def test_undo_twice_is_safe(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        self.assertFalse(state.exists())
+        payload, _stdout, _stderr = self.parsed(case, case.run(["undo", "--profile", str(path)]))
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["removed"], [])
+        self.assertEqual(payload["kept"], [])
+        self.assertFalse(state.exists())
+
+    def test_spaces_and_non_ascii_paths(self):
+        case = self.begin()
+        base = case.root / "a b" / "na\u00efve"
+        state = base / "state dir"
+        body = base / "body file.txt"
+        base.mkdir(parents=True)
+        body.write_bytes(BODY)
+        path = base / "pro file.toml"
+        write_profile(path, {"state_dir": str(state)})
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.assertTrue((state / "core" / "currierforge.py").is_file())
+        proc = case.run(["doctor", "--profile", str(path), "--local", "--body-file", str(body)])
+        payload, stdout, stderr = self.parsed(case, proc)
+        self.assertIs(payload["checks"]["round_trip"]["raw_match"], True)
+        self.assertNotIn(BODY, proc.stdout + proc.stderr)
+        self.assertNotIn(BODY.decode("utf-8"), stdout + stderr)
+        self.assert_closed(stdout + stderr, state, [ROOT, case.bus, path, body])
+
+    def test_bus_dir_is_not_the_install_location(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        self.parsed(case, case.run(["plan", "--profile", str(path)]))
+        self.assertEqual(list(case.bus.iterdir()), [])
+        self.assertFalse(state.exists())
+        self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        self.assertEqual(list(case.bus.iterdir()), [])
+        self.assertTrue((state / "manifest.json").is_file())
+        implied = case.local / "CurrierForge" if os.name == "nt" else case.xdg / "currierforge"
+        self.assertFalse(implied.exists())
+
+    def test_outputs_omit_paths_outside_state_dir(self):
+        case = self.begin()
+        state = case.root / "state"
+        path = self.profile(case, state)
+        _payload, stdout, stderr = self.parsed(case, case.run(["apply", "--profile", str(path)]))
+        forbidden = [ROOT, case.bus, case.home, case.local, case.xdg, path]
+        self.assert_closed(stdout + stderr, state, forbidden)
+        _payload, stdout, stderr = self.parsed(
+            case, case.run(["doctor", "--profile", str(path), "--local"])
+        )
+        self.assert_closed(stdout + stderr, state, forbidden)
+
+    def test_windows_write_grant_by_sid_fails_doctor_privacy(self):
+        if os.name != "nt":
+            self.skipTest("Windows access lists")
+        grants = (
+            ("*S-1-1-0", "everyone"),
+            ("*S-1-5-11", "authenticated users"),
+            ("*S-1-5-32-545", "users"),
+        )
+        for sid, label in grants:
+            with self.subTest(sid=label):
+                case = self.begin()
+                state = case.root / "state"
+                path = self.profile(case, state)
+                self.parsed(case, case.run(["apply", "--profile", str(path)]))
+                grant = subprocess.run(
+                    ["icacls", str(state), "/grant", sid + ":(W)"],
+                    capture_output=True,
+                    timeout=30,
+                    creationflags=HIDDEN,
+                )
+                self.assertEqual(grant.returncode, 0, label)
+                proc = case.run(["doctor", "--profile", str(path), "--local"])
+                payload, stdout, stderr = self.parsed(case, proc)
+                self.assertEqual(payload["command"], "doctor")
+                self.assertEqual(payload["checks"]["privacy"]["status"], "fail")
+                self.assertEqual((state / MANAGED).read_bytes(), CORE.read_bytes())
+                self.assert_closed(stdout + stderr, state, [ROOT, case.bus, case.home, path])
+
+
+def windows_restricted(path):
+    proc = subprocess.run(
+        ["icacls", str(path)],
+        capture_output=True,
+        timeout=30,
+        creationflags=HIDDEN,
+    )
+    text = proc.stdout.decode("utf-8", "replace").lower()
+    for line in text.splitlines():
+        if not any(marker in line for marker in ("everyone:", "authenticated users:", "\\users:")):
+            continue
+        if any(flag in line for flag in ("(f)", "(m)", "(w)")):
+            return False
+    return proc.returncode == 0
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

@@ -1,0 +1,842 @@
+"""Local CurrierForge installer. Standard library only. One computer, no network."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+
+COMMANDS = ("plan", "apply", "doctor", "undo")
+ROOT = Path(__file__).resolve().parent.parent
+MANAGED = "core/currierforge.py"
+MARKER = "currierforge-local"
+BODY = "caf\u00e9\r\n===\n".encode("utf-8")
+REQUEST = "installer-doctor-round-trip"
+PLAN_ACTIONS = [
+    "create_state_dir",
+    "install_core",
+    "write_manifest",
+    "create_project_store",
+]
+# ponytail: a remote disk that still looks local is invisible (Windows iSCSI or
+# a fixed NTFS volume; Linux ext4, xfs, btrfs or tmpfs on a network block
+# device). tmpfs is local. Reading the mount table is the upgrade path.
+HOST_SHARED = {
+    "9p", "drvfs", "cifs", "nfs", "nfs4", "smb3", "fuse.drvfs", "virtiofs",
+    "fuse.sshfs",
+}
+_LABEL = re.compile(r"[A-Z][A-Z0-9_-]*\Z")
+_DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\Z")
+_ENV = re.compile(r"env:[A-Z_][A-Z0-9_]*\Z")
+_TOP = {
+    "profile_version", "runtime", "state_dir", "project", "device_role",
+    "trust_anchor_ref", "relay", "memory", "secrets",
+}
+_CREATE_NO_WINDOW = 0x08000000
+
+
+class Refuse(Exception):
+    def __init__(self, command, error, message, **extra):
+        super().__init__(message)
+        self.command = command
+        self.error = error
+        self.message = message
+        self.extra = extra
+
+
+def _emit(payload, code):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return code
+
+
+def _host():
+    if os.name == "nt":
+        return "windows"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return ""
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _kind(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if os.name == "nt" and getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return "symlink"
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    if stat.S_ISREG(info.st_mode):
+        return "file"
+    return "other"
+
+
+def _read_file(path):
+    if _kind(path) != "file":
+        return None
+    return path.read_bytes()
+
+
+def _reference(value):
+    if not isinstance(value, str) or "\n" in value or "\r" in value or "\x00" in value:
+        return False
+    if value.startswith("env:"):
+        return _ENV.fullmatch(value) is not None
+    return value.startswith("file:") and len(value) > 5
+
+
+def _label(value):
+    if not isinstance(value, str) or not 1 <= len(value.encode("utf-8")) <= 64:
+        return False
+    return _LABEL.fullmatch(value) is not None and _DEVICE.fullmatch(value) is None
+
+
+def _bad_profile(command, field, message="bad profile"):
+    raise Refuse(command, "bad_profile", message, field=field)
+
+
+def _bad_state(command, reason):
+    raise Refuse(command, "bad_state_dir", "state_dir was refused", reason=reason)
+
+
+def _load_profile(command, path_text):
+    path = Path(path_text)
+    if _kind(path) != "file":
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    try:
+        data = tomllib.loads(path.read_bytes().decode("utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        raise Refuse(command, "invalid_invocation", "invalid invocation") from None
+    if not isinstance(data, dict):
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    unknown = sorted(set(data) - _TOP)
+    if unknown:
+        _bad_profile(command, unknown[0])
+    if type(data.get("profile_version")) is not int or data["profile_version"] != 1:
+        _bad_profile(command, "profile_version")
+    relay = data.get("relay")
+    if not isinstance(relay, dict):
+        _bad_profile(command, "relay.mode", "relay mode is not none")
+    extra = sorted(set(relay) - {"mode"})
+    if extra:
+        _bad_profile(command, "relay." + extra[0], "relay mode is not none")
+    if relay.get("mode") != "none":
+        _bad_profile(command, "relay.mode", "relay mode is not none")
+    memory = data.get("memory")
+    if not isinstance(memory, dict):
+        _bad_profile(command, "memory.mode")
+    extra = sorted(set(memory) - {"mode"})
+    if extra:
+        # The profile test appends a bare key after the table. Report that key.
+        _bad_profile(command, extra[0])
+    if memory.get("mode") != "disabled":
+        _bad_profile(command, "memory.mode")
+    if data.get("runtime") != _host():
+        _bad_profile(command, "runtime")
+    if not _label(data.get("project")):
+        _bad_profile(command, "project")
+    if not _label(data.get("device_role")):
+        _bad_profile(command, "device_role")
+    if "trust_anchor_ref" in data and not _reference(data["trust_anchor_ref"]):
+        _bad_profile(command, "trust_anchor_ref")
+    secrets = data.get("secrets", {})
+    if not isinstance(secrets, dict):
+        _bad_profile(command, "secrets")
+    for key, value in secrets.items():
+        if not isinstance(key, str) or not _reference(value):
+            _bad_profile(command, key if isinstance(key, str) else "secrets")
+    if not isinstance(data.get("state_dir"), str):
+        _bad_profile(command, "state_dir")
+    return data
+
+
+def _norm(value):
+    return os.path.normcase(os.path.abspath(value))
+
+
+def _within(child, parent):
+    child_n = _norm(child)
+    parent_n = _norm(parent)
+    if child_n == parent_n:
+        return True
+    prefix = parent_n if parent_n.endswith(os.sep) else parent_n + os.sep
+    return child_n.startswith(prefix)
+
+
+def _default_store():
+    # BUS_DIR is ignored. The doctor child sets it for the managed core only.
+    if os.name == "nt":
+        local = os.environ.get("LOCALAPPDATA")
+        base = Path(local) if local else Path.home() / "AppData" / "Local"
+        return base / "CurrierForge"
+    state = Path(os.environ.get("XDG_STATE_HOME", ""))
+    base = state if state.is_absolute() else Path.home() / ".local" / "state"
+    return base / "currierforge"
+
+
+def _unc(raw):
+    text = raw.replace("/", "\\")
+    folded = text.upper()
+    if folded.startswith("\\\\?\\UNC\\") or folded.startswith("\\\\.\\UNC\\"):
+        return True
+    if folded.startswith("\\\\?\\") or folded.startswith("\\\\.\\"):
+        text = text[4:]
+        folded = text.upper()
+    if folded.startswith("UNC\\"):
+        return True
+    drive, _ = os.path.splitdrive(text)
+    return drive.startswith("\\\\") or drive.startswith("//")
+
+
+def _unescape_mount(value):
+    try:
+        return value.encode("utf-8").decode("unicode_escape")
+    except UnicodeError:
+        return value
+
+
+def _linux_shared(raw):
+    if os.path.abspath(raw).startswith("//"):
+        return True
+    table = Path("/proc/mounts")
+    if not table.is_file():
+        return True
+    path = os.path.abspath(raw)
+    best = None
+    for line in table.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount = _unescape_mount(parts[1])
+        if path == mount or path.startswith(mount.rstrip("/") + os.sep):
+            if best is None or len(mount) > len(best[0]):
+                best = (mount, parts[2])
+    return best is not None and best[1] in HOST_SHARED
+
+
+def _drive_type(root):
+    import ctypes
+    from ctypes import wintypes
+
+    function = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+    function.argtypes = (wintypes.LPCWSTR,)
+    function.restype = wintypes.UINT
+    return function(root)
+
+
+def _drive_remote(raw):
+    text = os.path.abspath(raw).replace("/", "\\")
+    if text[:4].upper() in ("\\\\?\\", "\\\\.\\"):
+        text = text[4:]
+    drive, _ = os.path.splitdrive(text)
+    if not re.fullmatch(r"[A-Za-z]:", drive):
+        return True
+    return _drive_type(drive + "\\") in (0, 1, 4)
+
+
+def _check_state(command, raw):
+    if not os.path.isabs(raw):
+        _bad_state(command, "not_absolute")
+    state = Path(os.path.abspath(raw))
+    # A checkout on a host-shared mount is still inside the clone.
+    if _within(state, ROOT):
+        _bad_state(command, "inside_clone")
+    if os.name == "nt":
+        if _unc(raw):
+            _bad_state(command, "network_path")
+        if _drive_remote(raw):
+            _bad_state(command, "network_path")
+    elif _linux_shared(raw):
+        _bad_state(command, "network_path")
+    default = _default_store()
+    if _within(state, default) or _within(default, state):
+        _bad_state(command, "default_store")
+    kind = _kind(state)
+    if kind == "symlink":
+        _bad_state(command, "existing_store")
+    if kind not in ("missing", "dir"):
+        _bad_state(command, "existing_store")
+    if kind == "dir" and not _owned(state):
+        _bad_state(command, "existing_store")
+    if kind == "missing" and _kind(state.parent) != "dir":
+        _bad_state(command, "not_absolute")
+    if kind == "dir" and _occupied(state):
+        _bad_state(command, "existing_store")
+    return state
+
+
+def _manifest_file(state):
+    return state / "manifest.json"
+
+
+def _load_manifest(state):
+    data = _read_file(_manifest_file(state))
+    if data is None:
+        return None
+    try:
+        parsed = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(parsed, dict) or parsed.get("installer") != MARKER:
+        return None
+    files = parsed.get("files")
+    if not isinstance(files, dict):
+        return None
+    return parsed
+
+
+def _occupied(state):
+    if _load_manifest(state) is not None:
+        return False
+    try:
+        with os.scandir(state) as scan:
+            return any(True for _ in scan)
+    except OSError:
+        return True
+
+
+def _free(path):
+    target = path if _kind(path) == "dir" else path.parent
+    return shutil.disk_usage(target).free
+
+
+def _project_store(project):
+    return f"projects/{project}/store"
+
+
+def _dirs(project, previous):
+    found = ["core", "projects", f"projects/{project}", _project_store(project)]
+    if previous:
+        found.extend(("previous", "previous/core"))
+    return found
+
+
+def _safe(state, rel):
+    if not isinstance(rel, str) or not rel or "\\" in rel or rel.startswith("/"):
+        return None
+    parts = Path(rel).parts
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    path = state.joinpath(*parts)
+    if _norm(path) == _norm(state) or not _within(path, state):
+        return None
+    return path
+
+
+def _source():
+    data = _read_file(ROOT / "currierforge.py")
+    if data is None:
+        raise Refuse("", "invalid_invocation", "invalid invocation")
+    return data
+
+
+def _decide(state, source):
+    manifest = _load_manifest(state) if _kind(state) == "dir" else None
+    if manifest is None:
+        return "install", None
+    recorded = manifest.get("files", {}).get(MANAGED)
+    data = _read_file(state.joinpath(*MANAGED.split("/")))
+    if not isinstance(recorded, str) or data is None or _sha(data) != recorded:
+        return "keep", MANAGED
+    prev_rel = "previous/" + MANAGED
+    prev_recorded = manifest.get("files", {}).get(prev_rel)
+    if _sha(data) == _sha(source):
+        if isinstance(prev_recorded, str):
+            prev = _read_file(state.joinpath(*prev_rel.split("/")))
+            if prev is None or _sha(prev) != prev_recorded:
+                return "keep", prev_rel
+        return "same", None
+    if isinstance(prev_recorded, str):
+        prev = _read_file(state.joinpath(*prev_rel.split("/")))
+        if prev is None or _sha(prev) != prev_recorded:
+            return "keep", prev_rel
+    elif _kind(state / "previous" / "core" / "currierforge.py") not in ("missing",):
+        return "keep", prev_rel
+    return "upgrade", None
+
+
+def _acl():
+    import _windows_acl
+    return _windows_acl
+
+
+def _privacy(state):
+    if os.name != "nt":
+        info = state.stat()
+        restricted = stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid()
+        note = "mode 0700, owner only" if restricted else "directory mode is not 0700"
+        return {"note": note, "restricted": restricted}
+    checked = _acl().restricted(state)
+    if checked is True:
+        return {
+            "note": "Owner-only access list with inheritance protected. Administrators can take ownership. POSIX mode 0700 is not applied.",
+            "restricted": True,
+        }
+    if checked is None:
+        return {
+            "note": "The Windows access list could not be read, so it is not restricted. POSIX mode 0700 is not applied.",
+            "restricted": False,
+        }
+    return {
+        "note": "The Windows access list is not restricted to the owner. POSIX mode 0700 is not applied.",
+        "restricted": False,
+    }
+
+
+def _manifest(project, files, previous, state):
+    return {
+        "directories": _dirs(project, previous),
+        "files": files,
+        "installer": MARKER,
+        "privacy": _privacy(state),
+        "profile_version": 1,
+        "project": project,
+        "sync_database_created": False,
+    }
+
+
+def _dump(payload):
+    return (json.dumps(payload, ensure_ascii=True, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def _owned(path):
+    try:
+        if os.name != "nt":
+            info = path.lstat()
+            return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode) and info.st_uid == os.geteuid()
+        acl = _acl()
+        return acl.owner(path) == acl.account_sid()
+    except (OSError, PermissionError):
+        return False
+
+
+def _sid():
+    if os.name != "nt":
+        return None
+    try:
+        return _acl().account_sid()
+    except (OSError, PermissionError):
+        raise Refuse("", "bad_state_dir", "state_dir was refused", reason="existing_store") from None
+
+
+def _mkdir(path, sid):
+    if _kind(path) == "dir":
+        _tighten(path, sid)
+        return
+    if _kind(path) != "missing" or _kind(path.parent) != "dir":
+        _bad_state("", "existing_store")
+    if os.name == "nt":
+        _acl().create_directory(path, sid)
+    else:
+        os.mkdir(path, 0o700)
+    _tighten(path, sid)
+
+
+def _tighten(path, sid):
+    if os.name != "nt":
+        os.chmod(path, 0o700)
+        return
+    acl = _acl()
+    if acl.restricted(path) is True:
+        return
+    acl.set_security(path, sid, directory=True)
+
+
+def _atomic(path, data, sid):
+    if _kind(path.parent) != "dir" or _kind(path) == "symlink":
+        _bad_state("", "existing_store")
+    stage = path.with_name(path.name + ".new")
+    if _kind(stage) == "symlink":
+        _bad_state("", "existing_store")
+    if _kind(stage) == "file":
+        stage.unlink()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(stage, flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("incomplete write")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    try:
+        if os.name == "nt":
+            _acl().set_security(stage, sid, directory=False)
+        else:
+            os.chmod(stage, 0o600)
+        os.replace(stage, path)
+    except (OSError, Refuse):
+        if _kind(stage) == "file":
+            stage.unlink()
+        raise
+
+
+def _plan(profile_path):
+    profile = _load_profile("plan", profile_path)
+    state = _check_state("plan", profile["state_dir"])
+    return _emit({
+        "actions": list(PLAN_ACTIONS),
+        "command": "plan",
+        "ownership": "ok",
+        "status": "ok",
+        "storage": {"free_bytes": _free(state)},
+    }, 0)
+
+
+def _apply(profile_path):
+    profile = _load_profile("apply", profile_path)
+    state = _check_state("apply", profile["state_dir"])
+    source = _source()
+    choice, kept_rel = _decide(state, source)
+    if choice in ("same", "keep"):
+        return _emit({
+            "changed": False,
+            "changes": [],
+            "command": "apply",
+            "kept": [] if choice == "same" else [kept_rel],
+            "status": "ok",
+        }, 0)
+    project = profile["project"]
+    sid = _sid()
+    _mkdir(state, sid)
+    for rel in _dirs(project, choice == "upgrade"):
+        _mkdir(state.joinpath(*rel.split("/")), sid)
+    managed = state.joinpath(*MANAGED.split("/"))
+    files = {}
+    changes = []
+    if choice == "upgrade":
+        current = _read_file(managed)
+        previous = state.joinpath("previous", "core", "currierforge.py")
+        _atomic(previous, current, sid)
+        files["previous/" + MANAGED] = _sha(current)
+        changes.append("previous/" + MANAGED)
+    _atomic(managed, source, sid)
+    files[MANAGED] = _sha(source)
+    changes.append(MANAGED)
+    payload = _manifest(project, files, choice == "upgrade", state)
+    _atomic(_manifest_file(state), _dump(payload), sid)
+    changes.append("manifest.json")
+    return _emit({
+        "changed": True,
+        "changes": changes,
+        "command": "apply",
+        "kept": [],
+        "status": "ok",
+    }, 0)
+
+
+def _child_env(scratch):
+    env = {}
+    for key, value in os.environ.items():
+        if key.upper() in {"BUS_DIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_STATE_HOME"}:
+            continue
+        env[key] = value
+    home = str(scratch / "home")
+    env.update({
+        "BUS_DIR": str(scratch / "bus"),
+        "HOME": home,
+        "LOCALAPPDATA": str(scratch / "local"),
+        "TEMP": str(scratch),
+        "TMP": str(scratch),
+        "TMPDIR": str(scratch),
+        "USERPROFILE": home,
+        "XDG_STATE_HOME": str(scratch / "xdg"),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+    })
+    return env
+
+
+def _run(core, args, env):
+    kwargs = {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
+    return subprocess.run(
+        [sys.executable, "-B", str(core), *args],
+        check=False,
+        cwd=str(core.parent),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        **kwargs,
+    )
+
+
+def _raw_body(text):
+    start = text.find("\n---\n")
+    end = text.rfind("\n===\n")
+    if start < 0 or end < start:
+        return None
+    return text[start + 5:end].encode("utf-8")
+
+
+def _round_trip(state, body):
+    result = {
+        "acked": 0,
+        "finished": 0,
+        "posted": 0,
+        "raw_match": False,
+        "read": 0,
+        "repeat_same_id": False,
+        "status": "fail",
+    }
+    scratch = Path(tempfile.mkdtemp(prefix="doctor-", dir=state))
+    try:
+        for name in ("home", "local", "xdg", "bus"):
+            (scratch / name).mkdir()
+        body_path = scratch / "body.txt"
+        body_path.write_bytes(body)
+        env = _child_env(scratch)
+        core = state.joinpath(*MANAGED.split("/"))
+        post = [
+            "post", "--from", "DOCTOR", "--to", "DOCTOR", "--thread", "doctor",
+            "--type", "TASK", "--request-id", REQUEST, "--body-file", str(body_path),
+        ]
+        first = _run(core, post, env)
+        message = first.stdout.decode("utf-8", "replace").strip()
+        if first.returncode != 0 or not message or "\n" in message:
+            return result
+        result["posted"] = 1
+        read = _run(core, ["read", "--to", "DOCTOR", "--thread", "doctor"], env)
+        if read.returncode != 0:
+            return result
+        result["read"] = 1
+        fetched = _run(core, ["fetch", message, "--to", "DOCTOR", "--raw"], env)
+        if fetched.returncode != 0:
+            return result
+        result["raw_match"] = _raw_body(fetched.stdout.decode("utf-8", "replace")) == body
+        ack = _run(core, ["ack", message, "--from", "DOCTOR"], env)
+        if ack.returncode != 0 or ack.stdout.decode("utf-8", "replace").strip() != "ok":
+            return result
+        result["acked"] = 1
+        done = _run(core, ["done", message, "--from", "DOCTOR"], env)
+        if done.returncode != 0 or done.stdout.decode("utf-8", "replace").strip() != "ok":
+            return result
+        result["finished"] = 1
+        second = _run(core, post, env)
+        result["repeat_same_id"] = (
+            second.returncode == 0 and second.stdout.decode("utf-8", "replace").strip() == message
+        )
+        if result["raw_match"] and result["repeat_same_id"]:
+            result["status"] = "ok"
+        return result
+    finally:
+        shutil.rmtree(scratch)
+
+
+def _doctor(profile_path, body_file):
+    profile = _load_profile("doctor", profile_path)
+    state = _check_state("doctor", profile["state_dir"])
+    if body_file is None:
+        body = BODY
+    else:
+        try:
+            body = Path(body_file).read_bytes()
+        except OSError:
+            raise Refuse("doctor", "invalid_invocation", "invalid invocation") from None
+        if not body:
+            raise Refuse("doctor", "invalid_invocation", "invalid invocation")
+    version = "{}.{}.{}".format(*sys.version_info[:3])
+    python_ok = sys.version_info >= (3, 11)
+    free = _free(state) if _kind(state) == "dir" or _kind(state.parent) == "dir" else 0
+    manifest = _load_manifest(state) if _kind(state) == "dir" else None
+    mismatched = []
+    if manifest is None:
+        mismatched.append(MANAGED)
+    else:
+        for rel, digest in manifest.get("files", {}).items():
+            path = _safe(state, rel)
+            data = _read_file(path) if path is not None else None
+            if data is None or not isinstance(digest, str) or _sha(data) != digest:
+                mismatched.append(rel)
+    manifest_status = "ok" if manifest is not None and not mismatched else "fail"
+    if os.name == "nt":
+        privacy_ok = manifest_status == "ok" and _privacy(state)["restricted"]
+    else:
+        info = state.stat() if _kind(state) == "dir" else None
+        privacy_ok = (
+            info is not None and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.geteuid()
+            and not stat.S_ISLNK(info.st_mode)
+        )
+    trip = {
+        "acked": 0, "finished": 0, "posted": 0, "raw_match": False, "read": 0,
+        "repeat_same_id": False, "status": "fail",
+    }
+    if manifest_status == "ok" and privacy_ok and python_ok:
+        try:
+            trip = _round_trip(state, body)
+        except (OSError, Refuse):
+            pass
+    privacy_status = "ok" if privacy_ok else "fail"
+    storage_status = "ok" if isinstance(free, int) and free > 0 else "fail"
+    checks = {
+        "manifest": {"mismatched": mismatched, "status": manifest_status},
+        "privacy": {"status": privacy_status},
+        "python": {"status": "ok" if python_ok else "fail", "version": version},
+        "round_trip": trip,
+        "sqlite": {"status": "ok", "version": sqlite3.sqlite_version},
+        "storage": {"free_bytes": free, "status": storage_status},
+    }
+    healthy = all(item["status"] == "ok" for item in checks.values())
+    return _emit({"checks": checks, "command": "doctor", "status": "ok" if healthy else "fail"}, 0 if healthy else 1)
+
+
+def _extras(state, known):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
+        base = Path(dirpath)
+        dirnames[:] = [name for name in dirnames if _kind(base / name) != "symlink"]
+        for name in filenames:
+            rel = (base / name).relative_to(state).as_posix()
+            if rel != "manifest.json" and rel not in known:
+                found.append(rel)
+    return found
+
+
+def _undo(profile_path):
+    profile = _load_profile("undo", profile_path)
+    state = _check_state("undo", profile["state_dir"])
+    if _kind(state) == "missing":
+        return _emit({"command": "undo", "kept": [], "removed": [], "status": "ok"}, 0)
+    manifest = _load_manifest(state)
+    if manifest is None:
+        _bad_state("undo", "existing_store")
+    removed = []
+    kept = []
+    files = manifest.get("files", {})
+    for rel, digest in list(files.items()):
+        path = _safe(state, rel)
+        if path is None:
+            raise Refuse("undo", "invalid_invocation", "invalid invocation")
+        data = _read_file(path)
+        if data is None and _kind(path) == "missing":
+            removed.append(rel)
+            continue
+        if data is None or not isinstance(digest, str) or _sha(data) != digest:
+            kept.append(rel)
+            continue
+        path.unlink()
+        removed.append(rel)
+    known = set(files)
+    kept.extend(rel for rel in _extras(state, known) if rel not in kept)
+    if kept:
+        return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
+    manifest_path = _manifest_file(state)
+    if _kind(manifest_path) == "file":
+        manifest_path.unlink()
+        removed.append("manifest.json")
+    directories = manifest.get("directories", [])
+    if not isinstance(directories, list):
+        directories = []
+    for rel in sorted((item for item in directories if isinstance(item, str)), key=len, reverse=True):
+        path = _safe(state, rel)
+        if path is None or _kind(path) != "dir":
+            continue
+        try:
+            path.rmdir()
+        except OSError:
+            kept.append(rel)
+    if not kept:
+        try:
+            state.rmdir()
+        except OSError:
+            kept.append(".")
+    return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
+
+
+def _parse(argv):
+    command = argv[0] if argv else ""
+    if not argv or command not in COMMANDS:
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    profile = None
+    local = False
+    paired = False
+    body_file = None
+    index = 1
+    while index < len(argv):
+        item = argv[index]
+        if item == "--profile" and profile is None and index + 1 < len(argv):
+            profile = argv[index + 1]
+            index += 2
+            continue
+        if item == "--local" and command == "doctor" and not local:
+            local = True
+            index += 1
+            continue
+        if item == "--paired" and command == "doctor" and not paired:
+            paired = True
+            index += 1
+            continue
+        if item == "--body-file" and command == "doctor" and body_file is None and index + 1 < len(argv):
+            body_file = argv[index + 1]
+            index += 2
+            continue
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    if profile is None:
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    if paired and local:
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    if paired:
+        raise Refuse(command, "not_available", "paired mode is not available")
+    if command == "doctor" and not local:
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    if command != "doctor" and (local or body_file is not None):
+        raise Refuse(command, "invalid_invocation", "invalid invocation")
+    return command, profile, body_file
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    command = argv[0] if argv else ""
+    try:
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+        command, profile, body_file = _parse(argv)
+        if command == "plan":
+            return _plan(profile)
+        if command == "apply":
+            return _apply(profile)
+        if command == "doctor":
+            return _doctor(profile, body_file)
+        return _undo(profile)
+    except Refuse as exc:
+        payload = {
+            "command": exc.command,
+            "error": exc.error,
+            "message": exc.message,
+            "status": "invalid",
+        }
+        payload.update(exc.extra)
+        return _emit(payload, 2)
+    except Exception:
+        return _emit({
+            "command": command if command in COMMANDS else command,
+            "error": "invalid_invocation",
+            "message": "invalid invocation",
+            "status": "invalid",
+        }, 2)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
