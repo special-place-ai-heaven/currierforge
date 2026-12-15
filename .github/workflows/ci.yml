@@ -63,6 +63,25 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - &adapter_pins
+        name: Adapter pins match the core
+        shell: python
+        run: |
+          import hashlib, pathlib, re, sys
+          core = hashlib.sha256(pathlib.Path("currierforge.py").read_bytes()).hexdigest()
+          pins = {
+              "examples/debian-adapter/cf_bus.py": r'"core": "([0-9a-f]{64})"',
+              "examples/debian-adapter/cf_import_debian.py": r'^CORE_SHA = "([0-9a-f]{64})"$',
+          }
+          stale = []
+          for name, pattern in pins.items():
+              found = re.findall(pattern, pathlib.Path(name).read_text(encoding="utf-8"), re.MULTILINE)
+              print(f"{name}: pin {found}, core {core}")
+              if found != [core]:
+                  stale.append(name)
+          if stale:
+              print(f"::error::the core SHA-256 pin is missing or stale in {', '.join(stale)}")
+              sys.exit(1)
       # The runner account is an elevated administrator, which the store owner rule refuses.
       # The store tests therefore run under a throwaway standard account with its own profile.
       - name: Store tests as a standard account
@@ -132,6 +151,7 @@ jobs:
       - run: python -B -m unittest -v test_currierforge
       - run: python -B tools/identity/test_claim.py
       - run: python -B -m unittest -v tests.deployment.test_installer
+      - *adapter_pins
 
   # The aap-crrr runner is a container on overlayfs, which the store refuses. A hosted runner keeps its
   # work and temp folders on ext4, and is never skipped.
@@ -155,3 +175,18 @@ jobs:
             exit 1
           fi
           python -B -m unittest -v $STORE_TESTS
+      - name: Debian adapter tests in the runner temp folder, which must be ext4
+        env:
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          if [ "$(stat -f -c %t "$TMPDIR")" != ef53 ]; then
+            echo "::error::$TMPDIR is not ext4, and the store refuses any other filesystem"
+            exit 1
+          fi
+          python -B -m unittest discover -v -s examples/debian-adapter 2>&1 | tee "$RUNNER_TEMP/adapter-tests.log"
+          if ! grep -Eq '^Ran [1-9][0-9]* tests? ' "$RUNNER_TEMP/adapter-tests.log" ||
+             ! tail -n 1 "$RUNNER_TEMP/adapter-tests.log" | grep -Eq '^OK' ||
+             tail -n 1 "$RUNNER_TEMP/adapter-tests.log" | grep -Eq 'errors|failures'; then
+            echo "::error::the Debian adapter tests did not run cleanly or ran no test"
+            exit 1
+          fi
