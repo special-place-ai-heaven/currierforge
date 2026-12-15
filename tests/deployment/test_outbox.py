@@ -217,6 +217,151 @@ class OutboxTests(unittest.TestCase):
             self.assertIsNone(box.local_id("event-2"))
             self.assertEqual(self.history(), ([], []))
 
+    def test_identical_posts_with_distinct_intents_recover_in_either_order(self):
+        for order in (("first", "second"), ("second", "first")):
+            with self.subTest(order=order):
+                self.fresh()
+                with self.box() as box:
+                    box.receive("first", self.task)
+                    with self.interrupt("attempting"):
+                        box.apply("first")
+                    box.receive("second", message(self.fixture["next_task"]))
+                    with self.interrupt("core_committed"):
+                        box.apply("second")
+                [(original,)] = self.rows("SELECT message_id FROM events")
+                with self.box() as box:
+                    ids = {event: box.apply(event) for event in order}
+                    self.assertEqual(ids["second"], original)
+                    self.assertNotEqual(ids["first"], original)
+                    self.assertEqual(box.unfinished()["incoming"], [])
+                    box.check()
+                before = self.history()
+                with self.box() as box:
+                    for event, local in ids.items():
+                        self.assertEqual(box.apply(event), local)
+                        self.assertEqual(box.event_id(local), event)
+                        self.assert_task_frame(local)
+                self.assertEqual(self.history(), before)
+                self.assertEqual(len(before[0]), 2)
+                self.assertCountEqual(
+                    self.rows("SELECT request_id, message_id FROM post_requests"),
+                    [("cf1-" + hashlib.sha256(wire(["r1", "A", event])).hexdigest(), local)
+                     for event, local in ids.items()],
+                )
+
+    def test_unrelated_core_key_cannot_prove_an_identical_post_belongs_to_another_intent(self):
+        with self.box() as box:
+            box.receive("first", self.task)
+            with self.interrupt("attempting"):
+                box.apply("first")
+        body = self.root / "identical.txt"
+        body.write_bytes(BODY)
+        other_key = "cf1-" + hashlib.sha256(wire(["r1", "A", "other"])).hexdigest()
+        self.core("post", "--from", "LEAD", "--to", "BUILDER", "--thread", "demo",
+                  "--type", "TASK", "--body-file", str(body), "--request-id", other_key)
+        before = self.history()
+        with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+            with self.box() as box:
+                box.apply("first")
+        self.assertEqual(self.history(), before)
+
+    def test_rival_hold_at_attempting_prevents_any_core_effect(self):
+        for target in ("post", "receipt", "receipt parent"):
+            with self.subTest(target=target):
+                self.fresh()
+                actor = "BUILDER" if target == "post" else "LEAD"
+                with self.box(actor) as box, self.box(actor) as rival:
+                    if target == "post":
+                        box.receive("current", self.task)
+                    else:
+                        pos = box.enqueue(self.task)
+                        box.accept(pos, "event-1")
+                        box.materialize(pos)
+                        box.receive("current", self.receipt("ack"))
+                    before = self.history()
+                    holds = []
+
+                    def intervene(step):
+                        if step != "attempting":
+                            return
+                        with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                            if target == "receipt parent":
+                                rival.accept(pos, "contradictory")
+                            elif target == "receipt":
+                                rival.receive("current", self.receipt("done"))
+                            else:
+                                rival.receive("current", message(self.fixture["task"], b"changed"))
+                        holds.append(step)
+
+                    with patch.object(box, "_boundary", intervene):
+                        with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                            box.apply("current")
+                    self.assertEqual(holds, ["attempting"])
+                    self.assertEqual(self.history(), before)
+                with self.box(actor) as box:
+                    self.assertIsNone(box.local_id("current"))
+                    with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                        box.apply("current")
+                    self.assertEqual(self.history(), before)
+
+    def test_old_schema_version_is_not_silently_adopted(self):
+        with self.box("LEAD") as box:
+            box.enqueue(self.task)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("PRAGMA user_version = 1")
+            before = db.execute("SELECT * FROM outgoing").fetchall()
+        with self.assertRaises(OutboxError):
+            with self.box("LEAD") as box:
+                box.pending()
+        with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (1,))
+            self.assertEqual(db.execute("SELECT * FROM outgoing").fetchall(), before)
+        self.assertEqual(self.history(), ([], []))
+
+    def test_lost_pending_positions_require_reconciliation_before_movement_or_reuse(self):
+        for table, actor in (("outgoing", "LEAD"), ("incoming", "BUILDER")):
+            for missing in ((2,), (3,), (1, 2, 3)):
+                with self.subTest(table=table, missing=missing):
+                    self.fresh()
+                    with self.box(actor) as box:
+                        for index in (1, 2, 3):
+                            raw = message(self.fixture["task"], request_id=f"task-{index}")
+                            if table == "outgoing":
+                                self.assertEqual(box.enqueue(raw), index)
+                            else:
+                                box.receive(f"event-{index}", raw)
+                    with closing(sqlite3.connect(self.path)) as db, db:
+                        sql = f"SELECT * FROM {table} ORDER BY position"
+                        self.assertEqual(len(db.execute(sql).fetchall()), 3)
+                        for index in missing:
+                            self.assertEqual(db.execute(f"DELETE FROM {table} WHERE position=?",
+                                                        (index,)).rowcount, 1)
+                        remaining = db.execute(sql).fetchall()
+                    extra = message(self.fixture["task"], request_id="task-4")
+                    for operation in ("check", "poll", "move", "append"):
+                        with self.subTest(operation=operation), self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                            with self.box(actor) as box:
+                                if operation == "check":
+                                    box.check()
+                                elif operation == "poll":
+                                    if table == "outgoing":
+                                        box.pending()
+                                    else:
+                                        box.unfinished()
+                                elif operation == "move":
+                                    index = 3 if missing == (2,) else 1
+                                    if table == "outgoing":
+                                        box.accept(index, f"event-{index}")
+                                    else:
+                                        box.apply(f"event-{index}")
+                                elif table == "outgoing":
+                                    box.enqueue(extra)
+                                else:
+                                    box.receive("event-4", extra)
+                    with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                        self.assertEqual(db.execute(sql).fetchall(), remaining)
+                    self.assertEqual(self.history(), ([], []))
+
     def test_post_restart_in_both_directions(self):
         for actor in ("BUILDER", "LEAD"):
             inbound = actor == "BUILDER"

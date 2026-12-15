@@ -35,7 +35,9 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 | `incompatible` | The core store is not schema 3, or a command line would exceed 8,192 UTF-16 units. |
 | `unavailable` | The core was busy, timed out or failed. Try the same call again. |
 
-Every call first checks the profile, both files and all retained history.
+Every call first checks the profile, both files and all retained history. Saved events are numbered without gaps in each direction, and the highest number is stored separately. If any saved event is missing, the last one included, every call returns `reconcile` and no number is used again.
+
+**Several processes.** While the core writes a message or receipt, the outbox file stays locked. The holds are checked again under that lock, so a hold saved before the write stops it. Another call waits about 10 seconds for the lock, then returns `unavailable`. Try it again.
 
 **Holds.** An event goes on hold when its evidence contradicts itself. Examples are other bytes for a known event ID, or a second event ID for a known inbound message or receipt. The saved bytes are never replaced. An unfinished reply or receipt also stops while the message it refers to is on hold. Nothing later in the same direction passes either kind of stop: `pending()` ends before it, and direct calls to `accept()`, `materialize()` and `apply()` return `conflict`. New events can still be saved behind it. Work that already finished keeps its local ID. There is no call that releases a hold.
 
@@ -53,6 +55,8 @@ Calling `enqueue()` with changed bytes under a used request key is refused with 
 - **No automatic restore.** A copied or restored outbox file or core store normally returns `reconcile`. Do not work around this. Resuming needs independent and continuous records since the snapshot, a certain clock, intact originals and a snapshot at most 30 days old. This library cannot check those conditions and has no restore call.
 - **Rollback in place.** If both files keep their identity and are rolled back together to a consistent earlier state, the library cannot tell. The same applies if the core loses a post and its request key before the local ID was recorded, and no later history shows the loss. A retry then creates a new local ID.
 - **Altered orphan.** If the core commits a post, its request key is lost and its text also changes before the ID is recorded, a retry does not recognize the old copy.
+- **Same text twice.** Two saved events with identical text are kept apart by their request keys, in any retry order. After an interrupted attempt, an identical local post by the same sender that belongs to no saved event looks like a lost key. Every call then returns `reconcile`. This can also happen when another actor's outbox shares the core store and posts that text first.
+- **Outbox version.** This is outbox format 2. Files from the earlier draft, format 1, have no stored highest number, so a missing event could not be detected. They are refused with `reconcile`. There is no conversion, because it would have to assume that nothing was lost. Keep the old file for investigation and do not replace it with a new one while it holds unfinished work.
 - **Core schema.** The outbox reads the core database directly and read-only to check keys and receipt IDs. All writes use the core's commands. A new core schema needs a review here first.
 - **Not included.** Page validation, position confirmation, the 30-day replay window, retries with delay and notifications belong to later work. Record every event on a page before confirming any of it.
 - **Cost.** Each call rereads all retained history, so long histories make it slower.

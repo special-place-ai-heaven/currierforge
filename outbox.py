@@ -17,7 +17,7 @@ from currierforge import APP_ID, STORE_NAME, render_event
 from relay import RelayError, _identity, _label, _payload, _text, _wire
 
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _CORE_SCHEMA = 3
 _CORE = Path(__file__).resolve().with_name("currierforge.py")
 _CORE_SECONDS = 60
@@ -32,7 +32,8 @@ _SCHEMA = (
         singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
         profile BLOB NOT NULL, store TEXT NOT NULL, store_file TEXT NOT NULL,
         outbox_file TEXT NOT NULL,
-        cursor_sequence INTEGER NOT NULL, cursor_id TEXT
+        cursor_sequence INTEGER NOT NULL, cursor_id TEXT,
+        outgoing_last INTEGER NOT NULL DEFAULT 0, incoming_last INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE outgoing (
         position INTEGER PRIMARY KEY, kind TEXT NOT NULL, identity_key TEXT NOT NULL,
@@ -179,7 +180,8 @@ class Outbox:
             if created:
                 for statement in _SCHEMA:
                     self._db.execute(statement)
-                self._db.execute("INSERT INTO outbox_meta VALUES (1, ?, ?, ?, ?, 0, NULL)",
+                self._db.execute("""INSERT INTO outbox_meta (singleton, profile, store, store_file, outbox_file,
+                                    cursor_sequence) VALUES (1, ?, ?, ?, ?, 0)""",
                                  (self._profile, store, self._core_identity(), outbox_file))
                 self._db.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
             else:
@@ -390,6 +392,10 @@ class Outbox:
             raise OutboxError("reconcile")
         applied = 0
         for table, direction in (("outgoing", "out"), ("incoming", "in")):
+            last = meta[f"{table}_last"]
+            positions = self._db.execute(f"SELECT COUNT(*), MIN(position), MAX(position) FROM {table}").fetchone()
+            if tuple(positions) != ((last, 1, last) if last else (0, None, None)):
+                raise OutboxError("reconcile")
             for item in self._db.execute(f"SELECT * FROM {table} ORDER BY position"):
                 applied += item["applied"]
                 try:
@@ -435,6 +441,17 @@ class Outbox:
                           local_id, parent_id, parent))
         self._db.execute(f"UPDATE {table} SET applied = 1 WHERE event_id = ?", (item["event_id"],))
 
+    def _append(self, table, kind, payload, raw, column, value):
+        """Save one event at the next position and advance that direction's high-water mark."""
+        position = self._meta()[f"{table}_last"] + 1
+        self._db.execute(
+            f"""INSERT INTO {table} (position, kind, identity_key, payload, digest, {column})
+                VALUES (?, ?, ?, ?, ?, ?)""",
+            (position, kind, _key(kind, payload), raw, sha256(raw).hexdigest(), value),
+        )
+        self._db.execute(f"UPDATE outbox_meta SET {table}_last = ?", (position,))
+        return position
+
     def enqueue(self, raw):
         """Save one immutable message before anything else sees it. Return its position."""
         kind, payload = _decode(raw)
@@ -453,10 +470,7 @@ class Outbox:
             if self._parent_held(kind, payload, "out"):
                 raise OutboxError("conflict")
             self._parent(kind, payload, "out")
-            position = self._db.execute(
-                "INSERT INTO outgoing (kind, identity_key, payload, digest) VALUES (?, ?, ?, ?)",
-                (kind, key, raw, sha256(raw).hexdigest()),
-            ).lastrowid
+            position = self._append("outgoing", kind, payload, raw, "source_id", None)
         self._boundary("enqueued")
         return position
 
@@ -523,11 +537,7 @@ class Outbox:
                 if known[0]["held"]:
                     raise OutboxError("conflict")
                 return "replay"
-            self._db.execute(
-                """INSERT INTO incoming (kind, identity_key, payload, digest, event_id)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (kind, key, raw, sha256(raw).hexdigest(), event_id),
-            )
+            self._append("incoming", kind, payload, raw, "event_id", event_id)
         self._boundary("recorded")
         return "recorded"
 
@@ -559,10 +569,20 @@ class Outbox:
                     self._db.execute(f"UPDATE {table} SET attempted_after = ? WHERE event_id = ?",
                                      (self._last(core), event_id))
             self._boundary("attempting")
-            if item["kind"] == "message":
-                local_id = self._post(event_id, payload, expected)
+            message = item["kind"] == "message"
+            with self._transaction():
+                # The outbox stays locked through the core write. The snapshot must close first or it blocks that write.
+                with self._core() as core:
+                    self._verify(core)
+                    self._require_open(table, direction, item["position"])
+                    if self._parent(item["kind"], payload, direction) != (parent_id, parent):
+                        raise OutboxError("reconcile")
+                local_id = self._post(event_id, payload, expected) if message else self._acknowledge(expected)
+            self._boundary("core_committed")
+            if message:
+                self._check_frame(local_id, payload, expected)
             else:
-                local_id = self._receipt(expected)
+                local_id = self._receipt_id(expected)
             with self._transaction(), self._core() as core:
                 self._check_local(core, event_id, local_id, expected)
             self._boundary("checked")
@@ -597,8 +617,23 @@ class Outbox:
             # An unmapped copy without its request key means that the key was lost after an earlier attempt.
             for row in core.execute("SELECT * FROM events WHERE sequence > ? AND operation = 'post' AND sender = ?",
                                     (attempted_after, expected["sender"])):
-                if _matches(row, expected) and self._row("mappings", "local_id", row["message_id"]) is None:
+                if (_matches(row, expected) and self._row("mappings", "local_id", row["message_id"]) is None
+                        and not self._other_intent(core, row)):
                     raise OutboxError("reconcile")
+
+    def _other_intent(self, core, row):
+        """True when this unmapped row is keyed to another saved event with the same local content."""
+        keys = core.execute("SELECT request_id FROM post_requests WHERE sender = ? AND message_id = ?",
+                            (row["sender"], row["message_id"])).fetchall()
+        if len(keys) != 1:
+            return False
+        for table, direction in (("outgoing", "out"), ("incoming", "in")):
+            for other in self._db.execute(
+                    f"SELECT * FROM {table} WHERE kind = 'message' AND applied = 0 AND event_id IS NOT NULL"):
+                if self._request_key(other["event_id"]) == keys[0]["request_id"]:
+                    payload = self._intact(other)
+                    return _matches(row, _local_row("message", payload, self._parent("message", payload, direction)[1]))
+        return False
 
     def _post(self, event_id, payload, expected):
         handle, name = tempfile.mkstemp(prefix="body-", dir=self._home)
@@ -617,17 +652,18 @@ class Outbox:
                 os.unlink(name)
         if _MESSAGE_ID.fullmatch(output) is None:
             raise OutboxError("unavailable")
-        local_id = output.decode("utf-8")[:-1]
-        self._boundary("core_committed")
+        return output.decode("utf-8")[:-1]
+
+    def _check_frame(self, local_id, payload, expected):
         frame = self._run(["fetch", local_id, "--to", payload["to"][0], "--raw"])
         if frame != render_event(dict(expected, message_id=local_id), raw=True).encode("utf-8"):
             raise _Contradiction()
-        return local_id
 
-    def _receipt(self, expected):
+    def _acknowledge(self, expected):
         if self._run([expected["operation"], expected["parent"], "--from", expected["sender"]]) != b"ok\n":
             raise OutboxError("unavailable")
-        self._boundary("core_committed")
+
+    def _receipt_id(self, expected):
         with self._transaction(), self._core() as core:
             rows = _receipts(core, expected)
         if not rows:
@@ -670,11 +706,7 @@ class Outbox:
         expected = _local_row("receipt", payload, parent["local_id"])
         if not _matches(row, expected) or len(_receipts(core, expected)) != 1:
             raise _Contradiction("incoming", "event_id", parent["event_id"])
-        return self._db.execute(
-            """INSERT INTO outgoing (kind, identity_key, payload, digest, source_id)
-               VALUES ('receipt', ?, ?, ?, ?)""",
-            (_key("receipt", payload), raw, sha256(raw).hexdigest(), row["message_id"]),
-        ).lastrowid
+        return self._append("outgoing", "receipt", payload, raw, "source_id", row["message_id"])
 
     def local_id(self, event_id):
         with self._session():
