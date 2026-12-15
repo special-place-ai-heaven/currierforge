@@ -1,8 +1,8 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 12:56 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 14:10 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
-**10 of 29 verified.** R1 was reopened on 15 December after a Linux locking defect was reproduced. Four are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
+**11 of 29 verified.** R1 was reopened on 15 December for a Linux locking defect and verified again the same day after the fix. Three are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
 **Ledger owner: OpenBot Chief of Staff.** This page on the `wiki-ledger` branch is the single shared record. [Revision history](https://github.com/special-place-ai-heaven/currierforge/commits/wiki-ledger/docs/wiki/Ledger.md) · [Current CI runs](https://github.com/special-place-ai-heaven/currierforge/actions)
 
@@ -15,7 +15,6 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required · Build Lead | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
 | K0 | [Draft PR #14](https://github.com/special-place-ai-heaven/currierforge/pull/14) in review · Build Lead. Debian 13.8 container run by LINUS at `8527c4fb`: same account, wrong owner, store, load and second-account refusal pass; a real restart cannot be run there. Open: security read, real Windows reboot. Debian key protection is owner and mode only, accepted for the manual pilot and re-decided before P1 | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial · Build Lead | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
-| R1 | Reopened, [PR #17](https://github.com/special-place-ai-heaven/currierforge/pull/17) in review · Build Lead | C1, RETRY | Verified at `2117c168`, reopened 15 December. On Linux a second open of the relay store in one process drops its locks, so another process can write during an open transaction: reproduced 5 of 5 on `e1adbe7d`, control 0 of 5, Windows not affected. The store file is then damaged, 4 of 4 runs, confirmed independently by PR Reviewer. Debian 13.8 container run by LINUS (kernel 6.12, Python 3.13.5, ext4) at `24211515`: old store code failed 5 of 5 with the same damage, the fix passed 5 of 5, relay, core, identity and installer suites exit 0. Also open for R1: a relay keeps accepting messages into a store file that was replaced while it was open. Fix in [draft PR #17](https://github.com/special-place-ai-heaven/currierforge/pull/17), in review. PARENT, G-B, G-C and PRE-C3 stay verified pending that fix. |
 
 ## Verified scope
 
@@ -26,6 +25,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | EXAMPLE | L0 | Two isolated stores · `4447adf3` |
 | C1 | EXAMPLE | Offline contract and five reviews · `4447adf3`, later [v2 fixtures](https://github.com/special-place-ai-heaven/currierforge/pull/8) |
 | RETRY | C1 | Retry after restart and recovery model · `30461e72` |
+| R1 | C1, RETRY | Local relay queue and confirmation · `2117c168`. Reopened 15 December: on Linux a second open of the relay store in one process dropped its locks and damaged the store. Fixed in [PR #17](https://github.com/special-place-ai-heaven/currierforge/pull/17), merge `901dfe04`: old code fails 90 of 90 trials, the fix passes on Windows, Ubuntu and CI, and in a Debian 13.8 container run by LINUS (old code 5 of 5 damaged, fix 5 of 5 pass). Store tests now run in CI. Open follow-up: a relay keeps accepting messages into a store file that was replaced while it was open. |
 | PARENT | R1 | Save the parent task before reply or completion · `5a95893a` |
 | G-B | R1 | Private relay files from creation · `5a95893a` |
 | G-C | R1 | Relay-controlled time and expiry · `5a95893a` |
