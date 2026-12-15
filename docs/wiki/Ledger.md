@@ -64,12 +64,12 @@ _Written by `tools/ledger/sync.py`. Do not edit between the markers. Each row is
 
 | Record created (UTC) | Branch or tag | Commit | CI status |
 | --- | --- | --- | --- |
-| 2026-12-15T12:15:28Z CI 49537695054 | <code>feat/k0-account-identity</code> | [`2424e6c8cac18d5e3fe32d66a7a2f26fac3b35f7`](https://github.com/special-place-ai-heaven/currierforge/commit/2424e6c8cac18d5e3fe32d66a7a2f26fac3b35f7) | [pending (queued)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49537695054/attempts/1) 2026-12-15T12:15:28Z, association unresolved |
+| 2026-12-15T12:15:28Z CI 49537695054 | <code>feat/k0-account-identity</code> | [`2424e6c8cac18d5e3fe32d66a7a2f26fac3b35f7`](https://github.com/special-place-ai-heaven/currierforge/commit/2424e6c8cac18d5e3fe32d66a7a2f26fac3b35f7) | [pending (running)](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49537695054/attempts/1) 2026-12-15T12:15:32Z, association unresolved |
 | 2026-12-15T12:04:02Z CI 49535683776 | <code>feat/offline-outbox</code> | [`79856e279d78ecafc8b148992a376242133b58ff`](https://github.com/special-place-ai-heaven/currierforge/commit/79856e279d78ecafc8b148992a376242133b58ff) | [success](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535683776/attempts/1) 2026-12-15T12:06:14Z, association unresolved |
 | 2026-12-15T12:03:52Z CI 49535654252 | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | [success](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654252/attempts/1) 2026-12-15T12:06:21Z, association unresolved |
 | 2026-12-15T12:03:52Z [signal](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49535654130) | <code>main</code> | [`e1adbe7d720a5e56aeac8ca5cd460942c40009f4`](https://github.com/special-place-ai-heaven/currierforge/commit/e1adbe7d720a5e56aeac8ca5cd460942c40009f4) | no CI observed for this record, association unresolved |
 
-<!-- ledger-digest sha256:62924129f978d49a54ae53fc5c2c49d451b1f52f710986e25f9f0e7acba11a34 -->
+<!-- ledger-digest sha256:6f38e07ccbd580adf5b5c12f12e0ca1da43ec178b12ea0a172faa3ec02e5033a -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
