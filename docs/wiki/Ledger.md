@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:02 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:05 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -51,6 +51,13 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | M1 | NATIVE | Project isolation and delivery during memory outage |
 | ATTACH | M1 | Existing memory service rehearsal |
 | PROVISION | M1 | New memory service rehearsal |
+
+## Source pushes and automated checks
+
+[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) is awaiting independent review. Automatic updates are not active yet. The proposed table covers pushes that trigger CI. Report pushes without a run manually. Only the ledger owner changes milestone verdicts.
+
+<!-- ledger-sync:start -->
+<!-- ledger-sync:end -->
 
 ## Evidence log
 
