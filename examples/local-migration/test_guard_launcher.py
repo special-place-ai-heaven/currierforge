@@ -231,6 +231,49 @@ class LinuxLauncher(unittest.TestCase):
         finally:
             self.write_state(self.guard_sha)
 
+    def test_every_phase_but_activating_and_switched_closes_the_launcher_and_writes_nothing(self):
+        marker = self.switch / "cutover.write-intent"
+        try:
+            for phase in ("upgrading", "paused", "rolling-back"):
+                with self.subTest(phase=phase):
+                    self.write_state(self.guard_sha)
+                    path = self.switch / "switch-state.json"
+                    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), "phase": phase}),
+                                    encoding="utf-8")
+                    before, intent = rows(self.store), marker.exists()
+                    for argv in (POST, ["read", "--open", "--to", "ALPHA"]):
+                        result = self.launch(*argv)
+                        self.assertEqual(result.returncode, 75, result.stderr.decode()[:200])
+                        self.assertEqual(result.stdout, b"")
+                        self.assertIn(b"maintenance", result.stderr)
+                    self.assertEqual((rows(self.store), marker.exists()), (before, intent))
+        finally:
+            self.write_state(self.guard_sha)
+
+    def test_a_core_pin_moved_in_the_state_moves_the_launcher_with_it_and_keeps_the_guard(self):
+        core = self.switch / "currierforge.py"
+        original = core.read_bytes()
+        try:
+            core.write_bytes(original + b"\n# upgraded core\n")
+            before = rows(self.store)
+            self.refuse_pin(self.launch("read", "--open", "--to", "ALPHA"), before)
+            self.write_state(self.guard_sha)
+            moved = self.launch("read", "--open", "--to", "ALPHA")
+            self.assertEqual(moved.returncode, 0, moved.stderr.decode()[:200])
+            self.assertIn(self.message.encode("ascii"), moved.stdout)
+            self.refuse(self.launch(*POST), before, "no token after the pin moved")
+            self.assertEqual(json.loads((self.switch / "switch-state.json").read_text(encoding="utf-8"))["guard_sha256"],
+                             self.guard_sha)
+        finally:
+            core.write_bytes(original)
+            self.write_state(self.guard_sha)
+
+    def refuse_pin(self, result, before):
+        self.assertEqual(result.returncode, 1, result.stderr.decode()[:200])
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"pin", result.stderr)
+        self.assertEqual(rows(self.store), before)
+
     def test_the_holding_token_still_posts(self):
         plain = self.root / "held-write"
         plain.mkdir(mode=0o700)
