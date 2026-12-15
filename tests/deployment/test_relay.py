@@ -881,6 +881,42 @@ class RelayTests(unittest.TestCase):
         for point in ("begin", "commit"):
             self.assert_lock_kept("confirm", point)
 
+    def test_r1_store_replaced_or_renamed_while_open_takes_no_submit(self):
+        for change in ("replaced", "renamed away"):
+            with self.subTest(change=change):
+                self.path = self.area / f"swap {change}" / "relay.sqlite"
+                self.reopen()
+                self.submit(self.fixture["task"])
+                moved = self.path.with_name("moved away.sqlite")
+                later = wire(dict(self.fixture["task"], request_id=f"after {change}"))
+                try:
+                    if change == "replaced":
+                        other = self.area / f"swap {change} other" / "relay.sqlite"
+                        self.open_relay(other).close()
+                        if os.name != "nt":
+                            os.link(self.path, moved)
+                        os.replace(other, self.path)
+                    else:
+                        os.rename(self.path, moved)
+                except PermissionError:
+                    # Windows does not let anyone replace or rename a store file that the relay holds open.
+                    self.assertEqual(os.name, "nt")
+                    self.assertTrue(self.submit_raw(LEAD, later, now=11))
+                    continue
+                watched = [path for path in (self.path, Path(f"{self.path}-wal"), moved) if path.exists()]
+                before = {path: path.read_bytes() for path in watched}
+                writes = []
+                self.relay._db.set_trace_callback(lambda statement: writes.append(statement) if statement.lstrip()
+                                                  .upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")) else None)
+                try:
+                    with self.assertRaises(self.RelayError) as refused:
+                        self.submit_raw(LEAD, later, now=11)
+                finally:
+                    self.relay._db.set_trace_callback(None)
+                self.assertEqual(refused.exception.code, "reconcile")
+                self.assertEqual(writes, [], "the relay wrote after its store file was swapped")
+                self.assertEqual({path: path.read_bytes() for path in watched}, before)
+
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])
         page = self.pull(BUILDER)
