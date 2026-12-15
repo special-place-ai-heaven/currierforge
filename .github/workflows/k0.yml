@@ -46,10 +46,35 @@ jobs:
           }
           if ((net localgroup Administrators) -match '^k0[ab]$') { throw 'a test account is an administrator' }
 
+          # Start-Process hands the runner's own USERPROFILE and TEMP to the new process. The first sign-in
+          # creates each profile and shows that inherited environment. The profile folder is then read from
+          # the registry, and every later run gets the account's own paths.
+          Set-Content -LiteralPath "$shared\where.py" -Value (
+            'import os, tempfile; print("USERPROFILE", os.environ.get("USERPROFILE"), "temp", tempfile.gettempdir())')
+          $folders = @{}
+          foreach ($name in 'k0a', 'k0b') {
+            Start-Process -FilePath $python -ArgumentList '-B', "$shared\where.py" -Credential $accounts[$name] `
+              -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden -Wait `
+              -RedirectStandardOutput "$shared\where-$name.out" -RedirectStandardError "$shared\where-$name.log"
+            Write-Output "inherited by ${name}: $(Get-Content "$shared\where-$name.out", "$shared\where-$name.log")"
+            $sid = ([System.Security.Principal.NTAccount]"$env:COMPUTERNAME\$name").Translate(
+              [System.Security.Principal.SecurityIdentifier]).Value
+            $folder = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+            if (-not (Test-Path -LiteralPath "$folder\AppData\Local\Temp")) { throw "account $name has no profile at $folder" }
+            Write-Output "profile of ${name}: $folder"
+            $folders[$name] = $folder
+          }
+
           function Invoke-As([string]$Name, [string]$Log, [hashtable]$Environment, [string[]]$Arguments) {
+            $folder = $folders[$Name]
+            $own = @{
+              USERNAME = $Name; USERPROFILE = $folder; HOMEDRIVE = $folder.Substring(0, 2); HOMEPATH = $folder.Substring(2)
+              APPDATA = "$folder\AppData\Roaming"; LOCALAPPDATA = "$folder\AppData\Local"
+              TEMP = "$folder\AppData\Local\Temp"; TMP = "$folder\AppData\Local\Temp"
+            }
             $process = Start-Process -FilePath $python -ArgumentList (@('-B', $tests) + $Arguments) `
               -Credential $accounts[$Name] -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden `
-              -Environment $Environment -Wait -PassThru `
+              -Environment ($own + $Environment) -Wait -PassThru `
               -RedirectStandardOutput "$shared\$Log.out" -RedirectStandardError "$shared\$Log.log"
             Write-Output "--- $Log as $Name, exit code $($process.ExitCode)"
             Get-Content "$shared\$Log.out", "$shared\$Log.log"
@@ -62,9 +87,14 @@ jobs:
 
           Invoke-As k0a same @{} @('-v', 'SameAccount')
           Assert-Ran same
-          Invoke-As k0a provision @{} @('provision', '~/k0-store', "$shared\certificate.pem", "$shared\copy")
-          $store = (Get-Content "$shared\provision.out" -Tail 1).Trim()
-          if (-not $store.StartsWith('C:\Users\')) { throw "the store is not under the account profile: $store" }
+          $store = "$($folders['k0a'])\k0-store"
+          Write-Output "provision target: $store"
+          for ($above = Split-Path $store; $above; $above = Split-Path $above) {
+            $owner = try { (Get-Acl -LiteralPath $above).Owner } catch { "unreadable: $($_.Exception.Message)" }
+            Write-Output "owner of ${above}: $owner"
+          }
+          Invoke-As k0a provision @{} @('provision', $store, "$shared\certificate.pem", "$shared\copy")
+          if ((Get-Content "$shared\provision.out" -Tail 1).Trim() -ne $store) { throw "the identity was not stored at $store" }
 
           # A new sign-in session of the same account. This is not a restart of Windows.
           Invoke-As k0a persisted @{ K0_PERSISTED_STORE = $store; K0_PERSISTED_CERTIFICATE = "$shared\certificate.pem" } `
