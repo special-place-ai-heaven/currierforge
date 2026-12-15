@@ -1,5 +1,6 @@
 """Local CurrierForge installer. Standard library only. One computer, no network."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import uuid
 
 
 COMMANDS = ("plan", "apply", "doctor", "undo")
@@ -33,6 +35,8 @@ HOST_SHARED = {
 _LABEL = re.compile(r"[A-Z][A-Z0-9_-]*\Z")
 _DEVICE = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\Z")
 _ENV = re.compile(r"env:[A-Z_][A-Z0-9_]*\Z")
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+_CHILD_KEEPS = {"LD_LIBRARY_PATH", "PATH", "SYSTEMDRIVE", "SYSTEMROOT", "WINDIR"}
 _TOP = {
     "profile_version", "runtime", "state_dir", "project", "device_role",
     "trust_anchor_ref", "relay", "memory", "secrets",
@@ -70,7 +74,7 @@ def _sha(data):
 def _kind(path):
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return "missing"
     if stat.S_ISLNK(info.st_mode):
         return "symlink"
@@ -204,10 +208,7 @@ def _unc(raw):
 
 
 def _unescape_mount(value):
-    try:
-        return value.encode("utf-8").decode("unicode_escape")
-    except UnicodeError:
-        return value
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
 
 
 def _linux_shared(raw):
@@ -218,8 +219,8 @@ def _linux_shared(raw):
         return True
     path = os.path.abspath(raw)
     best = None
-    for line in table.read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
+    for line in table.read_text(encoding="utf-8", errors="surrogateescape").split("\n"):
+        parts = line.split(" ")
         if len(parts) < 3:
             continue
         mount = _unescape_mount(parts[1])
@@ -264,7 +265,7 @@ def _check_location(command, raw, default):
         _bad_state(command, "default_store")
 
 
-def _check_state(command, profile):
+def _state_path(command, profile):
     raw = profile["state_dir"]
     original = Path(raw)
     if not original.is_absolute():
@@ -283,6 +284,29 @@ def _check_state(command, profile):
     for parent in reversed(original.parents):
         if _kind(parent) == "symlink":
             _bad_state(command, "existing_store")
+    return state
+
+
+@contextlib.contextmanager
+def _exclusive(command, profile):
+    state = _state_path(command, profile)
+    if _kind(state.parent) != "dir":
+        _bad_state(command, "not_absolute")
+    import _state_lock
+    try:
+        release = _state_lock.acquire(state.parent, _norm(os.path.realpath(state)))
+    except TimeoutError:
+        _bad_state(command, "existing_store", "another installer command is using state_dir")
+    except OSError:
+        _bad_state(command, "existing_store", "could not lock state_dir")
+    try:
+        yield
+    finally:
+        release()
+
+
+def _check_state(command, profile):
+    state = _state_path(command, profile)
     kind = _kind(state)
     if kind not in ("missing", "dir"):
         _bad_state(command, "existing_store")
@@ -302,8 +326,10 @@ def _check_state(command, profile):
     if kind == "dir" and manifest is None and _occupied(state):
         _bad_state(command, "existing_store")
     if manifest is not None:
-        if command in ("plan", "apply") and manifest.get("project") != profile["project"]:
+        if command != "doctor" and manifest.get("project") != profile["project"]:
             _bad_state(command, "project_mismatch")
+        if command != "doctor" and not _exact(manifest, profile["project"]):
+            _bad_state(command, "existing_store", "manifest.json is not one this installer writes")
         for rel in _dirs(profile["project"], "previous/" + MANAGED in manifest["files"]):
             if _kind(state / rel) == "symlink":
                 _bad_state(command, "existing_store")
@@ -328,6 +354,18 @@ def _load_manifest(state):
     if not isinstance(files, dict):
         return None
     return parsed
+
+
+def _exact(manifest, project):
+    """True only for a manifest this installer writes for this project."""
+    files = manifest["files"]
+    previous = "previous/" + MANAGED
+    return (
+        manifest.get("project") == project
+        and set(files) in ({MANAGED}, {MANAGED, previous})
+        and all(isinstance(digest, str) and _DIGEST.fullmatch(digest) for digest in files.values())
+        and manifest.get("directories") == _dirs(project, previous in files)
+    )
 
 
 def _occupied(state):
@@ -379,27 +417,32 @@ def _source():
 
 
 def _decide(state, source, manifest):
+    """Return the choice, the path it keeps, and the checked bytes previous/ must hold.
+
+    "finish" completes an upgrade that was killed before its manifest was written.
+    """
     if manifest is None:
-        return "install", None
-    recorded = manifest.get("files", {}).get(MANAGED)
-    data = _read_file(state.joinpath(*MANAGED.split("/")))
-    if not isinstance(recorded, str) or data is None or _sha(data) != recorded:
-        return "keep", MANAGED
+        return "install", None, None
     prev_rel = "previous/" + MANAGED
-    prev_recorded = manifest.get("files", {}).get(prev_rel)
-    if _sha(data) == _sha(source):
-        if isinstance(prev_recorded, str):
-            prev = _read_file(state.joinpath(*prev_rel.split("/")))
-            if prev is None or _sha(prev) != prev_recorded:
-                return "keep", prev_rel
-        return "same", None
-    if isinstance(prev_recorded, str):
-        prev = _read_file(state.joinpath(*prev_rel.split("/")))
-        if prev is None or _sha(prev) != prev_recorded:
-            return "keep", prev_rel
-    elif _kind(state / "previous" / "core" / "currierforge.py") not in ("missing",):
-        return "keep", prev_rel
-    return "upgrade", None
+    recorded = manifest["files"][MANAGED]
+    prev_recorded = manifest["files"].get(prev_rel)
+    data = _read_file(state / MANAGED)
+    prev = _read_file(state / prev_rel)
+    if data is None:
+        return "keep", MANAGED, None
+    if _sha(data) != recorded:
+        if data == source and prev is not None and _sha(prev) == recorded:
+            return "finish", None, prev
+        return "keep", MANAGED, None
+    if prev_recorded is None:
+        intact = data == source or _kind(state / prev_rel) == "missing"
+    else:
+        intact = prev is not None and _sha(prev) == prev_recorded
+    if not intact and prev != data:
+        return "keep", prev_rel, None
+    if data != source:
+        return "upgrade", None, data
+    return ("same", None, None) if intact else ("finish", None, prev)
 
 
 def _acl():
@@ -513,11 +556,7 @@ def _atomic(path, data, sid, made, label):
     if _kind(path.parent) != "dir" or _kind(path) == "symlink":
         _bad_state("", "existing_store")
     fresh = _kind(path) != "file"
-    stage = path.with_name(path.name + ".new")
-    if _kind(stage) == "symlink":
-        _bad_state("", "existing_store")
-    if _kind(stage) == "file":
-        stage.unlink()
+    stage = path.with_name(f"{path.name}.{uuid.uuid4().hex}.new")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
@@ -525,23 +564,23 @@ def _atomic(path, data, sid, made, label):
         flags |= os.O_NOFOLLOW
     fd = os.open(stage, flags, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if written <= 0:
-                raise OSError("incomplete write")
-            view = view[written:]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    try:
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("incomplete write")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
         if os.name == "nt":
             _tighten(stage, sid, directory=False)
         else:
             os.chmod(stage, 0o600)
         os.replace(stage, path)
-    except (OSError, Refuse):
-        if _kind(stage) == "file":
+    except BaseException:
+        with contextlib.suppress(OSError):
             stage.unlink()
         raise
     if fresh:
@@ -564,6 +603,16 @@ def _made_path(state, label):
     if label == "state_dir":
         return state
     return state.joinpath(*label.split("/"))
+
+
+def _restore(replaced, sid):
+    """Put replaced files back, newest first. Stop at a failure so its backup stays."""
+    for path, old, label in reversed(replaced):
+        try:
+            _atomic(path, old, sid, [], label)
+        except (OSError, Refuse):
+            return [label]
+    return []
 
 
 def _unmake(state, made):
@@ -604,9 +653,14 @@ def _remaining(state):
 
 def _apply(profile_path):
     profile = _load_profile("apply", profile_path)
+    with _exclusive("apply", profile):
+        return _install(profile)
+
+
+def _install(profile):
     state, manifest = _check_state("apply", profile)
     source = _source()
-    choice, kept_rel = _decide(state, source, manifest)
+    choice, kept_rel, backup = _decide(state, source, manifest)
     if choice in ("same", "keep"):
         changes = []
         if os.name == "nt":
@@ -627,37 +681,47 @@ def _apply(profile_path):
             "status": "ok",
         }, 0)
     project = profile["project"]
+    sid = _sid()
     made = []
+    replaced = []
+    changes = []
     try:
-        sid = _sid()
         _mkdir(state, sid, made, "state_dir")
-        for rel in _dirs(project, choice == "upgrade"):
+        for rel in _dirs(project, backup is not None):
             _mkdir(state.joinpath(*rel.split("/")), sid, made, rel)
-        managed = state.joinpath(*MANAGED.split("/"))
-        files = {}
-        changes = []
+        files = {MANAGED: _sha(source)}
+        writes = []
+        if backup is not None:
+            files["previous/" + MANAGED] = _sha(backup)
         if choice == "upgrade":
-            current = _read_file(managed)
-            previous = state.joinpath("previous", "core", "currierforge.py")
-            _atomic(previous, current, sid, made, "previous/" + MANAGED)
-            files["previous/" + MANAGED] = _sha(current)
-            changes.append("previous/" + MANAGED)
-        _atomic(managed, source, sid, made, MANAGED)
-        files[MANAGED] = _sha(source)
-        changes.append(MANAGED)
-        payload = _manifest(project, files, choice == "upgrade", state)
+            writes.append(("previous/" + MANAGED, backup))
+        if choice != "finish":
+            writes.append((MANAGED, source))
+        payload = _manifest(project, files, backup is not None, state)
         if not payload["privacy"]["restricted"]:
             _bad_state("apply", "existing_store", "could not verify private access")
-        _atomic(_manifest_file(state), _dump(payload), sid, made, "manifest.json")
-        changes.append("manifest.json")
+        writes.append(("manifest.json", _dump(payload)))
+        for rel, data in writes:
+            path = state / rel
+            old = _read_file(path)
+            if choice == "upgrade" and rel == MANAGED and old != backup:
+                _bad_state("apply", "existing_store", "the managed file changed during apply")
+            _atomic(path, data, sid, made, rel)
+            if old is not None:
+                replaced.append((path, old, rel))
+            changes.append(rel)
     except Exception as exc:
-        stuck = _unmake(state, made)
+        note = "could not restore "
+        stuck = _restore(replaced, sid)
+        if not stuck:
+            note = "could not remove "
+            stuck = _unmake(state, made)
         left = _remaining(state)
         if not stuck and not left:
             raise
         message = exc.message if isinstance(exc, Refuse) else ""
         if stuck:
-            note = "could not remove " + ", ".join(stuck)
+            note += ", ".join(stuck)
             message = message + "; " + note if message else note
         if not message:
             message = "invalid invocation"
@@ -677,11 +741,7 @@ def _apply(profile_path):
 
 
 def _child_env(scratch):
-    env = {}
-    for key, value in os.environ.items():
-        if key.upper() in {"BUS_DIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_STATE_HOME"}:
-            continue
-        env[key] = value
+    env = {key: value for key, value in os.environ.items() if key.upper() in _CHILD_KEEPS}
     home = str(scratch / "home")
     env.update({
         "BUS_DIR": str(scratch / "bus"),
@@ -692,24 +752,33 @@ def _child_env(scratch):
         "TMPDIR": str(scratch),
         "USERPROFILE": home,
         "XDG_STATE_HOME": str(scratch / "xdg"),
-        "PYTHONIOENCODING": "utf-8",
-        "PYTHONUTF8": "1",
     })
     return env
 
 
-def _run(core, args, env):
+def _python(args, cwd, env):
     kwargs = {"creationflags": _CREATE_NO_WINDOW} if os.name == "nt" else {}
     return subprocess.run(
-        [sys.executable, "-B", str(core), *args],
+        [sys.executable, "-I", "-B", "-X", "utf8", *args],
         check=False,
-        cwd=str(core.parent),
+        cwd=str(cwd),
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         **kwargs,
     )
+
+
+def _run(core, args, env):
+    return _python([str(core), *args], core.parent, env)
+
+
+def _starts(cwd, env):
+    try:
+        return _python(["-c", "import sqlite3"], cwd, env).returncode == 0
+    except OSError:
+        return False
 
 
 def _raw_body(text):
@@ -737,6 +806,10 @@ def _round_trip(state, body):
         body_path = scratch / "body.txt"
         body_path.write_bytes(body)
         env = _child_env(scratch)
+        if not _starts(scratch, env):
+            result["error"] = "startup_failed"
+            result["message"] = "the Python process for the round trip did not start"
+            return result
         core = state.joinpath(*MANAGED.split("/"))
         post = [
             "post", "--from", "DOCTOR", "--to", "DOCTOR", "--thread", "doctor",
@@ -747,8 +820,8 @@ def _round_trip(state, body):
         if first.returncode != 0 or not message or "\n" in message:
             return result
         result["posted"] = 1
-        read = _run(core, ["read", "--to", "DOCTOR", "--thread", "doctor"], env)
-        if read.returncode != 0:
+        read = _run(core, ["read", "--to", "DOCTOR", "--thread", "doctor", "--all-hours"], env)
+        if read.returncode != 0 or "### " + message not in read.stdout.decode("utf-8", "replace").splitlines():
             return result
         result["read"] = 1
         fetched = _run(core, ["fetch", message, "--to", "DOCTOR", "--raw"], env)
@@ -793,11 +866,15 @@ def _doctor(profile_path, body_file):
     if manifest is None:
         mismatched.append(MANAGED)
     else:
-        for rel, digest in manifest.get("files", {}).items():
+        for rel in (MANAGED, "previous/" + MANAGED):
+            if rel != MANAGED and rel not in manifest["files"]:
+                continue
             path = _safe(state, rel)
             data = _read_file(path) if path is not None else None
-            if data is None or not isinstance(digest, str) or _sha(data) != digest:
+            if data is None or _sha(data) != manifest["files"].get(rel):
                 mismatched.append(rel)
+        if not mismatched and not _exact(manifest, profile["project"]):
+            mismatched.append("manifest.json")
     manifest_status = "ok" if manifest is not None and not mismatched else "fail"
     if os.name == "nt":
         privacy_ok = manifest_status == "ok" and manifest.get("project") == profile["project"] and all(
@@ -835,8 +912,11 @@ def _doctor(profile_path, body_file):
 
 
 def _extras(state, known, directories):
+    def unreadable(error):
+        _bad_state("undo", "existing_store", "state_dir could not be fully read, so nothing was removed")
+
     found = []
-    for dirpath, dirnames, filenames in os.walk(state, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(state, onerror=unreadable, followlinks=False):
         base = Path(dirpath)
         for name in dirnames[:]:
             rel = (base / name).relative_to(state).as_posix()
@@ -854,6 +934,11 @@ def _extras(state, known, directories):
 
 def _undo(profile_path):
     profile = _load_profile("undo", profile_path)
+    with _exclusive("undo", profile):
+        return _remove(profile)
+
+
+def _remove(profile):
     state, manifest = _check_state("undo", profile)
     if _kind(state) == "missing":
         return _emit({"command": "undo", "kept": [], "removed": [], "status": "ok"}, 0)
@@ -861,8 +946,10 @@ def _undo(profile_path):
         _bad_state("undo", "existing_store")
     removed = []
     kept = []
-    files = manifest.get("files", {})
-    for rel, digest in list(files.items()):
+    files = manifest["files"]
+    directories = manifest["directories"]
+    extras = _extras(state, set(files), directories)
+    for rel, digest in files.items():
         path = _safe(state, rel)
         if path is None:
             raise Refuse("undo", "invalid_invocation", "invalid invocation")
@@ -870,18 +957,15 @@ def _undo(profile_path):
         if data is None and _kind(path) == "missing":
             removed.append(rel)
             continue
-        if data is None or not isinstance(digest, str) or _sha(data) != digest:
+        if data is None or _sha(data) != digest:
             kept.append(rel)
             continue
         path.unlink()
         removed.append(rel)
-    directories = manifest.get("directories", [])
-    if not isinstance(directories, list):
-        directories = []
-    kept.extend(rel for rel in _extras(state, set(files), directories) if rel not in kept)
+    kept.extend(rel for rel in extras if rel not in kept)
     if kept:
         return _emit({"command": "undo", "kept": kept, "removed": removed, "status": "ok"}, 0)
-    for rel in sorted((item for item in directories if isinstance(item, str)), key=len, reverse=True):
+    for rel in sorted(directories, key=len, reverse=True):
         path = _safe(state, rel)
         if path is None or _kind(path) != "dir":
             continue

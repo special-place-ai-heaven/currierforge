@@ -123,6 +123,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import tomllib
@@ -204,42 +205,10 @@ def write_profile(path, fields):
     path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
 
 
-def fs_magic(path):
-    if not sys.platform.startswith("linux"):
-        return None
-    import ctypes
-
-    libc = ctypes.CDLL(None, use_errno=True)
-    fstatfs = libc.fstatfs
-    fstatfs.argtypes = (ctypes.c_int, ctypes.c_void_p)
-    fstatfs.restype = ctypes.c_int
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        info = (ctypes.c_long * 32)()
-        if fstatfs(fd, info) != 0:
-            return None
-        return info[0]
-    finally:
-        os.close(fd)
-
-
 def mount_unescape(value):
-    return value.encode("utf-8").decode("unicode_escape")
+    return (value.replace(r"\040", " ").replace(r"\011", "\t")
+            .replace(r"\012", "\n").replace(r"\134", "\\"))
 
-
-def host_shared_probe():
-    """A missing leaf on a host-shared mount, or None when this process has none."""
-    table = Path("/proc/mounts")
-    if not table.is_file():
-        return None
-    for line in table.read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split()
-        if len(parts) < 3 or parts[2] not in HOST_SHARED:
-            continue
-        target = Path(mount_unescape(parts[1]))
-        if target.is_dir() and fs_magic(target) != 0xEF53:
-            return target / "cf-installer-net-probe"
-    return None
 
 
 def remote_drive():
@@ -283,10 +252,7 @@ def refused_as_network(path):
         parts = line.split()
         if len(parts) < 3:
             continue
-        try:
-            mount = mount_unescape(parts[1])
-        except UnicodeError:
-            mount = parts[1]
+        mount = mount_unescape(parts[1])
         if text == mount or text.startswith(mount.rstrip("/") + os.sep):
             if best is None or len(mount) > len(best[0]):
                 best = (mount, parts[2])
@@ -295,37 +261,14 @@ def refused_as_network(path):
 
 def scratch_root():
     """A new directory on a local filesystem the installer accepts, or None."""
-    if sys.platform.startswith("linux"):
-        parents = []
-        for item in (Path("/var/tmp"), Path("/tmp"), Path(tempfile.gettempdir())):
-            if item not in parents:
-                parents.append(item)
-    elif os.name == "nt":
-        parents = [None]
-        windir = os.environ.get("SystemRoot")
-        if windir:
-            parents.append(Path(windir) / "Temp")
-    else:
-        parents = [None]
-    for parent in parents:
-        if parent is not None:
-            try:
-                parent.mkdir(exist_ok=True)
-            except OSError:
-                continue
-            if refused_as_network(parent):
-                continue
-        try:
-            root = Path(tempfile.mkdtemp(
-                prefix="cf-inst-", dir=None if parent is None else parent
-            ))
-        except OSError:
-            continue
-        if refused_as_network(root):
-            shutil.rmtree(root, ignore_errors=True)
-            continue
-        return root
-    return None
+    parent = Path(tempfile.gettempdir())
+    if refused_as_network(parent):
+        return None
+    try:
+        return Path(tempfile.mkdtemp(prefix="cf-inst-", dir=parent))
+    except OSError:
+        return None
+
 
 
 def fingerprint(root, skip=()):
@@ -688,20 +631,12 @@ class InstallerTests(unittest.TestCase):
 
     def test_state_dir_inside_the_clone_is_refused(self):
         case = self.begin()
-        probe = ROOT / "inside-probe"
-        existed = probe.exists()
-
-        def remove_probe():
-            if existed or not probe.exists():
-                return
-            if probe.is_dir() and not probe.is_symlink():
-                shutil.rmtree(probe)
-            else:
-                probe.unlink()
-
-        self.addCleanup(remove_probe)
-        for state in (ROOT, probe):
-            with self.subTest(kind="root" if state == ROOT else "child"):
+        case.clone = case.root / "clone"
+        shutil.copytree(ROOT / "deploy", case.clone / "deploy")
+        shutil.copy2(CORE, case.clone / "currierforge.py")
+        probe = case.clone / "inside-probe"
+        for state in (case.clone, probe):
+            with self.subTest(kind="root" if state == case.clone else "child"):
                 path = self.profile(case, state)
                 payload, _stdout, _stderr = self.parsed(
                     case, case.run(["apply", "--profile", str(path)])
@@ -719,14 +654,8 @@ class InstallerTests(unittest.TestCase):
             if letter is not None:
                 targets.append(letter + ":\\cf-installer-remote-probe")
         else:
-            probe = host_shared_probe()
-            if probe is None:
-                self.skipTest(
-                    "host-shared filesystem was not detected; "
-                    "a UNC prefix is not a Linux path"
-                )
-            targets.append(probe)
-            self.addCleanup(lambda: shutil.rmtree(probe) if probe.exists() else None)
+            self._synthetic_mount(case, linked=False)
+            return
         for target in targets:
             with self.subTest(kind="unc" if str(target).startswith("\\\\") else "mount"):
                 path = self.profile(case, target)
@@ -735,8 +664,6 @@ class InstallerTests(unittest.TestCase):
                 )
                 self.assertEqual(payload["error"], "bad_state_dir")
                 self.assertEqual(payload["reason"], "network_path")
-        if os.name != "nt" and targets:
-            self.assertFalse(Path(targets[0]).exists())
 
     def test_state_dir_default_store_is_refused(self):
         case = self.begin()
@@ -809,6 +736,25 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(target.read_bytes(), payload_bytes)
                     self.assertEqual(target.stat().st_mtime_ns, stamp)
                     self.assertEqual({item.name for item in state.iterdir()}, {name})
+
+    def test_manifestless_state_with_only_an_empty_core_is_untouched(self):
+        for command in ("plan", "apply"):
+            with self.subTest(command=command):
+                case = self.begin()
+                state = case.root / "state"
+                core = state / "core"
+                core.mkdir(parents=True)
+                before = core.stat()
+                path = self.profile(case, state)
+                body, _stdout, _stderr = self.parsed(
+                    case, case.run([command, "--profile", str(path)])
+                )
+                self.assertEqual(body["error"], "bad_state_dir")
+                self.assertEqual(body["reason"], "existing_store")
+                self.assertEqual(list(state.iterdir()), [core])
+                self.assertEqual(list(core.iterdir()), [])
+                self.assertTrue(os.path.samestat(before, core.stat()))
+                self.assertEqual(core.stat().st_mtime_ns, before.st_mtime_ns)
 
     def test_apply_creates_a_private_tree_inside_state_dir(self):
         case = self.begin()
@@ -1081,6 +1027,231 @@ class InstallerTests(unittest.TestCase):
         if checked.get("status") != "ok":
             self.expect_ok(checked)
         self.assert_closed(stdout + stderr, state, forbidden)
+
+    def _invoke(self, module, case, profile, command):
+        args = [command, "--profile", str(profile)]
+        if command == "doctor":
+            args.append("--local")
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, case.env(), clear=True), \
+                mock.patch.object(sys, "path", [str(ROOT / "deploy"), *sys.path]), \
+                contextlib.redirect_stdout(output):
+            code = module.main(args)
+        return code, json.loads(output.getvalue())
+
+    def _installed(self):
+        case = self.begin()
+        state = case.root / "state"
+        profile = self.profile(case, state)
+        module = self._load_setup()
+        code, result = self._invoke(module, case, profile, "apply")
+        self.assertEqual(code, 0, result)
+        return module, case, profile, state
+
+    def _upgrade(self):
+        module, case, profile, state = self._installed()
+        project = state / "projects/DEMO/store/data"
+        project.write_bytes(b"project")
+        original = (state / MANAGED).read_bytes()
+        updated = original + b"\n# next version\n"
+        module._source = lambda: updated
+        return module, case, profile, state, original, updated
+
+    def _check_upgrade(self, state, original, updated):
+        self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
+        self.assertEqual((state / MANAGED).read_bytes(), updated)
+        backup = "previous/" + MANAGED
+        self.assertTrue((state / backup).is_file())
+        self.assertEqual((state / backup).read_bytes(), original)
+        manifest = json.loads((state / "manifest.json").read_bytes())
+        self.assertEqual(manifest["files"], {
+            MANAGED: hashlib.sha256(updated).hexdigest(),
+            backup: hashlib.sha256(original).hexdigest(),
+        })
+
+    def test_upgrade_preserves_existing_stage_siblings(self):
+        module, case, profile, state, original, updated = self._upgrade()
+        siblings = [state / (rel + ".new") for rel in (MANAGED, "previous/" + MANAGED, "manifest.json")]
+        for path in siblings:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"unmanaged")
+        code, result = self._invoke(module, case, profile, "apply")
+        self.assertEqual(code, 0, result)
+        for path in siblings:
+            with self.subTest(path=path.name, directory=path.parent.relative_to(state)):
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_bytes(), b"unmanaged")
+        self._check_upgrade(state, original, updated)
+
+    def test_failed_stage_io_leaves_no_fresh_install(self):
+        for operation in ("write", "fsync"):
+            with self.subTest(operation=operation):
+                case = self.begin()
+                state = case.root / "state"
+                profile = self.profile(case, state)
+                module = self._load_setup()
+                with mock.patch.object(os, operation, side_effect=OSError("disk full")) as failure:
+                    code, _ = self._invoke(module, case, profile, "apply")
+                self.assertTrue(failure.called)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(state.exists(), self._names(state))
+
+    def test_upgrade_retries_each_publication_boundary(self):
+        class Interrupted(BaseException):
+            pass
+
+        for rel in ("previous/" + MANAGED, MANAGED, "manifest.json"):
+            for interrupted in (False, True):
+                with self.subTest(destination=rel, interrupted=interrupted):
+                    module, case, profile, state, original, updated = self._upgrade()
+                    replace = os.replace
+                    hit = []
+
+                    def publish(src, dst, *args, **kwargs):
+                        if Path(dst) == state / rel and not hit:
+                            hit.append(rel)
+                            if interrupted:
+                                replace(src, dst, *args, **kwargs)
+                                raise Interrupted
+                            raise OSError("publication failed")
+                        return replace(src, dst, *args, **kwargs)
+
+                    with mock.patch.object(os, "replace", publish):
+                        if interrupted:
+                            with self.assertRaises(Interrupted):
+                                self._invoke(module, case, profile, "apply")
+                        else:
+                            code, _ = self._invoke(module, case, profile, "apply")
+                            self.assertNotEqual(code, 0)
+                    self.assertEqual(hit, [rel])
+                    self.assertEqual((state / "projects/DEMO/store/data").read_bytes(), b"project")
+                    code, result = self._invoke(self._with_source(updated), case, profile, "apply")
+                    self.assertEqual(code, 0, result)
+                    self._check_upgrade(state, original, updated)
+
+    def _with_source(self, data):
+        module = self._load_setup()
+        module._source = lambda: data
+        return module
+
+    def test_competing_applies_keep_the_original_backup(self):
+        module, case, profile, state, original, updated = self._upgrade()
+        clone = case.root / "competitor"
+        shutil.copytree(ROOT / "deploy", clone / "deploy")
+        (clone / "currierforge.py").write_bytes(updated)
+        decide = module._decide
+        attempts = []
+
+        def compete(*args, **kwargs):
+            decision = decide(*args, **kwargs)
+            if not attempts:
+                attempts.append(True)
+                # A blocking lock may keep the other process waiting until we return.
+                try:
+                    other = case.run(["apply", "--profile", str(profile)], clone=clone, timeout=5)
+                except subprocess.TimeoutExpired:
+                    return decision
+                self.parsed(case, other)
+            return decision
+
+        module._decide = compete
+        code, result = self._invoke(module, case, profile, "apply")
+        self.assertTrue(attempts)
+        self.assertEqual(code, 0, result)
+        self._check_upgrade(state, original, updated)
+
+    def test_invalid_manifest_prevents_execution_and_deletion(self):
+        for change in ("empty", "extra", "directories", "extra_directory", "project", "hash"):
+            for command in ("doctor", "undo"):
+                with self.subTest(change=change, command=command):
+                    module, case, profile, state = self._installed()
+                    note = state / "notes"
+                    note.write_bytes(b"unmanaged")
+                    path = state / "manifest.json"
+                    data = json.loads(path.read_bytes())
+                    if change == "empty":
+                        data["files"] = {}
+                    elif change == "extra":
+                        data["files"]["notes"] = hashlib.sha256(note.read_bytes()).hexdigest()
+                    elif change == "directories":
+                        data["directories"] = []
+                    elif change == "extra_directory":
+                        (state / "personal").mkdir()
+                        data["directories"].append("personal")
+                    elif change == "project":
+                        data["project"] = "OTHER"
+                    else:
+                        data["files"][MANAGED] = "z" * 64
+                    path.write_text(json.dumps(data), encoding="utf-8")
+                    before = fingerprint(state)
+                    with mock.patch.object(module, "_round_trip", return_value={"status": "ok"}) as trip:
+                        code, result = self._invoke(module, case, profile, command)
+                    trip.assert_not_called()
+                    self.assertEqual(fingerprint(state), before)
+                    if change == "extra_directory":
+                        self.assertTrue((state / "personal").is_dir())
+                    self.assertNotEqual(code, 0, result)
+
+    def test_incomplete_inventory_retains_manifest(self):
+        module, case, profile, state = self._installed()
+        note = state / "notes"
+        note.write_bytes(b"unmanaged")
+        manifest = (state / "manifest.json").read_bytes()
+        scan = os.scandir
+        hit = []
+
+        def unreadable(path):
+            if path == state or path == str(state):
+                hit.append(True)
+                raise PermissionError("inventory unavailable")
+            return scan(path)
+
+        with mock.patch.object(os, "scandir", unreadable):
+            code, result = self._invoke(module, case, profile, "undo")
+        self.assertTrue(hit)
+        self.assertEqual(note.read_bytes(), b"unmanaged")
+        self.assertTrue((state / "manifest.json").is_file())
+        self.assertEqual((state / "manifest.json").read_bytes(), manifest)
+        self.assertNotEqual(code, 0, result)
+
+    def test_doctor_requires_exact_read_header_across_hours(self):
+        module, case, profile, state = self._installed()
+        run = module._run
+        for response in ("empty", "wrong", "exact"):
+            with self.subTest(response=response):
+                reads = []
+
+                def child(core, args, env):
+                    if args[0] == "read":
+                        reads.append(args)
+                        if response == "empty":
+                            return subprocess.CompletedProcess(args, 0, b"")
+                    proc = run(core, args, env)
+                    if args[0] == "read" and response == "wrong":
+                        header, sep, rest = proc.stdout.partition(b"\n")
+                        proc.stdout = header + b"-other" + sep + rest
+                    return proc
+
+                with mock.patch.object(module, "_run", child):
+                    code, result = self._invoke(module, case, profile, "doctor")
+                trip = result["checks"]["round_trip"]
+                self.assertEqual(trip["posted"], 1)
+                self.assertEqual(trip["read"], int(response == "exact"))
+                self.assertEqual(code, 0 if response == "exact" else 1)
+                self.assertEqual(len(reads), 1)
+                self.assertIn("--all-hours", reads[0])
+
+    def test_doctor_child_ignores_parent_python_home(self):
+        _module, case, profile, _state = self._installed()
+        proc = subprocess.run(
+            [sys.executable, "-E", "-B", str(ROOT / "deploy/setup.py"),
+             "doctor", "--local", "--profile", str(profile)],
+            cwd=case.root, env=case.env({"PYTHONHOME": str(case.home)}),
+            capture_output=True, timeout=60, creationflags=HIDDEN,
+        )
+        result, _, _ = self.parsed(case, proc)
+        self.expect_ok(result)
+        self.assertEqual(result["checks"]["round_trip"]["status"], "ok")
 
     def _load_setup(self):
         path = ROOT / "deploy" / "setup.py"
@@ -1380,13 +1551,39 @@ class InstallerTests(unittest.TestCase):
             local.mkdir()
             self._refuse_ancestors(case, case.root / "ordinary", local, "existing_store")
 
+    def _synthetic_mount(self, case, linked):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux mount table only")
+        mount = case.root / "ž shared\t\\disk"
+        mount.mkdir()
+        sentinel = mount / "keep"
+        sentinel.write_bytes(b"untouched")
+        target = mount
+        if linked:
+            target = case.root / "link"
+            target.symlink_to(mount, target_is_directory=True)
+        table = case.root / "mounts"
+        escaped = str(mount).replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011")
+        table.write_text(f"root / ext4 rw 0 0\nhost {escaped} 9p rw 0 0\n", encoding="utf-8")
+        read = Path.read_text
+
+        def synthetic(path, *args, **kwargs):
+            return read(table if path == Path("/proc/mounts") else path, *args, **kwargs)
+
+        module = self._load_setup()
+        with mock.patch.object(Path, "read_text", synthetic):
+            self.assertTrue(refused_as_network(mount))
+            for command in ("plan", "apply", "doctor", "undo"):
+                with self.subTest(command=command):
+                    profile = self.profile(case, target / command)
+                    code, payload = self._invoke(module, case, profile, command)
+                    self.assertEqual(sentinel.read_bytes(), b"untouched")
+                    self.assertFalse((mount / command).exists())
+                    self.assertEqual(code, 2)
+                    self.assertEqual(payload.get("reason"), "network_path")
+
     def test_ancestor_link_to_shared_scratch_is_refused(self):
-        case = self.begin()
-        scratch = Path(tempfile.gettempdir())
-        if not refused_as_network(scratch):
-            self.skipTest("no host-shared temporary directory")
-        with tempfile.TemporaryDirectory(dir=scratch) as shared:
-            self._refuse_ancestors(case, case.root / "shared", Path(shared), "network_path")
+        self._synthetic_mount(self.begin(), linked=True)
 
     def _expect_same_project(self, case, state, profile, project):
         before = fingerprint(state)
