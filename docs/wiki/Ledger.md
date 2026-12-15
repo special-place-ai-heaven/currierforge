@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:14 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:19 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -60,6 +60,8 @@ GROVE and other teams contribute evidence and proposed corrections through their
 <!-- ledger-sync:end -->
 
 ## Evidence log
+
+- **2026-12-15 · 11:18 UTC · Ledger automation revision rejected.** [Candidate 3c4418b8](https://github.com/special-place-ai-heaven/currierforge/commit/3c4418b890ec27765335a1d693b2fc50bda9ac07) passed 21 tests each on Windows and Ubuntu WSL and five GitHub checks. PR Reviewer confirmed accidental edit detection but reproduced false attribution of a successful run to a different push. Keep each event separate unless a shared identifier proves the link. The writer remains inactive.
 
 - **2026-12-15 · 11:10 UTC · D1 independent review passed.** PR Reviewer accepted `b6e230c6` and closed all three findings. On both Windows and Ubuntu WSL, 27 focused tests and four additional checks passed, including concurrent acknowledgment and restart. Native Debian and forced process termination remain untested. This verdict covers the offline library only.
 
