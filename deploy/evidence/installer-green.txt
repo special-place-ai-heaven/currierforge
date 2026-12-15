@@ -1,7 +1,7 @@
-Candidate 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7
-Tree b48171c072a24cc35ae2ce70fc2987175165ee04
-Parent b5e32137e28e107588607b1ccdeecb6e15405f60
-Local only, not pushed. Not a ship verdict. A skip is not a pass.
+Candidate 945d3cd912b98aa09ad6fd9b8d40315320c8ddc3
+Tree c105e69c324d3dd0d8fe9d6ce53460e045905ef8
+Parents back to b5e32137e28e107588607b1ccdeecb6e15405f60: 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7, 66cdecf6505c17693aca7a0aa9090ee41d35ee0d, 8eb878831fd429a1de145e806754ff6a1d2f587d, then this commit.
+Local checkout is that commit and is clean. Not a ship verdict. A skip is not a pass.
 
 Green is a git archive of that commit, with no object database.
 tests.deployment.test_offline also ran on a git checkout of the same commit, because its digest tests differ with and without git. Both ways passed.
@@ -10,49 +10,45 @@ HOME, LOCALAPPDATA and XDG_STATE_HOME were redirected for every run.
 The real default store was compared by name, size and time, and was not opened. It was not created or changed. That was true for every suite below.
 
 Test file tests/deployment/test_installer.py
-SHA-256 168b9f0712e531578fda9e0098e383fa2555465d0e346e2fd4f0d9cf3fa75011
-44115 bytes, LF, 0 CR.
+SHA-256 8b9b11faa62ba15f546c431c12bd1871f9820745833fbae92f6dab649d1ea872
+56475 bytes, LF, 0 CR.
 SymForge does not index this checkout. The check used the git archive and the git checkout.
 
-Windows archive, exit 0 unless noted:
-- test_currierforge ran 47, pass 38, fail 0, error 0, skip 9
-- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0
-- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1
-- tests.deployment.test_installer ran 23, pass 23, fail 0, error 0, skip 0
-- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0
-- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1
-- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0
-- discover examples/debian-adapter ran 36, pass 0, fail 0, error 0, skip 36
-- discover examples/local-migration ran 33, pass 1, fail 0, error 0, skip 32
+Windows archive, exit 0:
+- test_currierforge ran 47, pass 38, fail 0, error 0, skip 9, exit 0
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
+- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1, exit 0
+- tests.deployment.test_installer ran 27, pass 26, fail 0, error 0, skip 1, exit 0
+- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0, exit 0
+- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1, exit 0
+- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0, exit 0
+- discover examples/debian-adapter ran 36, pass 0, fail 0, error 0, skip 36, exit 0
+- discover examples/local-migration ran 33, pass 2, fail 0, error 0, skip 31, exit 0
 - scenario A0, A1 and V2 exit 0, status pass
 
-Windows git checkout:
+Windows git checkout, HEAD 945d3cd912b98aa09ad6fd9b8d40315320c8ddc3:
 - tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
 
-Ubuntu 24.04 archive, exit 0 unless noted:
-- test_currierforge ran 47, pass 43, fail 0, error 0, skip 4
-- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0
-- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1
-- tests.deployment.test_installer ran 23, pass 22, fail 0, error 0, skip 1
-- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0
-- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1
-- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0
-- discover examples/debian-adapter ran 36, pass 36, fail 0, error 0, skip 0
-- discover examples/local-migration ran 46, pass 38, fail 0, error 0, skip 8
+Ubuntu 24.04 archive, exit 0:
+- test_currierforge ran 47, pass 43, fail 0, error 0, skip 4, exit 0
+- tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
+- tests.deployment.test_relay ran 30, pass 29, fail 0, error 0, skip 1, exit 0
+- tests.deployment.test_installer ran 27, pass 25, fail 0, error 0, skip 2, exit 0
+- tools/identity/test_claim.py ran 21, pass 21, fail 0, error 0, skip 0, exit 0
+- tools/wake-waiter/test_wait.py ran 52, pass 51, fail 0, error 0, skip 1, exit 0
+- discover tools/wake ran 12, pass 12, fail 0, error 0, skip 0, exit 0
+- discover examples/debian-adapter ran 36, pass 36, fail 0, error 0, skip 0, exit 0
+- discover examples/local-migration ran 46, pass 38, fail 0, error 0, skip 8, exit 0
 - scenario A0, A1 and V2 exit 0, status pass
 
-Ubuntu 24.04 git checkout, HEAD 6db6003ccf5a35ab4aa83d2bc52ace1c214820b7:
+Ubuntu 24.04 git checkout, HEAD 945d3cd912b98aa09ad6fd9b8d40315320c8ddc3:
 - tests.deployment.test_offline ran 105, pass 105, fail 0, error 0, skip 0, exit 0
 
-Windows SID test, separate from the 23, and also inside them:
-test_windows_write_grant_by_sid_fails_doctor_privacy ran 1, pass 1, fail 0, error 0, skip 0, exit 0.
-After apply, write was granted by SID on three separate installs: *S-1-1-0, *S-1-5-11, *S-1-5-32-545.
-doctor --local exited 1 with checks.privacy.status fail. The real store was unchanged.
-
-Ubuntu SID test, separate, and the one skip inside the 23:
-ran 1, pass 0, fail 0, error 0, skip 1, exit 0.
-Reason: Windows access lists. A skip is not a pass.
-A non-English Windows was not run, so the language case is argued from the code, not tested.
+Windows installer suite includes the SID privacy method. It passed: after apply, write was granted by SID on three separate installs, *S-1-1-0, *S-1-5-11 and *S-1-5-32-545, and doctor --local exited 1 with checks.privacy.status fail.
+Ubuntu skipped that method. Reason: Windows access lists. A skip is not a pass.
+A non-English Windows was not run.
+foreign_owner skipped on both. Reason: another owner cannot be created without root or an administrator prompt. It was not faked. An elevated run was not done on this machine.
+On Windows, discover examples/local-migration also records LinuxLauncher setUpClass. That record is not one of the 33 methods.
 
 Skips, Windows:
 - test_closed_stdout_rejects_post_before_creating_store: requires closing POSIX stdout before exec
@@ -65,44 +61,44 @@ Skips, Windows:
 - test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
 - test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
 - test_c1_database_and_wal_sidecars_are_private_under_permissive_umask: POSIX file modes
+- test_foreign_owner_is_refused_and_not_written: another owner cannot be created without root or an administrator prompt
 - test_without_process_handles_the_owner_is_still_watched: the fallback reads /proc
-- examples/debian-adapter, all 36: the Debian adapter requires Linux
-- test_bad_pid_suffixes_are_neither_probed_nor_deleted
-- test_contended_import_does_not_unlink_lock
-- test_corrected_source_can_retry_at_the_same_paths
-- test_counted_frame_cannot_borrow_terminator_from_later_record_or_file
-- test_counted_frames_preserve_body_and_combined_byte_cursor
-- test_duplicate_dispute_cannot_excuse_missing_retained_task
-- test_failed_dispute_write_cleans_own_partial_and_retry_works
-- test_fresh_window_follows_utc_hours_across_spring_forward
-- test_import_never_removes_unowned_dead_pid_stage
-- test_import_reconcile_and_explicit_public_reader
-- test_incomplete_records_are_rejected_at_each_physical_boundary
-- test_invalid_byte_cursor_never_confirms_skipped_work
-- test_legitimate_receipt_frames_still_deduplicate
-- test_literal_message_marker_in_legacy_body_is_preserved
-- test_malformed_body_counts_and_wrong_boundaries_are_rejected
-- test_migrated_cursor_with_no_visible_anchor_preserves_older_work
-- test_mixed_input_preserves_receipts_metadata_and_combined_cursor
-- test_named_answer_links_to_direct_question_and_retry_does_not_wake_again
-- test_named_answer_links_to_task_and_retry_does_not_wake_again
-- test_named_answer_rejects_bad_link_and_wrong_audience
-- test_normal_read_preserves_a_task_posted_at_utc_rollover
-- test_normal_reads_escape_controls_and_raw_recovery_requires_redirect
-- test_plain_quoted_headings_do_not_hide_genuine_reconcile_differences
-- test_reader_failure_preserves_cursor_and_does_not_report_idle
-- test_reconcile_rejects_a_changed_initial_position_without_writing
-- test_reconcile_validates_target_even_when_no_recipients
-- test_rejected_receipt_frame_does_not_claim_valid_task_id
-- test_repeated_id_cursor_respects_the_actual_occurrence
-- test_repeated_id_past_eof_is_refused_without_publishing
-- test_retained_audience_controls_ledger_completion_for_all_actual_recipients
-- test_retained_copy_controls_status_before_and_after_reconciliation
-- test_saved_id_cursor_stops_at_the_retained_frame
-- test_torn_uncounted_body_cannot_absorb_reordered_task
-- test_unavailable_and_empty_sources_are_rejected
-- test_unreadable_input_is_rejected
-- test_valid_byte_cursor_counts_whole_frames_across_archive_and_current
+- test_bad_pid_suffixes_are_neither_probed_nor_deleted: the Debian adapter requires Linux
+- test_contended_import_does_not_unlink_lock: the Debian adapter requires Linux
+- test_corrected_source_can_retry_at_the_same_paths: the Debian adapter requires Linux
+- test_counted_frame_cannot_borrow_terminator_from_later_record_or_file: the Debian adapter requires Linux
+- test_counted_frames_preserve_body_and_combined_byte_cursor: the Debian adapter requires Linux
+- test_duplicate_dispute_cannot_excuse_missing_retained_task: the Debian adapter requires Linux
+- test_failed_dispute_write_cleans_own_partial_and_retry_works: the Debian adapter requires Linux
+- test_fresh_window_follows_utc_hours_across_spring_forward: the Debian adapter requires Linux
+- test_import_never_removes_unowned_dead_pid_stage: the Debian adapter requires Linux
+- test_import_reconcile_and_explicit_public_reader: the Debian adapter requires Linux
+- test_incomplete_records_are_rejected_at_each_physical_boundary: the Debian adapter requires Linux
+- test_invalid_byte_cursor_never_confirms_skipped_work: the Debian adapter requires Linux
+- test_legitimate_receipt_frames_still_deduplicate: the Debian adapter requires Linux
+- test_literal_message_marker_in_legacy_body_is_preserved: the Debian adapter requires Linux
+- test_malformed_body_counts_and_wrong_boundaries_are_rejected: the Debian adapter requires Linux
+- test_migrated_cursor_with_no_visible_anchor_preserves_older_work: the Debian adapter requires Linux
+- test_mixed_input_preserves_receipts_metadata_and_combined_cursor: the Debian adapter requires Linux
+- test_named_answer_links_to_direct_question_and_retry_does_not_wake_again: the Debian adapter requires Linux
+- test_named_answer_links_to_task_and_retry_does_not_wake_again: the Debian adapter requires Linux
+- test_named_answer_rejects_bad_link_and_wrong_audience: the Debian adapter requires Linux
+- test_normal_read_preserves_a_task_posted_at_utc_rollover: the Debian adapter requires Linux
+- test_normal_reads_escape_controls_and_raw_recovery_requires_redirect: the Debian adapter requires Linux
+- test_plain_quoted_headings_do_not_hide_genuine_reconcile_differences: the Debian adapter requires Linux
+- test_reader_failure_preserves_cursor_and_does_not_report_idle: the Debian adapter requires Linux
+- test_reconcile_rejects_a_changed_initial_position_without_writing: the Debian adapter requires Linux
+- test_reconcile_validates_target_even_when_no_recipients: the Debian adapter requires Linux
+- test_rejected_receipt_frame_does_not_claim_valid_task_id: the Debian adapter requires Linux
+- test_repeated_id_cursor_respects_the_actual_occurrence: the Debian adapter requires Linux
+- test_repeated_id_past_eof_is_refused_without_publishing: the Debian adapter requires Linux
+- test_retained_audience_controls_ledger_completion_for_all_actual_recipients: the Debian adapter requires Linux
+- test_retained_copy_controls_status_before_and_after_reconciliation: the Debian adapter requires Linux
+- test_saved_id_cursor_stops_at_the_retained_frame: the Debian adapter requires Linux
+- test_torn_uncounted_body_cannot_absorb_reordered_task: the Debian adapter requires Linux
+- test_unavailable_and_empty_sources_are_rejected: the Debian adapter requires Linux
+- test_unreadable_input_is_rejected: the Debian adapter requires Linux
+- test_valid_byte_cursor_counts_whole_frames_across_archive_and_current: the Debian adapter requires Linux
 - LinuxLauncher setUpClass: the launcher is a Linux script; Windows uses the callers
 - test_a_command_without_maintenance_state_does_not_copy_the_guard: migration fixtures require Linux and Bash
 - test_a_guard_whose_hash_differs_from_the_review_is_refused: migration fixtures require Linux and Bash
@@ -142,6 +138,7 @@ Skips, Ubuntu 24.04:
 - test_windows_write_lock_excludes_wsl_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
 - test_wsl_write_lock_excludes_windows_post_on_shared_ntfs: requires the opt-in mixed-runtime NTFS probe
 - test_windows_store_and_live_sidecars_inherit_an_owner_only_directory: Windows access rules
+- test_foreign_owner_is_refused_and_not_written: another owner cannot be created without root or an administrator prompt
 - test_windows_write_grant_by_sid_fails_doctor_privacy: Windows access lists
 - test_owner_that_refuses_access_is_unwatched_not_gone: Linux opens a handle on any process, so access is never refused
 - test_cmd_forwards_a_linux_token_path_unchanged: the callers are Windows shims
@@ -153,6 +150,6 @@ Skips, Ubuntu 24.04:
 - test_operator_pause_drains_actual_writer_and_resume_restores_original_callers: set CURRIERFORGE_TEST_LEGACY_DIR to an offline legacy helper fixture
 - test_native_wrappers_preserve_body_and_store_routing: wrappers require native Windows Python
 
-Covered: installer plan, apply, doctor and undo on temp directories; the Windows SID privacy failure; the existing suites on the archive; offline digests on both an archive and a checkout.
+Covered: installer plan, apply, doctor and undo on temp directories, including removal of only the paths a refused apply created; the appeared-file case now lists that path in left; the Windows SID privacy failure; the existing suites on the archive; offline digests on both an archive and a checkout.
 
-Not covered: a non-English Windows was not run. A full disk, a directory owned by someone else, and a remote drive were not simulated. Native Debian was not run. No mutual TLS, pairing, console, memory gateway, relay, sync, background service, or network. No numeric free-space quota. tmpfs is not a network path. The tests launch setup.py hidden and cannot see whether setup.py hides its own children. A remote block device that still looks like local NTFS or ext4 is not detected. The Linux host-shared probe runs only when /proc/mounts shows 9p, drvfs, cifs, nfs, nfs4, smb3, virtiofs, fuse.sshfs, or fuse.drvfs, and the magic is not 0xEF53. Not a ship verdict.
+Not covered: a non-English Windows was not run. An elevated run was not done on this machine. A directory owned by someone else was not created here, so foreign_owner stayed skipped. A full disk and a remote drive were not simulated. Native Debian was not run. No mutual TLS, pairing, console, memory gateway, relay, sync, background service, or network. No numeric free-space quota. tmpfs is not a network path. A remote block device that still looks like local NTFS or ext4 is not detected. Not a ship verdict.

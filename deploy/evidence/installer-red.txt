@@ -16,3 +16,11 @@ The 22 failures are the same missing-behaviour text.
 The real default store was unchanged and was not opened.
 
 On this base the SID test does not reach a privacy check. On Windows it fails because the installer is missing. On Ubuntu it skips. The SID result on the candidate is in installer-green.txt.
+
+Second part. CI before candidate 945d3cd912b98aa09ad6fd9b8d40315320c8ddc3.
+
+On 66cdecf6, Linux CI failed because the installer test required the scratch filesystem to be ext4. The hosted Linux runner was not ext4.
+
+On 8eb87883, that precondition was gone and Linux CI passed. Windows CI failed a first apply with error=bad_state_dir reason=existing_store. The hosted runner is an elevated administrator, so a directory it creates is owned by the Administrators group and the installer refused its own directory.
+
+Before the left field, on the work tree of 8eb87883, test_refused_apply_keeps_file_that_appeared_and_reports_it failed on Windows and on Ubuntu. The planted file remained, the directories that the run created were gone, left was absent, and the message was: patched step refused; could not remove state_dir. foreign_owner skipped on both: another owner cannot be created without root or an administrator prompt.
