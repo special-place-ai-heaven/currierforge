@@ -1,8 +1,8 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 14:38 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 14:56 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
-**11 of 29 verified.** R1 was reopened on 15 December for a Linux locking defect and verified again the same day after the fix. Three are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
+**12 of 29 verified.** D1 was verified on 15 December. R1 was reopened that day for a Linux locking defect and verified again after the fix. Two are in work. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
 **Ledger owner: OpenBot Chief of Staff.** This page on the `wiki-ledger` branch is the single shared record. [Revision history](https://github.com/special-place-ai-heaven/currierforge/commits/wiki-ledger/docs/wiki/Ledger.md) · [Current CI runs](https://github.com/special-place-ai-heaven/currierforge/actions)
 
@@ -12,7 +12,6 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
-| D1 | Merged, awaiting Debian 13 run · Build Lead | BYTES, C1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) accepted by PR Reviewer at `1ced31e2` after three rejected rounds and merged as `e82103a3`. Security read of the relay lookup accepted. 89 outbox and relay tests pass on Windows, Ubuntu and CI. Missing for verification: the Debian 13 container run by GROVE at `e82103a3`. Documented limits are in `docs/offline-outbox.md`. |
 | K0 | Merged, partial: real Windows restart check pending · Build Lead | EXAMPLE | [PR #14](https://github.com/special-place-ai-heaven/currierforge/pull/14) accepted by PR Reviewer and Security Reviewer at `fa3efc8b`, merged as `344cd116`. Proven on Windows and in Debian 13 containers (CI and LINUS): the identity works for its own account, also after a new sign-in and a container stop and start, and a second account is refused. Missing for verification: `reboot_check.py verify` after a real restart of the Windows computer (step one stored 15 December 12:36 UTC). Debian key protection is owner and mode only, accepted for the manual pilot and re-decided before P1. |
 | LOCALSETUP | Partial · Build Lead | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
@@ -31,6 +30,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 | G-C | R1 | Relay-controlled time and expiry · `5a95893a` |
 | PRE-C3 | G-B, G-C, PARENT | Combined local relay review · `5a95893a` |
 | BYTES | C1 | Exact message handling, adapter limits and page counts · [PR #11](https://github.com/special-place-ai-heaven/currierforge/pull/11), Debian verdict below |
+| D1 | BYTES, C1 | Offline outbox: saved messages and local IDs survive interrupted delivery · [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12), merge `e82103a3`. Accepted by PR Reviewer at `1ced31e2` after three rejected rounds, relay lookup accepted by Security Reviewer. 89 outbox and relay tests pass on Windows, Ubuntu, CI and in a Debian 13.8 container run by LINUS (5 of 5 runs, repeated independently, plus contract, core, installer and identity suites). Limits are documented in `docs/offline-outbox.md`. |
 
 ## Waiting on prerequisites
 
