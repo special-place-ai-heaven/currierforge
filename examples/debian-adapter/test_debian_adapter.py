@@ -69,6 +69,7 @@ class DebianAdapterTests(unittest.TestCase):
         env = {
             "PATH": os.defpath,
             "HOME": str(self.root),
+            "TMPDIR": str(self.root),
             "LANG": "C.UTF-8",
             "TZ": tz,
             "BUS_DIR": str(store or self.store),
@@ -117,6 +118,50 @@ class DebianAdapterTests(unittest.TestCase):
         return self.bus("post", "--type", "ANSWER", "--from", sender, "--to", recipient,
                         "--wake", wake or recipient, "--re", original, "--request-id", "qareply",
                         "--body", "Synthetic answer")
+
+    def test_post_counts_utf8_after_file_normalization_and_preserves_inline(self):
+        self.store.mkdir()
+        path = self.root / "body.txt"
+        post = ["post", "--from", SOURCE, "--to", "@ALL", "--wake", "none", "--type", "TASK"]
+        adapter = ["/bin/bash", ADAPTER / "bus.sh", *post]
+        for size in (2999, 3000, 3001):
+            with self.subTest(size=size):
+                text = "é" * (size // 2) + "x" * (size % 2)
+                self.assertEqual(len(text.encode("utf-8")), size)
+                path.write_bytes(text.encode("utf-8"))
+                for option, value in (("--body", text), ("--body-file", path)):
+                    proc = self.launch([*adapter, option, value], core=CORE)
+                    if size > 3000:
+                        self.result(proc, 2)
+                        self.assertIn(b"3001 > 3000 bytes", proc.stderr)
+                    else:
+                        mid = self.message_id(self.result(proc))
+                        self.assertEqual(self.stored_posts()[mid], text)
+        self.assertEqual(len(self.stored_posts()), 4)
+
+        # The file exceeds the cap on disk, but its normalized body fits exactly.
+        original = "é" * 1499 + "\r\nx\n\n"
+        normalized = "é" * 1499 + "\nx"
+        path.write_bytes(original.encode("utf-8"))
+        mid = self.message_id(self.result(self.launch([*adapter, "--body-file", path], core=CORE)))
+        self.assertEqual(self.stored_posts()[mid], normalized)
+        self.result(self.launch([*adapter, "--body", original], core=CORE), 2)
+        path.write_bytes(("é" * 1499 + "\r\nxy\n\n").encode("utf-8"))
+        too_big = self.launch([*adapter, "--body-file", path], core=CORE)
+        self.result(too_big, 2)
+        self.assertIn(b"3001 > 3000 bytes", too_big.stderr)
+        self.assertEqual(len(self.stored_posts()), 5)
+        inline = "é\r\nx\ry\n\n"
+        mid = self.message_id(self.result(self.launch([*adapter, "--body", inline], core=CORE)))
+        self.assertEqual(self.stored_posts()[mid], inline)
+        path.write_bytes(inline.encode("utf-8"))
+        mid = self.message_id(self.result(self.launch([*adapter, "--body-file", path], core=CORE)))
+        self.assertEqual(self.stored_posts()[mid], "é\nx\ny")
+        path.write_bytes(original.encode("utf-8"))
+        core = [sys.executable, "-IB", CORE, "post", "--from", SOURCE, "--to", READER,
+                "--type", "TASK", "--thread", "bytes", "--body-file", path]
+        mid = self.message_id(self.result(self.launch(core)))
+        self.assertEqual(self.stored_posts()[mid].encode("utf-8"), path.read_bytes())
 
     def test_import_never_removes_unowned_dead_pid_stage(self):
         pid = os.fork()

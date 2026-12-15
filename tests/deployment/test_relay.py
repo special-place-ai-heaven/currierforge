@@ -960,6 +960,28 @@ class RelayTests(unittest.TestCase):
                            PAGE_BYTES)
         self.assertLessEqual(len(page_wire(second["scope"], 3, second["entries"])), PAGE_BYTES)
 
+    def test_c2_invalid_envelopes_and_explicit_empty_limits_leave_stream_unchanged(self):
+        task = self.fixture["task"]
+        event = self.submit(task)
+        for label, payload in (
+            ("version", dict(task, request_id="unsupported", v=2)),
+            ("oversize", sized_envelope(dict(task, request_id="oversize"), ENVELOPE_BYTES + 1)),
+        ):
+            with self.subTest(case=label):
+                self.reject("invalid", lambda: self.submit_raw(LEAD, wire(payload), now=10))
+        # pull() treats None as omission. Pass explicit values before any cursor is issued.
+        for limit in (None, ""):
+            with self.subTest(limit=limit):
+                self.reject("invalid", lambda: self.pull_raw(BUILDER, limit=limit))
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM local_applications").fetchone(), (0,))
+            self.assertEqual(db.execute(
+                "SELECT issued_through, applied_through, confirmed_through FROM streams "
+                "WHERE project = ? AND device = ?", BUILDER[:2],
+            ).fetchone(), (0, 0, 0))
+        page = self.pull(BUILDER)
+        self.assertEqual([entry["event_id"] for entry in page["entries"]], [event])
+
     def test_c2_count_limits_and_issued_continuation_do_not_confirm(self):
         ids = [self.submit(dict(self.fixture["task"], request_id=f"count-{index}"))
                for index in range(201)]
