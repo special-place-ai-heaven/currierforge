@@ -77,6 +77,28 @@ The integer ceiling preserves exact positions in clients that use binary64 numbe
 
 Pass body bytes to the core through a private file with `--body-file`. Keep them out of the command line. Use dedicated local temporary directories, an explicit disposable store and a child environment limited to the required OS and temporary-directory settings. Never inherit a live bus path or credentials. The maximum-size example checks a real keyed post and raw fetch from a path containing spaces.
 
+### Body bytes through local tools
+
+The portable body is the exact content of the original UTF-8 file. Local tools do not all keep it.
+
+| Input | Body that is stored |
+| --- | --- |
+| Core `--body-file` | The file's bytes unchanged, including a leading byte-order mark, CRLF, lone CR and every final LF. An empty file or invalid UTF-8 is refused. |
+| Core `--body` | The text as the shell passed it. The shell can change quoting and newlines first, so this is no evidence of a file's bytes. |
+| Debian adapter `--body-file` | CRLF and lone CR become LF, then every trailing LF is removed. A file of newlines alone becomes empty and is refused. |
+| Debian adapter `--body` | The text as the shell passed it, without that conversion. |
+
+**Two separate size limits.** The adapter accepts at most 3,000 UTF-8 bytes for a TASK, QUESTION or ANSWER, counted after its conversion. Its 6,000-byte limit for REVIEW is local only, because REVIEW is not a version 1 type. The portable limit is 1,048,576 bytes for the whole canonical envelope, including metadata and base64. Meeting one limit does not show that the other is met.
+
+**Keep the bytes or refuse the transfer.** These rules apply to a future client. This contract provides no transport.
+
+1. Before any inbox insertion or change of position, check that the local route keeps every byte and accepts the full size. The adapter does not. If no suitable route exists, refuse the transfer and leave the inbox, queue and confirmation position unchanged.
+2. Write the decoded `body_b64` bytes to a private file and post it with the core's `--body-file`.
+3. Run `fetch ID --to LABEL --raw` and capture the output as bytes. Compare the complete framed output, with the unchanged decoded body between the `---` line and the final `===` line. One LF after the body, before the closing `===` line, is framing. It is separate from any trailing LFs in the original. Do not split on separators, because a body can contain them.
+4. On any difference, do not record the mapping or confirm the item. Hold it at the last safe position.
+
+Never repair newlines, add or remove a final LF, or resend adjusted text. Changed bytes are a different body and conflict under the same request key.
+
 ### Trusted inputs and local compatibility
 
 **Version 1 is limited to the owner’s private virtual server (VPS) and trusted operators.** Require mutual TLS (mTLS) in transit, encrypted relay storage and encrypted backups. The relay and its trusted operator can read message content. Version 1 excludes end-to-end encryption (E2EE). These are design requirements. The offline checks neither implement nor verify those protections.
@@ -155,9 +177,11 @@ Use an absolute local path in an owner-controlled directory. The relay opens a W
 | Limit | Inclusive rule | Why this boundary |
 | --- | --- | --- |
 | One envelope | 1,048,576 bytes including metadata and base64 | Bounds a single item while leaving room for substantial text. A larger body needs a separate design. |
-| Requested page count | Default 50, integer 1 through 200 | Matches the existing local inbox count range. JSON strings, fractions and booleans are invalid even when they resemble integers. |
+| Requested page count | Default 50, integer 1 through 200 | Matches the existing local inbox count range. JSON strings, fractions and booleans are invalid even when they resemble integers. The default applies only when the count is omitted. Explicit null and empty values are invalid. |
 | One page | 4,194,304 bytes including all framing | Caps the encoded batch independently of the count. The local CLI pages metadata only. This proposed ceiling applies to full fixture envelopes. |
 | Duplicate recognition | While any delivery is pending, then through 2,592,000 seconds after the last delivery confirmation | Covers a 30-day replay window without expiring work during disconnection. Retaining retired identities requires additional storage. |
+
+**Null in the count vectors.** In the version 1 fixture, the `boundaries.counts` pair `[null,50]` is only a marker that tells the test harness to omit the count. It does not make null a valid count in a request.
 
 **Measure the encoded bytes.** For a body of *n* bytes, base64 takes `4 × ceil(n / 3)` bytes. The sample TASK with an empty base64 field has 170 bytes of metadata and JSON framing. With those fields unchanged, at most 786,303 source bytes fit. The empty field is for arithmetic only. Vary a legal metadata field by one ASCII byte to hit an exact ceiling and the first rejected byte, since base64 grows in steps of four.
 
@@ -239,7 +263,7 @@ V2 is still offline. It proves nothing about network delivery or authentication.
 
 ## Decisions before implementation
 
-- **Local transport.** The 1 MiB wire ceiling is independent of OS command-line limits. The Debian adapter also caps TASK, QUESTION and ANSWER bodies at 3,000 bytes and normalizes body files. Use the core's byte-preserving file input and raw fetch for the entire fixture range. Keep remote-sized composition and retrieval out of the adapter until its compatibility is resolved. Before exchange, verify the wire version, core schema, local adapter capabilities and sync-state version. Refuse incompatible peers before consuming work. Local-only use must remain available.
+- **Local transport.** The 1 MiB wire ceiling is independent of OS command-line limits. The Debian adapter also caps TASK, QUESTION and ANSWER bodies at 3,000 bytes and normalizes body files, as [Body bytes through local tools](#body-bytes-through-local-tools) describes. Use the core's byte-preserving file input and raw fetch for the entire fixture range. Keep remote-sized composition and retrieval out of the adapter until its compatibility is resolved. Before exchange, verify the wire version, core schema, local adapter capabilities and sync-state version. Refuse incompatible peers before consuming work. Local-only use must remain available.
 - **Device and cursor checks.** Define how certificates map to authorized actors and how to verify cursor integrity before accepting traffic. Fixture registration and base64 encoding cannot perform these jobs. The decided mapping is one device certificate, one key per paired seat, and a registration per seat that lists its actor labels. A cursor is then scoped to the project, seat and server generation. The exact certificate fields and the cursor integrity check are still open.
 - **Handover envelope.** A handover between computers is an ordinary task whose body carries the repository identifier, branch, pushed commit and an uncommitted flag. It needs no new wire field or operation. The version 2 vectors fix that body's encoding. No client reads it until the review accepts the fixture.
 - **Recovery.** Define the durable storage, backup coverage and capacity for retired keys. If restoring a snapshot would lose later confirmations or retired identities, keep replay paused until the missing state is reconciled. A rollback must not move the final confirmation forward or reopen an expired retry window.

@@ -217,6 +217,41 @@ class ContractTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         self.contract.decode_envelope(raw)
 
+    def core(self, root, *args, expected=0):
+        argv = [sys.executable, "-IB", str(ROOT / "currierforge.py"), *args]
+        self.contract.check_argv(argv)
+        result = subprocess.run(
+            argv, cwd=root, env=dict(child_env(root, root / "test store"),
+                                     HOME=str(root), USERPROFILE=str(root)),
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result
+
+    def test_core_inline_and_file_share_exact_request_identity(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            path = root / "original body.txt"
+            for index, suffix in enumerate(("", "\n", "\n\n")):
+                body = "café / cafe\u0301 / 🧪\r\nsecond" + suffix
+                path.write_bytes(body.encode("utf-8"))
+                for first_file in (False, True):
+                    with self.subTest(final_lfs=index, first_file=first_file):
+                        post = ("post", "--from=LEAD", "--to=BUILDER", "--type=TASK",
+                                "--thread=bytes", f"--request-id=bytes-{index}-{int(first_file)}")
+                        inline = ("--body", body)
+                        file = ("--body-file", str(path))
+                        first, retry = (file, inline) if first_file else (inline, file)
+                        mid = self.core(root, *post, *first).stdout
+                        self.assertRegex(mid, rb"^MSG-[^\s]+\n$")
+                        self.assertEqual(self.core(root, *post, *retry).stdout, mid)
+                        conflict = self.core(root, *post, "--body", body + "\n", expected=1)
+                        self.assertIn(b"request ID conflicts", conflict.stderr)
+                        raw = self.core(root, "fetch", mid.strip().decode("ascii"),
+                                        "--to=BUILDER", "--raw").stdout
+                        self.assertEqual(raw.partition(b"\n---\n")[2], body.encode("utf-8") + b"\n===\n")
+
     def test_exact_maximum_envelope_roundtrips_via_core_in_paths_with_spaces(self):
         task = self.sized_task(ENVELOPE_MAX, "max-envelope-independent")
         raw = wire(task)
@@ -228,24 +263,13 @@ class ContractTests(unittest.TestCase):
             body_file = root / "exact body.txt"
             body_file.write_bytes(body)
 
-            def core(*args):
-                argv = [sys.executable, "-IB", str(ROOT / "currierforge.py"), *args]
-                self.contract.check_argv(argv)
-                result = subprocess.run(
-                    argv, cwd=ROOT, env=child_env(root, root / "test store"),
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=20,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return result.stdout
-
             post = ("post", "--from=LEAD", "--to=BUILDER", "--type=TASK",
                     f'--thread={task["thread"]}', f'--request-id={task["request_id"]}',
                     "--body-file", str(body_file))
-            first = core(*post)
+            first = self.core(root, *post).stdout
             self.assertRegex(first, rb"^MSG-[^\s]+\n$")
-            self.assertEqual(core(*post), first)
-            fetched = core("fetch", first.strip().decode("ascii"), "--to=BUILDER", "--raw")
+            self.assertEqual(self.core(root, *post).stdout, first)
+            fetched = self.core(root, "fetch", first.strip().decode("ascii"), "--to=BUILDER", "--raw").stdout
             self.assertIn(f'THREAD: {task["thread"]}\n'.encode("utf-8"), fetched)
             self.assertEqual(fetched.partition(b"\n---\n")[2], body + b"\n===\n")
 
@@ -325,12 +349,15 @@ class ContractTests(unittest.TestCase):
             with self.subTest(limit=limit):
                 self.assertEqual(self.contract.page_limit(limit), limit)
                 self.assertEqual(self.contract.page_prefix(events, limit=limit), events[:limit])
-        for bad in (0, 201, True, 1.0, "50", None):
+        raw = wire(frame(events[:1]))
+        for bad in (0, 201, True, 1.0, "50", None, ""):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     self.contract.page_limit(bad)
                 with self.assertRaises(ValueError):
                     self.contract.page_prefix(events, limit=bad)
+                with self.assertRaises(ValueError):
+                    self.contract.decode_page(raw, scope=RIGHT_SCOPE, after=0, limit=bad)
 
     def test_page_limit_includes_framing_and_stops_before_first_excluded_event(self):
         # The last entry crosses a digit boundary for both its position and cursor.
