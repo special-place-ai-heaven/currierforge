@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:24 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:26 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -54,12 +54,14 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Source pushes and automated checks
 
-[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) needs corrections. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts. Full coverage remains open because [skipped push workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs) can leave no automatic signal.
+[Draft #13](https://github.com/special-place-ai-heaven/currierforge/pull/13) is under fresh review. Automatic updates remain off. Report pushes and completed checks manually until verification. Only the ledger owner changes milestone verdicts. Full coverage remains open because [skipped push workflows](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs) can leave no automatic signal.
 
 <!-- ledger-sync:start -->
 <!-- ledger-sync:end -->
 
 ## Evidence log
+
+- **2026-12-15 · 11:25 UTC · Ledger automation resubmitted.** [Candidate ae81d436](https://github.com/special-place-ai-heaven/currierforge/commit/ae81d4369ac19a05bfdae350f890b44c76f8e994) keeps signals, repository events and CI runs separate. Only a CI run carries its result. The focused suite passed 25 of 25 on each of Windows and Ubuntu WSL. Five GitHub checks passed. The writer has not run live. The proposed limit is 200 records, and full push coverage remains open.
 
 - **2026-12-15 · 11:24 UTC · D1 review reopened.** All five checks passed on `b6e230c6`, but [additional review comments](https://github.com/special-place-ai-heaven/currierforge/pull/12#pullrequestreview-6349922073) raise questions about a surviving writer after process termination and a hold after reading the pending queue. Independent assessment is pending. No merge.
 
