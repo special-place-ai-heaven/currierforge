@@ -329,6 +329,12 @@ def main(argv=None, **options):
             time.sleep(0.05)
     return _fixture_main(argv, **options)
 '''
+SMALL_FILES_RUNNER = (
+    "import resource, runpy, sys\n"
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]), resource.RLIM_INFINITY))\n"
+    "sys.argv = sys.argv[2:]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+)
 UPGRADE_RUNNER = """
 import json
 import os
@@ -2073,6 +2079,83 @@ class LocalSwitchCases(unittest.TestCase):
                 self.assert_before()
                 self.success(self.upgrade())
                 self.assert_upgraded()
+
+    def test_rollback_from_a_damaged_backup_refuses_and_changes_nothing(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                for name in ("bus.sh", "currierforge.py"):
+                    damaged = self.backup() / name
+                    keep, mode = damaged.read_bytes(), stat.S_IMODE(damaged.stat().st_mode)
+                    damaged.write_bytes(keep[:-40] + b"x" * 40)
+                    try:
+                        self.assertNotEqual(damaged.read_bytes(), keep)
+                        self.assert_unchanged_by(self.rollback)
+                    finally:
+                        damaged.write_bytes(keep)
+                        damaged.chmod(mode)
+                self.success(self.rollback())
+
+    def test_an_installed_file_edited_after_the_upgrade_stops_rollback_and_a_repeat(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                for edited in (self.legacy_root / "BUS-PROTOCOL.md", self.legacy_root / "bus.sh"):
+                    keep, mode = edited.read_bytes(), stat.S_IMODE(edited.stat().st_mode)
+                    edited.write_bytes(keep + b"\n# edited by someone\n")
+                    try:
+                        for run in (self.rollback, self.upgrade):
+                            result = self.assert_unchanged_by(run)
+                            self.assertIn(edited.name.encode(), result.stderr, "the refusal must name the file")
+                    finally:
+                        edited.write_bytes(keep)
+                        edited.chmod(mode)
+                self.success(self.rollback())
+
+    def test_a_new_core_with_another_store_format_is_refused(self):
+        self.prepare_switched(LAYOUTS[0])
+        self.stage()
+        data = self.new_core.read_bytes()
+        self.assertEqual(data.count(b"\nSCHEMA_VERSION = 3\n"), 1)
+        other = self.root / "store-format-4" / "currierforge.py"
+        other.parent.mkdir()
+        other.write_bytes(data.replace(b"\nSCHEMA_VERSION = 3\n", b"\nSCHEMA_VERSION = 4\n"))
+        args = self.core_args(core=other, core_pin=digest(other.read_bytes()))
+        self.assert_unchanged_by(lambda: self.switch_command("upgrade-stage", *args, "--out", self.root / "staged-4"))
+        self.assertFalse((self.root / "staged-4").exists())
+        self.assert_unchanged_by(lambda: self.upgrade(core=other, core_pin=digest(other.read_bytes())))
+
+    def test_a_failure_in_the_middle_keeps_the_bus_closed_and_rollback_restores_every_byte(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                before, modes = self.pinned_bytes(), self.pinned_modes()
+                largest = self.root / "largest-core" / "currierforge.py"
+                largest.parent.mkdir()
+                largest.write_bytes(self.new_core.read_bytes() + b"#" * (max(map(len, before.values())) + 4096) + b"\n")
+                core = {"core": largest, "core_pin": digest(largest.read_bytes())}
+                self.stage(**core)
+                limit = len(largest.read_bytes()) - 1
+                result = self.invoke((
+                    sys.executable, "-I", "-B", "-c", SMALL_FILES_RUNNER, str(limit), SWITCH, "upgrade",
+                    "--legacy-root", self.legacy_root, "--root", self.switch_root, *self.core_args(**core),
+                    "--review", self.new_review, "--review-sha256", self.new_review_pin, *self.copy_args(),
+                ))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                stopped = self.pinned_bytes()
+                self.assertEqual(stopped["bus.sh"] != before["bus.sh"], layout == "constant",
+                                 ("the fault must hit after the launcher", result.stderr[-300:]))
+                self.assertEqual(stopped["currierforge.py"], before["currierforge.py"], "the core must still be old")
+                self.assertEqual(json.loads(stopped["switch-state.json"])["phase"], "upgrading")
+                self.assertIn(b"CLOSED FOR EVERYBODY", result.stderr)
+                self.assertIn(b"upgrade-rollback", result.stderr)
+                self.assert_closed()
+                self.success(self.rollback())
+                self.assertEqual((self.pinned_bytes(), self.pinned_modes()), (before, modes))
 
     def test_a_second_upgrade_changes_nothing(self):
         for layout in LAYOUTS:

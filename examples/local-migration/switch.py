@@ -55,6 +55,7 @@ PROTOCOL_RULE = b"""\
     a pipe hides the exit code.
 """
 UPGRADE_WAIT = 15
+BUS_CLOSED = ". THE BUS IS CLOSED FOR EVERYBODY. Repeat upgrade, or run upgrade-rollback, to open it."
 
 
 def json_bytes(data):
@@ -774,10 +775,11 @@ def verify_upgrade_store(args, files):
     verify_database(args.root, split_state(files[STATE])[0].get("database_sha256"), activated=True)
 
 
-def require_known(current, *known):
+def require_known(paths, current, *known):
     marks = fingerprints(current)
-    if any(marks[name] not in {item.get(name) for item in known} for name in marks):
-        raise MigrationError("an installed file is neither the old nor the new version")
+    wrong = [str(paths[name]) for name in marks if marks[name] not in {item.get(name) for item in known}]
+    if wrong:
+        raise MigrationError("an installed file is neither the old nor the new version: " + ", ".join(wrong))
 
 
 def gate_state(old):
@@ -851,7 +853,7 @@ def upgrade(args):
     new = reviewed_target(args, old)
     old_marks, new_marks = fingerprints(old), fingerprints(new)
     gate_mark = {**new_marks, STATE: sha256(json_bytes(gate_state(old)))}
-    require_known(current, old_marks, new_marks, gate_mark)
+    require_known(paths, current, old_marks, new_marks, gate_mark)
     copy_now = check_protocol_copy(args, old_marks, new_marks)
     result = {
         "protocol_copy": copy_now and {"path": str(args.protocol_copy), "now": copy_now, "after": new_marks[PROTOCOL]},
@@ -882,7 +884,7 @@ def upgrade_rollback(args):
     old_marks = fingerprints(old)
     targets = [json.loads(checked_bytes(path)) for path in args.backup.glob("target-*.json")]
     gate_mark = {**old_marks, STATE: sha256(json_bytes(gate_state(old)))}
-    require_known(read_files(paths), old_marks, gate_mark, *targets)
+    require_known(paths, read_files(paths), old_marks, gate_mark, *targets)
     copy_now = check_protocol_copy(args, old_marks, *targets)
     wait_direct_core(args)
     verify_upgrade_store(args, old)
@@ -942,6 +944,32 @@ def cli(argv):
     return parser.parse_args(argv)
 
 
+def closed_note(args):
+    """Tell the operator when an unfinished upgrade keeps the bus closed."""
+    try:
+        closed = args.command in UPGRADES and json.loads(checked_bytes(args.root / STATE)).get("phase") == "upgrading"
+    except (AttributeError, MigrationError, OSError, ValueError):
+        closed = False
+    return BUS_CLOSED if closed else ""
+
+
+def lock_holders(args):
+    """Name the processes that hold the lock. Their arguments can contain message text, so they stay out."""
+    if args.command not in UPGRADES:
+        return ""
+    found = []
+    try:
+        info = (args.root / "cutover.lock").stat()
+        wanted = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        for line in Path("/proc/locks").read_text().splitlines():
+            fields = line.split()
+            if fields[1] == "FLOCK" and fields[5] == wanted:
+                found.append(f"{fields[4]} ({Path('/proc', fields[4], 'comm').read_text().strip()})")
+    except OSError:
+        pass
+    return f"; held by process {', '.join(found)}" if found else ""
+
+
 def main(argv=None):
     args = cli(argv)
     try:
@@ -957,13 +985,17 @@ def main(argv=None):
         with gate.open("rb") as lock:
             result = run_upgrade(args, lock) if args.command in UPGRADES else run_cutover(args, lock)
     except BlockingIOError:
-        print("switch: active launcher or maintenance call; retry after it exits", file=sys.stderr)
+        print("switch: active launcher or maintenance call; retry after it exits"
+              f"{lock_holders(args)}{closed_note(args)}", file=sys.stderr)
         return 1
     except MigrationError as error:
-        print(f"switch: {error}", file=sys.stderr)
+        print(f"switch: {error}{closed_note(args)}", file=sys.stderr)
         return 1
-    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
-        print("switch: local inputs unavailable or stage interrupted; inspect the durable phase", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        reason = "local inputs unavailable or stage interrupted; inspect the durable phase"
+        if args.command in UPGRADES:
+            reason = f"stopped by an error: {getattr(error, 'strerror', None) or type(error).__name__}"
+        print(f"switch: {reason}{closed_note(args)}", file=sys.stderr)
         return 1
     print(json_bytes(result).decode().rstrip(), flush=True)
     return 0
