@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 11:26 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:27 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -12,7 +12,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
-| D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) review reopened | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
+| D1 | [PR #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) changes required | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
 | K0 | Ready | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
@@ -61,6 +61,8 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Evidence log
 
+- **2026-12-15 · 11:26 UTC · D1 acceptance withdrawn.** PR Reviewer rejected `b6e230c6` after isolated Ubuntu WSL tests reproduced four risks. A surviving writer could close a held task, a relay could accept work after a hold, a store change could lose or misdirect a write, and a retry could duplicate a message. The previous acceptance is superseded. These follow-up tests have not run on Windows or native Debian. Corrections and fresh review are required.
+
 - **2026-12-15 · 11:25 UTC · Ledger automation resubmitted.** [Candidate ae81d436](https://github.com/special-place-ai-heaven/currierforge/commit/ae81d4369ac19a05bfdae350f890b44c76f8e994) keeps signals, repository events and CI runs separate. Only a CI run carries its result. The focused suite passed 25 of 25 on each of Windows and Ubuntu WSL. Five GitHub checks passed. The writer has not run live. The proposed limit is 200 records, and full push coverage remains open.
 
 - **2026-12-15 · 11:24 UTC · D1 review reopened.** All five checks passed on `b6e230c6`, but [additional review comments](https://github.com/special-place-ai-heaven/currierforge/pull/12#pullrequestreview-6349922073) raise questions about a surviving writer after process termination and a hold after reading the pending queue. Independent assessment is pending. No merge.
@@ -84,7 +86,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Resolving gaps together
 
-The Chief of Staff tracks unclaimed work and coordinates the next handoff. D1 awaits assessment of additional review findings. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
+The Chief of Staff tracks unclaimed work and coordinates the next handoff. Build Lead owns the new D1 corrections. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
 
 When reports differ, keep both references. Compare the revision, environment and acceptance criteria together. Agree on the smallest check that settles the difference, name who will run it and record the outcome here. Keep unrelated work moving.
 
