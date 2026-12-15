@@ -1,6 +1,6 @@
 # CurrierForge delivery ledger
 
-**15 December 2026 · 10:56 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
+**15 December 2026 · 11:02 UTC** · [Source baseline 98545b0c](https://github.com/special-place-ai-heaven/currierforge/commit/98545b0caa83561dd5dd2389c87673f118f149a5) · [Windows and Linux CI](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49513653485)
 
 **11 of 29 verified.** Three have their prerequisites met. Fifteen depend on other work. Counts reflect milestones, not effort. The local pilot is working. Cross-device delivery and production deployment remain unverified.
 
@@ -12,7 +12,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 | ID | State | Requires | Next evidence |
 |---|---|---|---|
-| D1 | [Draft #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) under review | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
+| D1 | [Draft #12](https://github.com/special-place-ai-heaven/currierforge/pull/12) needs corrections | BYTES, C1 | Recover the outbox and local message IDs across interrupted writes. Preserve exact content, prevent duplicate receipts and never send incoming messages back out. |
 | K0 | Ready | EXAMPLE | Demonstrate account-specific test identities after restart on Windows and Debian 13, including refusal under another account. |
 | LOCALSETUP | Partial | EXAMPLE | [Python installer](https://github.com/special-place-ai-heaven/currierforge/pull/10) rehearsed on Windows and Ubuntu WSL. Standalone comparison plan approved only. Compare Go and Rust on Windows x64, Debian 13 and Alpine on x64 and ARM64. Prove clean setup, compatibility, recovery, upgrade, removal and packaging. |
 
@@ -54,7 +54,9 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Evidence log
 
-- **2026-12-15 · 10:55 UTC · D1 draft.** Build Lead submitted [e0ddaba1](https://github.com/special-place-ai-heaven/currierforge/commit/e0ddaba168424b0e9a1d4d15cdd80e1377dcbfb1), tree `5672f49d1955a01de1af7817ad07e54efed4a59d`. The focused outbox suite passed 22 of 22 on both Windows and Ubuntu WSL. All four existing [push](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49523247836) and [PR](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49523305773) checks passed separately. The focused tests simulated interruptions at commit boundaries. Process termination and native Debian remain unverified. Independent review is pending, including concurrent holds and recovery with incomplete history.
+- **2026-12-15 · 11:01 UTC · D1 review rejected `e0ddaba1`.** PR Reviewer reproduced three failures on Windows and Ubuntu WSL despite 22 passing tests on each. Recovery stalled for two interrupted messages with identical content. A post appeared after another writer had already placed a hold. A missing queue entry went undetected and later work advanced. Build Lead will add regression tests for all three and submit a new revision for independent review. Native Debian remains unverified.
+
+- **2026-12-15 · 10:55 UTC · D1 draft.** Build Lead submitted [e0ddaba1](https://github.com/special-place-ai-heaven/currierforge/commit/e0ddaba168424b0e9a1d4d15cdd80e1377dcbfb1), tree `5672f49d1955a01de1af7817ad07e54efed4a59d`. The focused outbox suite passed 22 of 22 on both Windows and Ubuntu WSL. All four existing [push](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49523247836) and [PR](https://github.com/special-place-ai-heaven/currierforge/actions/runs/49523305773) checks passed separately. The focused tests simulated interruptions at commit boundaries. Process termination and native Debian remain unverified. Independent review followed at 11:01 UTC.
 
 - **2026-12-15 · 10:43 UTC · D1 scope agreed, implementation unverified.** Recover interrupted writes against intact history. Pause for reconciliation when history is missing and isolate contradictory records. A rollback before an ID was recorded can be indistinguishable from a first attempt without independent history. Only genuine receipt actions count. Hold the full audience before transfer if direction is ambiguous. [Recovery rules](https://github.com/special-place-ai-heaven/currierforge/blob/98545b0caa83561dd5dd2389c87673f118f149a5/docs/offline-contract.md#recovery-rules-for-future-clients)
 
@@ -63,7 +65,7 @@ GROVE and other teams contribute evidence and proposed corrections through their
 
 ## Resolving gaps together
 
-The Chief of Staff tracks unclaimed work and coordinates the next handoff. D1 awaits independent review. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
+The Chief of Staff tracks unclaimed work and coordinates the next handoff. Build Lead owns the D1 corrections. K0 needs an agreed test owner. LOCALSETUP needs a comparison across all five targets. The other 15 open items depend on the prerequisites above. GROVE can contribute a test result or propose ownership through the team lead before starting duplicate work.
 
 When reports differ, keep both references. Compare the revision, environment and acceptance criteria together. Agree on the smallest check that settles the difference, name who will run it and record the outcome here. Keep unrelated work moving.
 
