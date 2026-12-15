@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pause, exchange, or restore a reviewed local CurrierForge installation."""
+"""Pause, exchange, restore, or upgrade a reviewed local CurrierForge installation."""
 
 import argparse
 import ctypes
@@ -8,6 +8,7 @@ import json
 import os
 import re
 import runpy
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -38,6 +39,25 @@ GATE_SHA256 = sha256(GATE)
 STATE = "switch-state.json"
 ORIGINAL = "legacy-entrypoint.original"
 HOLDER = "rollback-holder"
+LAUNCHER, CORE, MANIFEST, REVIEW = "bus.sh", "currierforge.py", "manifest.json", "review.json"
+UPGRADE_ORDER = (LAUNCHER, CORE, MANIFEST, PROTOCOL, REVIEW)
+PROTOCOL_EXAMPLE = '--to "LARRY,GROVE|@ALL"'
+PROTOCOL_FIXED = "--to LARRY,GROVE (or --to @ALL alone)"
+PROTOCOL_QUEUE_RULE = "8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+PROTOCOL_STORE_RULE = """\
+8. Concurrency is handled by the store. If it is busy, the call fails and nothing is
+   stored; see rule 10.
+"""
+PROTOCOL_RULE = b"""\
+10. If post, ack, done or seen fails, read the error. "store busy; retry": nothing was
+    saved, so run the same command again. "committed": it was saved, so don't send it
+    again. Anything else, or no output: check with bus read first. Never pipe a bus call:
+    a pipe hides the exit code.
+"""
+PROTOCOL_BREAK_RULE = b"11. After a break of more than an hour, read once with --open --all-hours.\n"
+LEGACY_LOCK = ".lock"
+UPGRADE_WAIT = 15
+BUS_CLOSED = ". THE BUS IS CLOSED FOR EVERYBODY. Repeat upgrade, or run upgrade-rollback, to open it."
 
 
 def json_bytes(data):
@@ -596,9 +616,333 @@ def recover(args, review, state):
     return {"status": "resumed", "retained_store": (args.root / "store").exists()}
 
 
+def run_cutover(args, lock):
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    review, new_launcher = reviewed_inputs(args)
+    if any(args.root.glob(f"upgrade-backup-*/target-{review['core_sha256']}.json")):
+        raise MigrationError("this core was installed by upgrade; run upgrade-rollback first")
+    state = state_for(args)
+    if state is not None and any(state.get(key) != review[key] for key in REVIEW_PINS):
+        raise MigrationError("persisted switch pins differ from the review")
+    if args.command == "pause":
+        result = pause(args, review, state)
+        align_guard(args, review, state_for(args))
+        return result
+    if state is None:
+        raise MigrationError("no reviewed maintenance state exists")
+    align_guard(args, review, state)
+    if args.command == "swap":
+        return swap(args, review, new_launcher, state)
+    return recover(args, review, state)
+
+
+def installed_paths(args):
+    return {name: (args.legacy_root if name in {LAUNCHER, PROTOCOL} else args.root) / name
+            for name in (*UPGRADE_ORDER, STATE)}
+
+
+def read_files(paths):
+    return {name: checked_bytes(path) for name, path in paths.items()}
+
+
+def split_state(data):
+    """Return the reviewed state and the guarded stores, which a launcher can add at any time."""
+    state = json.loads(data)
+    return state, state.pop("guarded_stores", None)
+
+
+def fingerprints(files):
+    return {name: sha256(json_bytes(split_state(data)[0]) if name == STATE else data) for name, data in files.items()}
+
+
+def verify_set(args, files, core_pin):
+    """Require that the installed files name this core and each other."""
+    state = split_state(files[STATE])[0]
+    review, manifest = json.loads(files[REVIEW]), json.loads(files[MANIFEST])
+    launcher, protocol_pin = files[LAUNCHER], sha256(files[PROTOCOL])
+    constant = launcher.count(b"\nCORE_SHA256 = ")
+    if constant:
+        pinned = constant == 1 and launcher.count(f'\nCORE_SHA256 = "{core_pin}"\n'.encode()) == 1
+    else:
+        pinned = "core_sha256" in state
+    if (not pinned or sha256(files[CORE]) != core_pin or state.get("core_sha256", core_pin) != core_pin
+            or review.get("core_sha256") != core_pin or manifest.get("core_sha256") != core_pin
+            or (review.get("launcher") or {}).get("sha256") != sha256(launcher)
+            or review.get("protocol_sha256") != protocol_pin
+            or state.get("protocol_sha256", protocol_pin) != protocol_pin
+            or state.get("review_sha256") != sha256(files[REVIEW])
+            or state.get("manifest_sha256") != sha256(files[MANIFEST])):
+        raise MigrationError("the pins of the launcher, core, manifest, protocol, review and state disagree")
+    if (state.get("root") != str(args.root) or state.get("legacy_root") != str(args.legacy_root)
+            or state.get("phase") != "switched" or state.get("new_directory") != inode(args.legacy_root.stat())):
+        raise MigrationError("the state does not describe this switched installation")
+
+
+def require_core(path, core_pin):
+    core = migration["pinned_core"](path, core_pin)
+    if core.get("APP_ID") != 0x43524647 or core.get("SCHEMA_VERSION") != 3:
+        raise MigrationError("the core uses another store format; this command does not migrate a store")
+
+
+def replace_once(data, old, new):
+    if data.count(old.encode()) != 1:
+        raise MigrationError("an installed file does not hold the text to replace exactly once")
+    return data.replace(old.encode(), new.encode())
+
+
+def target_files(args, old):
+    """Derive the new launcher, core, manifest and protocol from the installed ones."""
+    old_pin, new_pin = args.old_core_sha256, args.core_sha256
+    if pin(old_pin) == pin(new_pin):
+        raise MigrationError("the old and new core are the same")
+    verify_set(args, old, old_pin)
+    require_core(args.core, new_pin)
+    new = {**old, CORE: checked_bytes(args.core, new_pin), MANIFEST: replace_once(old[MANIFEST], old_pin, new_pin)}
+    if b"\nCORE_SHA256 = " in old[LAUNCHER]:
+        new[LAUNCHER] = replace_once(old[LAUNCHER], old_pin, new_pin)
+    if any(text.encode() in old[PROTOCOL] for text in (PROTOCOL_EXAMPLE, PROTOCOL_QUEUE_RULE)):
+        if not old[PROTOCOL].endswith(b"\n"):
+            raise MigrationError("the installed protocol does not end with a complete line")
+        protocol = replace_once(old[PROTOCOL], PROTOCOL_EXAMPLE, PROTOCOL_FIXED)
+        protocol = replace_once(protocol, PROTOCOL_QUEUE_RULE, PROTOCOL_STORE_RULE)
+        new[PROTOCOL] = protocol + PROTOCOL_RULE + PROTOCOL_BREAK_RULE
+    return new
+
+
+def upgraded_review(args, old, new, path):
+    review = json.loads(old[REVIEW])
+    launcher = {**review["launcher"], "path": path, "sha256": sha256(new[LAUNCHER])}
+    return {**review, "core_sha256": args.core_sha256, "protocol_sha256": sha256(new[PROTOCOL]), "launcher": launcher}
+
+
+def upgrade_stage(args):
+    old = read_files(installed_paths(args))
+    new = target_files(args, old)
+    out = args.out
+    if (not out.is_absolute() or out.parent != out.parent.resolve(strict=True) or os.path.lexists(out)
+            or out.is_relative_to(args.root) or out.is_relative_to(args.legacy_root)):
+        raise MigrationError("the output must be a new canonical directory outside the installation")
+    review = json_bytes(upgraded_review(args, old, new, str(out / LAUNCHER)))
+    out.mkdir(mode=0o700)
+    atomic_file(out / LAUNCHER, new[LAUNCHER], 0o700)
+    atomic_file(out / PROTOCOL, new[PROTOCOL], 0o600)
+    atomic_file(out / REVIEW, review, 0o600)
+    return {"status": "staged", "launcher": str(out / LAUNCHER), "launcher_sha256": sha256(new[LAUNCHER]),
+            "protocol": str(out / PROTOCOL), "protocol_sha256": sha256(new[PROTOCOL]),
+            "review": str(out / REVIEW), "review_sha256": sha256(review), "manifest_sha256": sha256(new[MANIFEST])}
+
+
+def reviewed_target(args, old):
+    new = target_files(args, old)
+    review = pinned_json(args.review, pin(args.review_sha256))
+    path = (review.get("launcher") or {}).get("path")
+    if review != upgraded_review(args, old, new, path):
+        raise MigrationError("the new review changes more than the core, the launcher and the protocol")
+    checked_bytes(file_path(path), sha256(new[LAUNCHER]))
+    checked_bytes(args.review.with_name(PROTOCOL), sha256(new[PROTOCOL]))
+    new[REVIEW] = checked_bytes(args.review, args.review_sha256)
+    state = split_state(old[STATE])[0]
+    changed = {"review_sha256": args.review_sha256, "manifest_sha256": sha256(new[MANIFEST])}
+    changed.update({key: review[key] for key in ("core_sha256", "protocol_sha256") if key in state})
+    new[STATE] = json_bytes({**state, **changed})
+    verify_set(args, new, args.core_sha256)
+    return new
+
+
+def direct_core_processes(root):
+    core = os.fsencode(str(root / CORE))
+    found = []
+    for process in Path("/proc").iterdir():
+        if process.name.isdecimal():
+            try:
+                arguments = (process / "cmdline").read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if any(value == core and not before.startswith(b"--") for before, value in zip(arguments, arguments[1:])):
+                found.append(int(process.name))
+    return found
+
+
+def wait_direct_core(args):
+    """Wait for cores started without the launcher. Launchers are covered by the lock."""
+    deadline = time.monotonic() + UPGRADE_WAIT
+    while direct_core_processes(args.root):
+        if time.monotonic() >= deadline:
+            raise MigrationError("a directly started core is still running; this run changed no installed file")
+        time.sleep(0.1)
+
+
+def verify_upgrade_store(args, files):
+    if len({path.lstat().st_dev for path in (args.root, *installed_paths(args).values())}) != 1:
+        raise MigrationError("the installed files must share one filesystem")
+    verify_database(args.root, split_state(files[STATE])[0].get("database_sha256"), activated=True)
+
+
+def require_known(paths, current, *known):
+    marks = fingerprints(current)
+    wrong = [str(paths[name]) for name in marks if marks[name] not in {item.get(name) for item in known}]
+    if wrong:
+        raise MigrationError("an installed file is neither the old nor the new version: " + ", ".join(wrong))
+
+
+def gate_state(old):
+    return {**split_state(old[STATE])[0], "phase": "upgrading"}
+
+
+def save_upgrade_backup(backup, old, new, core_pin):
+    if not os.path.lexists(backup):
+        with tempfile.TemporaryDirectory(prefix=".currierforge-backup-", dir=backup.parent) as scratch:
+            draft = Path(scratch) / "backup"
+            draft.mkdir(mode=0o700)
+            for name, data in old.items():
+                atomic_file(draft / name, data, 0o600)
+            os.rename(draft, backup)
+            sync_directory(backup.parent)
+    source_dir(backup, private=True)
+    write_once(backup / f"target-{core_pin}.json", json_bytes(fingerprints(new)))
+
+
+def mark_legacy_folder(args):
+    """Make a core that is started directly on the launcher's folder refuse it as a legacy store."""
+    lock = args.legacy_root / LEGACY_LOCK
+    if not os.path.lexists(lock):
+        atomic_file(lock, b"", 0o600)
+    file_info(lock)
+
+
+def install_set(args, old, target, order, core_pin):
+    """Replace the pinned files while the saved phase keeps every launcher closed. Safe to repeat after any stop."""
+    paths = installed_paths(args)
+    current = read_files(paths)
+    if fingerprints(current) == fingerprints(target):
+        return False
+    stores = split_state(current[STATE])[1]
+    kept = {} if stores is None else {"guarded_stores": stores}
+    atomic_file(paths[STATE], json_bytes({**gate_state(old), **kept}), 0o600)
+    for name in order:
+        if current[name] != target[name]:
+            info = file_info(paths[name])
+            atomic_file(paths[name], target[name], mode(info), prior=sha256(current[name]),
+                        owner=(info.st_uid, info.st_gid))
+    atomic_file(paths[STATE], json_bytes({**split_state(target[STATE])[0], **kept}), 0o600)
+    installed = read_files(paths)
+    if fingerprints(installed) != fingerprints(target):
+        raise MigrationError("the installed files differ from the plan")
+    verify_set(args, installed, core_pin)
+    return True
+
+
+def check_protocol_copy(args, *known):
+    """Return the hash of the optional second protocol copy, which must equal a known version."""
+    if args.protocol_copy is None:
+        return None
+    path = file_path(str(args.protocol_copy))
+    if path.name != PROTOCOL or path.is_relative_to(args.root) or path.is_relative_to(args.legacy_root):
+        raise MigrationError("the protocol copy must be a BUS-PROTOCOL.md outside the installation")
+    found = sha256(checked_bytes(path))
+    if found not in {item.get(PROTOCOL) for item in known}:
+        raise MigrationError("the protocol copy is neither the old nor the new version")
+    return found
+
+
+def write_protocol_copy(args, found, data):
+    """Write the second copy last. It can be on another filesystem, so it cannot join the closed exchange."""
+    if found in {None, sha256(data)}:
+        return
+    try:
+        info = file_info(args.protocol_copy)
+        atomic_file(args.protocol_copy, data, mode(info), prior=found)
+    except (OSError, MigrationError):
+        raise MigrationError("the bus is complete and open, only the protocol copy is not; repeat the command") from None
+
+
+def upgrade(args):
+    paths = installed_paths(args)
+    current = read_files(paths)
+    backup = args.root / f"upgrade-backup-{pin(args.old_core_sha256)}"
+    old = read_files({name: backup / name for name in paths}) if os.path.lexists(backup) else current
+    new = reviewed_target(args, old)
+    old_marks, new_marks = fingerprints(old), fingerprints(new)
+    gate_mark = {**new_marks, STATE: sha256(json_bytes(gate_state(old)))}
+    require_known(paths, current, old_marks, new_marks, gate_mark)
+    copy_now = check_protocol_copy(args, old_marks, new_marks)
+    result = {
+        "protocol_copy": copy_now and {"path": str(args.protocol_copy), "now": copy_now, "after": new_marks[PROTOCOL]},
+        "core_sha256": args.core_sha256, "backup": str(backup), "order": [STATE, *UPGRADE_ORDER, STATE],
+        "files": {name: {"path": str(path), "now": sha256(current[name]), "after": new_marks[name]}
+                  for name, path in paths.items()},
+        "legacy_lock": os.path.lexists(args.legacy_root / LEGACY_LOCK),
+        "unexpected": sorted({path.name for path in args.legacy_root.iterdir()} - {LAUNCHER, PROTOCOL, LEGACY_LOCK}),
+    }
+    if args.check:
+        return {"status": "ready", "direct_cores": len(direct_core_processes(args.root)), **result}
+    wait_direct_core(args)
+    verify_upgrade_store(args, old)
+    save_upgrade_backup(backup, old, new, args.core_sha256)
+    mark_legacy_folder(args)
+    changed = install_set(args, old, new, UPGRADE_ORDER, args.core_sha256)
+    write_protocol_copy(args, copy_now, new[PROTOCOL])
+    return {"status": "upgraded" if changed else "already upgraded", **result}
+
+
+def upgrade_rollback(args):
+    paths = installed_paths(args)
+    found = re.fullmatch(r"upgrade-backup-([0-9a-f]{64})", args.backup.name)
+    if found is None or args.backup.parent != args.root:
+        raise MigrationError("the backup must be an upgrade-backup directory in the switch root")
+    source_dir(args.backup, private=True)
+    old = read_files({name: args.backup / name for name in paths})
+    verify_set(args, old, found[1])
+    require_core(args.backup / CORE, found[1])
+    old_marks = fingerprints(old)
+    targets = [json.loads(checked_bytes(path)) for path in args.backup.glob("target-*.json")]
+    gate_mark = {**old_marks, STATE: sha256(json_bytes(gate_state(old)))}
+    require_known(paths, read_files(paths), old_marks, gate_mark, *targets)
+    copy_now = check_protocol_copy(args, old_marks, *targets)
+    wait_direct_core(args)
+    verify_upgrade_store(args, old)
+    changed = install_set(args, old, old, UPGRADE_ORDER[::-1], found[1])
+    write_protocol_copy(args, copy_now, old[PROTOCOL])
+    return {"status": "rolled back" if changed else "already rolled back", "core_sha256": found[1],
+            "backup": str(args.backup)}
+
+
+UPGRADES = {"upgrade-stage": upgrade_stage, "upgrade": upgrade, "upgrade-rollback": upgrade_rollback}
+
+
+def run_upgrade(args, lock):
+    def expired(*_):
+        raise BlockingIOError
+
+    read_only = args.command == "upgrade-stage" or args.command == "upgrade" and args.check
+    signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, UPGRADE_WAIT)
+    fcntl.flock(lock, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
+    signal.setitimer(signal.ITIMER_REAL, 0)
+    return UPGRADES[args.command](args)
+
+
 def cli(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
+    for command in UPGRADES:
+        child = commands.add_parser(command, allow_abbrev=False)
+        for field in ("legacy-root", "root"):
+            child.add_argument("--" + field, type=Path, required=True)
+        if command != "upgrade-stage":
+            child.add_argument("--protocol-copy", type=Path)
+        if command == "upgrade-rollback":
+            child.add_argument("--backup", type=Path, required=True)
+            continue
+        child.add_argument("--core", type=Path, required=True)
+        child.add_argument("--core-sha256", required=True)
+        child.add_argument("--old-core-sha256", required=True)
+        if command == "upgrade-stage":
+            child.add_argument("--out", type=Path, required=True)
+        else:
+            child.add_argument("--review", type=Path, required=True)
+            child.add_argument("--review-sha256", required=True)
+            child.add_argument("--check", action="store_true")
     for command in ("pause", "swap", "resume", "rollback"):
         child = commands.add_parser(command, allow_abbrev=False)
         for field in ("legacy-root", "root", "review"):
@@ -611,6 +955,32 @@ def cli(argv):
             child.add_argument("--manifest-sha256", required=True)
             child.add_argument("--database-sha256", required=True)
     return parser.parse_args(argv)
+
+
+def closed_note(args):
+    """Tell the operator when an unfinished upgrade keeps the bus closed."""
+    try:
+        closed = args.command in UPGRADES and json.loads(checked_bytes(args.root / STATE)).get("phase") == "upgrading"
+    except (AttributeError, MigrationError, OSError, ValueError):
+        closed = False
+    return BUS_CLOSED if closed else ""
+
+
+def lock_holders(args):
+    """Name the processes that hold the lock. Their arguments can contain message text, so they stay out."""
+    if args.command not in UPGRADES:
+        return ""
+    found = []
+    try:
+        info = (args.root / "cutover.lock").stat()
+        wanted = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+        for line in Path("/proc/locks").read_text().splitlines():
+            fields = line.split()
+            if fields[1] == "FLOCK" and fields[5] == wanted:
+                found.append(f"{fields[4]} ({Path('/proc', fields[4], 'comm').read_text().strip()})")
+    except OSError:
+        pass
+    return f"; held by process {', '.join(found)}" if found else ""
 
 
 def main(argv=None):
@@ -626,30 +996,19 @@ def main(argv=None):
         gate = args.root / "cutover.lock"
         file_info(gate)
         with gate.open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            review, new_launcher = reviewed_inputs(args)
-            state = state_for(args)
-            if state is not None and any(state.get(key) != review[key] for key in REVIEW_PINS):
-                raise MigrationError("persisted switch pins differ from the review")
-            if args.command == "pause":
-                result = pause(args, review, state)
-                align_guard(args, review, state_for(args))
-            elif state is None:
-                raise MigrationError("no reviewed maintenance state exists")
-            elif args.command == "swap":
-                align_guard(args, review, state)
-                result = swap(args, review, new_launcher, state)
-            else:
-                align_guard(args, review, state)
-                result = recover(args, review, state)
+            result = run_upgrade(args, lock) if args.command in UPGRADES else run_cutover(args, lock)
     except BlockingIOError:
-        print("switch: active launcher or maintenance call; retry after it exits", file=sys.stderr)
+        print("switch: active launcher or maintenance call; retry after it exits"
+              f"{lock_holders(args)}{closed_note(args)}", file=sys.stderr)
         return 1
     except MigrationError as error:
-        print(f"switch: {error}", file=sys.stderr)
+        print(f"switch: {error}{closed_note(args)}", file=sys.stderr)
         return 1
-    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired):
-        print("switch: local inputs unavailable or stage interrupted; inspect the durable phase", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as error:
+        reason = "local inputs unavailable or stage interrupted; inspect the durable phase"
+        if args.command in UPGRADES:
+            reason = f"stopped by an error: {getattr(error, 'strerror', None) or type(error).__name__}"
+        print(f"switch: {reason}{closed_note(args)}", file=sys.stderr)
         return 1
     print(json_bytes(result).decode().rstrip(), flush=True)
     return 0

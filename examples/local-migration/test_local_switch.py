@@ -11,6 +11,7 @@ Set CURRIERFORGE_TEST_EXT4 under an ext4 mount for operator tests if neither
 as a legacy fixture.
 """
 
+import difflib
 import hashlib
 import json
 import os
@@ -21,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -162,6 +164,263 @@ raise SystemExit(main(sys.argv[3:]))
 
 def file_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+LIVE_LAUNCHER = r"""#!/usr/bin/env bash
+# Staged forwarder for the existing WSL bus launcher path.
+set -euo pipefail
+exec /usr/bin/python3 -I -B -c "$(cat <<'PY'
+import fcntl
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+CORE_SHA256 = "@CORE@"
+DEFAULT_ROOT = "@ROOT@"
+LEGACY_ROOT = "@LEGACY@"
+OLD_WINDOWS_ALIAS = "@ALIAS@"
+
+
+def native_path(value, *, argv_path=False):
+    slashes = value.replace("\\", "/")
+    # Git Bash can collapse the initial UNC pair before wsl.exe receives argv.
+    if argv_path and value.startswith("\\") and re.match(r"/(?:wsl\$|wsl\.localhost|wsl)/", slashes, re.IGNORECASE):
+        slashes = "/" + slashes
+    unc = re.fullmatch(r"//(?:wsl\$|wsl\.localhost|wsl)/([^/]+)(/.*)", slashes, re.IGNORECASE)
+    if unc:
+        if unc[1].casefold() != "ubuntu-24.04":
+            raise ValueError("WSL path belongs to a different distribution")
+        return unc[2]
+    drive = re.fullmatch(r"(?:([A-Za-z]):|/([A-Za-z]))/(.*)", slashes, re.DOTALL)
+    if drive:
+        mount = Path("/mnt") / (drive[1] or drive[2]).lower()
+        if not mount.is_mount():
+            raise ValueError("Windows drive is unavailable in WSL")
+        return str(mount / drive[3])
+    if slashes.startswith("//"):
+        raise ValueError("network paths are unavailable")
+    if "\\" in value or re.match(r"^[A-Za-z]:", value):
+        raise ValueError("Windows path cannot be represented in WSL")
+    return value
+
+
+def body_file_args(argv):
+    for index, value in enumerate(argv):
+        if value == "--body-file" and index + 1 < len(argv):
+            yield value
+            yield native_path(argv[index + 1], argv_path=True)
+            continue
+        if index and argv[index - 1] == "--body-file":
+            continue
+        if value.startswith("--body-file="):
+            yield "--body-file=" + native_path(value.partition("=")[2], argv_path=True)
+        else:
+            yield value
+
+
+def note_write_intent(root):
+    # A writer can commit before reporting an error. Fence off blind rollback
+    # even for an explicit isolated BUS_DIR that is outside the default store.
+    path = root / "cutover.write-intent"
+    try:
+        with path.open("xb") as marker:
+            marker.write(b"A post or receipt was attempted after the launcher switch.\n")
+            marker.flush()
+            os.fsync(marker.fileno())
+    except FileExistsError:
+        return
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def run():
+    root = Path(native_path(os.environ.get("CURRIERFORGE_SWITCH_ROOT", DEFAULT_ROOT)))
+    if not root.is_absolute():
+        raise ValueError("switch root must be absolute")
+    root = root.resolve(strict=True)
+    for entry in os.environ.get("WSLENV", "").split(":"):
+        name, _, flags = entry.partition("/")
+        if name == "BUS_DIR" and "p" in flags:
+            raise ValueError("caller must forward raw BUS_DIR without WSL path conversion")
+    explicit = os.environ.get("BUS_DIR", "").rstrip("\r")
+    native = os.path.normpath(native_path(explicit)) if explicit else LEGACY_ROOT
+    if native == LEGACY_ROOT or native.casefold() == OLD_WINDOWS_ALIAS:
+        native = str(root / "store")
+    argv = sys.argv[1:]
+    if argv and argv[0] == "post":
+        argv = list(body_file_args(argv))
+    with (root / "cutover.lock").open("rb") as gate:
+        try:
+            fcntl.flock(gate, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("bus: CurrierForge maintenance in progress", file=sys.stderr)
+            return 75
+        phase = root / "switch-state.json"
+        if phase.exists():
+            if json.loads(phase.read_bytes()).get("phase") not in {"activating", "switched"}:
+                print("bus: CurrierForge maintenance in progress", file=sys.stderr)
+                return 75
+        source = (root / "currierforge.py").read_bytes()
+        if hashlib.sha256(source).hexdigest() != CORE_SHA256:
+            raise ValueError("CurrierForge source pin did not match")
+        namespace = {"__name__": "pinned_currierforge"}
+        exec(compile(source, "<pinned currierforge>", "exec"), namespace)
+        os.environ["BUS_DIR"] = native
+        if argv and (argv[0] in {"post", "ack", "done", "seen", "archive"}
+                     or (argv[0] == "read" and not (Path(native) / "currierforge.sqlite3").exists())):
+            note_write_intent(root)
+        return namespace["main"](argv)
+
+
+try:
+    raise SystemExit(run())
+except (OSError, ValueError) as error:
+    print(f"bus: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PY
+)" "$@"
+"""
+
+
+LAYOUTS = ("constant", "state")
+EXAMPLE_OLD = b'  post  --from BOT --to "LARRY,GROVE|@ALL" [--thread ID] [--type TASK]\n'
+EXAMPLE_NEW = b"  post  --from BOT --to LARRY,GROVE (or --to @ALL alone) [--thread ID] [--type TASK]\n"
+RULE_8_OLD = b"8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+RULE_8_NEW = (
+    b"8. Concurrency is handled by the store. If it is busy, the call fails and nothing is\n"
+    b"   stored; see rule 10.\n"
+)
+RULE_10 = (
+    b'10. If post, ack, done or seen fails, read the error. "store busy; retry": nothing was\n'
+    b'    saved, so run the same command again. "committed": it was saved, so don\'t send it\n'
+    b"    again. Anything else, or no output: check with bus read first. Never pipe a bus call:\n"
+    b"    a pipe hides the exit code.\n"
+)
+RULE_11 = b"11. After a break of more than an hour, read once with --open --all-hours.\n"
+PROTOCOL_TEXT = (
+    "# Synthetic bus protocol\n\n"
+    "## Commands (bus is the SOLE writer)\n"
+    '  post  --from BOT --to "LARRY,GROVE|@ALL" [--thread ID] [--type TASK]\n'
+    '        [--prio normal|high] [--re MSGID] (--body "txt" | --body-file FILE)\n'
+    "  read  --to BOT [--thread ID] [--since HH:MM] [--type T] [--open] [--all-hours]\n"
+    "  ack   MSGID --from BOT     # STATUS ACK + read receipt\n\n"
+    "## Rules\n"
+    "8. Concurrency is handled by flock + a queue fallback; just call bus and trust it.\n"
+    "9. Synthetic rule nine.\n"
+).encode("utf-8")
+OLD_CORE_HOOK = b'''
+
+_fixture_main = main
+
+
+def main(argv=None, **options):
+    import os
+    import time
+
+    gate = os.environ.get("FIXTURE_HOLD")
+    if gate:
+        open(gate + ".started", "w").close()
+        while not os.path.exists(gate):
+            time.sleep(0.05)
+    return _fixture_main(argv, **options)
+'''
+SMALL_FILES_RUNNER = (
+    "import resource, runpy, sys\n"
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (int(sys.argv[1]), resource.RLIM_INFINITY))\n"
+    "sys.argv = sys.argv[2:]\n"
+    "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+)
+UPGRADE_RUNNER = """
+import json
+import os
+import runpy
+import sys
+import time
+
+plan = json.loads(sys.argv[1])
+main = runpy.run_path(sys.argv[2])["main"]
+main.__globals__["UPGRADE_WAIT"] = plan.get("wait", 15)
+seen = []
+real = {name: getattr(os, name) for name in ("replace", "rename")}
+
+
+def counted(name):
+    def call(source, target, *args, **kwargs):
+        real[name](source, target, *args, **kwargs)
+        seen.append(os.fspath(target))
+        if plan.get("log"):
+            with open(plan["log"], "a", encoding="utf-8") as stream:
+                stream.write(os.fspath(target) + "\\n")
+        if plan.get("pause_after") == len(seen):
+            open(plan["marker"], "w").close()
+            while not os.path.exists(plan["release"]):
+                time.sleep(0.05)
+        if plan.get("kill_after") == len(seen):
+            os._exit(93)
+    return call
+
+
+for name in real:
+    setattr(os, name, counted(name))
+raise SystemExit(main(sys.argv[3:]))
+"""
+
+
+def json_text(data):
+    return (json.dumps(data, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def old_core_bytes():
+    """The repository core with the recipient check taken out, so it behaves like the live old core."""
+    data = CORE.read_bytes()
+    for newer, older in ((b"type=post_sender", b"type=sender_value"), (b"type=post_audience", b"type=audience_value")):
+        if data.count(newer) != 1:
+            raise AssertionError(f"the core no longer has {newer!r} exactly once; update the old-core fixture")
+        data = data.replace(newer, older)
+    return data + OLD_CORE_HOOK
+
+
+def live_launcher(root, legacy, core_pin):
+    constants = {"@CORE@": core_pin, "@ROOT@": str(root), "@LEGACY@": str(legacy),
+                 "@ALIAS@": str(legacy.parent / "legacy-alias").casefold()}
+    text = LIVE_LAUNCHER
+    for name, value in constants.items():
+        text = text.replace(name, value)
+    return text.encode("utf-8")
+
+
+def capture_tree(folder):
+    return {
+        path.relative_to(folder).as_posix(): (
+            stat.S_IMODE(path.lstat().st_mode), path.read_bytes() if path.is_file() else None,
+        )
+        for path in sorted(folder.rglob("*"))
+    }
+
+
+def restore_tree(folder, captured):
+    """Put a folder back as captured without replacing the folders themselves."""
+    for path in sorted(folder.rglob("*"), key=lambda item: len(item.parts), reverse=True):
+        if path.relative_to(folder).as_posix() not in captured and os.path.lexists(path):
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    for name, (file_mode, data) in sorted(captured.items(), key=lambda item: item[0].count("/")):
+        path = folder / name
+        if data is None:
+            path.mkdir(exist_ok=True)
+        else:
+            path.unlink(missing_ok=True)
+            path.write_bytes(data)
+        path.chmod(file_mode)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "migration fixtures require Linux and Bash")
@@ -1118,6 +1377,887 @@ class LocalSwitchCases(unittest.TestCase):
             debian in identity or debian in proposal,
             "neither identity document says the Debian adapter is not wired to the guard",
         )
+
+    # The live bus upgrade: upgrade-stage, upgrade, upgrade --check and upgrade-rollback.
+    # Layout "constant" mirrors the live launcher, which pins the core with a constant.
+    # Layout "state" is the repository launcher, which reads the core pin from the state.
+
+    def environment(self, **extra):
+        env = os.environ.copy()
+        env.pop("BUS_DIR", None)
+        env.pop("WSLENV", None)
+        env.update(
+            TZ=self.zone.key, CURRIERFORGE_SWITCH_ROOT=str(self.switch_root), WSL_DISTRO_NAME="FixtureLinux",
+            CURRIERFORGE_LEGACY_WINDOWS_ALIAS=str(self.root / "legacy-alias"), **extra,
+        )
+        return env
+
+    def spawn(self, argv, **extra):
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        process = subprocess.Popen(
+            list(map(str, argv)), cwd=self.root, env=self.environment(**extra), stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=flags,
+        )
+        self.addCleanup(process.kill)
+        return process
+
+    def finish(self, process):
+        out, err = process.communicate(timeout=30)
+        return subprocess.CompletedProcess(process.args, process.returncode, out, err)
+
+    def wait_for(self, path, seconds=15):
+        deadline = time.monotonic() + seconds
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, f"{path.name} never appeared")
+            time.sleep(0.05)
+
+    def prepare_switched(self, layout, *, copy=True, written=True, guarded=False):
+        """Reach the switched cutover layout with the old core installed and a synthetic store."""
+        if getattr(self, "layout", None):
+            self.setUp()
+        self.layout = layout
+        self.prepare_operator_fixture()
+        archived, active, _ = seed_legacy(self.root / "seed")
+        (self.legacy_root / "archive" / archived.name).write_bytes(archived.read_bytes())
+        (self.legacy_root / active.name).write_bytes(
+            legacy_block(QUEUED_ID, "FIXTURE_SENDER", QUEUED_BODY, ref=PARENT_ID) + active.read_bytes()
+        )
+        protocol = self.legacy_root / "BUS-PROTOCOL.md"
+        protocol.write_bytes(PROTOCOL_TEXT)
+        review = json.loads(self.review.read_bytes())
+        review["protocol_sha256"] = file_hash(protocol)
+        self.review.write_text(json.dumps(review), encoding="utf-8")
+        self.success(self.run_operator("pause"))
+        self.save_plan()
+        self.success(self.run_import())
+        self.assertEqual(json.loads(self.success(self.run_operator("swap")))["status"], "switched")
+        self.old_core = old_core_bytes()
+        self.old_pin, self.new_pin = digest(self.old_core), file_hash(CORE)
+        (self.switch_root / "currierforge.py").write_bytes(self.old_core)
+        manifest = self.manifest.read_bytes()
+        self.assertEqual(manifest.count(self.new_pin.encode()), 1)
+        self.manifest.write_bytes(manifest.replace(self.new_pin.encode(), self.old_pin.encode()))
+        review["core_sha256"] = self.old_pin
+        if layout == "constant":
+            self.live_launcher.write_bytes(live_launcher(self.switch_root, self.legacy_root, self.old_pin))
+            staged = self.root / "live-staged" / "bus.sh"
+            staged.parent.mkdir()
+            staged.write_bytes(self.live_launcher.read_bytes())
+            review["launcher"] = {"path": str(staged), "sha256": file_hash(self.live_launcher)}
+        self.review.write_text(json.dumps(review), encoding="utf-8")
+        for name, source in (("manifest.json", self.manifest), ("review.json", self.review)):
+            shutil.copyfile(source, self.switch_root / name)
+            (self.switch_root / name).chmod(0o600)
+        state = json.loads((self.switch_root / "switch-state.json").read_bytes())
+        state.update(review_sha256=file_hash(self.review), manifest_sha256=file_hash(self.manifest))
+        if layout == "constant":
+            for key in ("core_sha256", "protocol_sha256", "guard_sha256"):
+                state.pop(key, None)
+        else:
+            state["core_sha256"] = self.old_pin
+        if guarded:
+            claim = self.switch_root / "tools" / "identity" / "claim.py"
+            claim.parent.mkdir(parents=True)
+            claim.write_bytes(GUARD.read_bytes())
+            state["guarded_stores"] = [str(self.root / "guarded-store")]
+            if layout == "state":
+                state["guard_sha256"] = file_hash(claim)
+        (self.switch_root / "switch-state.json").write_bytes(json_text(state))
+        (self.switch_root / "import.json").write_text('{"synthetic":"import record"}\n', encoding="utf-8")
+        shutil.copyfile(self.root / "disposition.json", self.switch_root / "disposition.json")
+        (self.switch_root / "kit").mkdir()
+        (self.switch_root / "kit" / "wake_check.py").write_text("# synthetic wake check\n", encoding="utf-8")
+        (self.legacy_root / "currierforge.sqlite3").write_bytes(b"")
+        self.protocol_copy = None
+        if copy:
+            self.protocol_copy = self.root / "windows-agent-bus" / "BUS-PROTOCOL.md"
+            self.protocol_copy.parent.mkdir()
+            self.protocol_copy.write_bytes(PROTOCOL_TEXT)
+            self.protocol_copy.chmod(0o644)
+        self.new_core = self.root / "new-core" / "currierforge.py"
+        self.new_core.parent.mkdir()
+        self.new_core.write_bytes(CORE.read_bytes())
+        self.tracked = [self.switch_root, self.legacy_root]
+        if copy:
+            self.tracked.append(self.protocol_copy.parent)
+        if written:
+            self.success(self.post("Synthetic post through the old launcher."))
+        self.before = self.pinned_bytes()
+        self.before_modes = self.pinned_modes()
+        self.base = self.capture()
+
+    def pinned_paths(self):
+        return {
+            "bus.sh": self.legacy_root / "bus.sh", "BUS-PROTOCOL.md": self.legacy_root / "BUS-PROTOCOL.md",
+            "currierforge.py": self.switch_root / "currierforge.py", "manifest.json": self.switch_root / "manifest.json",
+            "review.json": self.switch_root / "review.json", "switch-state.json": self.switch_root / "switch-state.json",
+        }
+
+    def pinned_bytes(self):
+        return {name: path.read_bytes() for name, path in self.pinned_paths().items()}
+
+    def pinned_modes(self):
+        return {name: stat.S_IMODE(path.stat().st_mode) for name, path in self.pinned_paths().items()}
+
+    def capture(self):
+        return [(folder, capture_tree(folder)) for folder in self.tracked]
+
+    def restore(self, captured):
+        for folder, tree in captured:
+            restore_tree(folder, tree)
+
+    def layout_now(self):
+        return [snapshot_layout(folder) for folder in self.tracked]
+
+    def switch_command(self, command, *args, plan=None):
+        runner = ("-c", UPGRADE_RUNNER, json.dumps(plan)) if plan is not None else ()
+        return self.invoke((
+            sys.executable, "-I", "-B", *runner, SWITCH, command,
+            "--legacy-root", self.legacy_root, "--root", self.switch_root, *args,
+        ))
+
+    def core_args(self, core=None, core_pin=None, old_pin=None):
+        return (
+            "--core", core or self.new_core, "--core-sha256", core_pin or self.new_pin,
+            "--old-core-sha256", old_pin or self.old_pin,
+        )
+
+    def copy_args(self):
+        return ("--protocol-copy", self.protocol_copy) if self.protocol_copy else ()
+
+    def stage(self, **options):
+        out = self.root / "staged"
+        result = json.loads(self.success(self.switch_command("upgrade-stage", *self.core_args(**options), "--out", out)))
+        self.staged, self.new_review, self.new_review_pin = out, Path(result["review"]), result["review_sha256"]
+        self.tracked.append(out)
+        self.base = self.capture()
+        return result
+
+    def upgrade(self, *, check=False, review_pin=None, plan=None, copy=True, **options):
+        args = (
+            *self.core_args(**options), "--review", self.new_review,
+            "--review-sha256", review_pin or self.new_review_pin,
+            *(("--check",) if check else ()), *(self.copy_args() if copy else ()),
+        )
+        return self.switch_command("upgrade", *args, plan=plan)
+
+    def backup(self):
+        return self.switch_root / f"upgrade-backup-{self.old_pin}"
+
+    def rollback(self, *, plan=None):
+        return self.switch_command("upgrade-rollback", "--backup", self.backup(), *self.copy_args(), plan=plan)
+
+    def post(self, body, *, to=AUDIENCE):
+        return self.invoke((
+            "/bin/bash", self.live_launcher, "post", "--from", "FIXTURE_SENDER", "--to", to,
+            "--thread", THREAD, "--type", "TASK", "--body", body,
+        ))
+
+    def events(self):
+        return [(row["message_id"], row["operation"]) for row in self.db_rows(self.switch_root / "store")]
+
+    def refused(self, result, code=1):
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, b"")
+
+    def assert_unchanged_by(self, run):
+        before = self.layout_now()
+        result = run()
+        self.refused(result)
+        self.assertEqual(self.layout_now(), before)
+        return result
+
+    def assert_closed(self, *, intent=None):
+        """A post is refused with exit 75 and nothing is written or acknowledged."""
+        store = self.switch_root / "store"
+        marker = self.switch_root / "cutover.write-intent"
+        before = (snapshot_files(store), marker.exists())
+        result = self.post("This post must never be stored.")
+        self.refused(result, 75)
+        self.assertIn(b"maintenance", result.stderr)
+        self.assertEqual((snapshot_files(store), marker.exists()), before)
+        self.assertNotIn(b"must never be stored", b"".join(path.read_bytes() for path in store.rglob("*") if path.is_file()))
+
+    def assert_serves(self, *, pipe_refused):
+        before = self.events()
+        posted = self.success(self.post("The open bus serves this post.")).strip().decode("ascii")
+        self.assertEqual(self.events(), [*before, (posted, "post")])
+        piped = self.post("Names joined with a pipe.", to="FIXTURE_FIRST|FIXTURE_SECOND")
+        self.assertEqual(piped.returncode, 2 if pipe_refused else 0, piped.stderr)
+
+    def assert_before(self):
+        now = self.pinned_bytes()
+        self.assertEqual({k: digest(v) for k, v in now.items()}, {k: digest(v) for k, v in self.before.items()})
+        self.assertEqual(self.pinned_modes(), self.before_modes)
+        if self.protocol_copy:
+            self.assertEqual(self.protocol_copy.read_bytes(), PROTOCOL_TEXT)
+            self.assertEqual(stat.S_IMODE(self.protocol_copy.stat().st_mode), 0o644)
+
+    def assert_upgraded(self):
+        now, before = self.pinned_bytes(), self.before
+        staged_protocol = (self.staged / "BUS-PROTOCOL.md").read_bytes()
+        self.assertEqual(now["currierforge.py"], CORE.read_bytes())
+        self.assertEqual(now["manifest.json"], before["manifest.json"].replace(self.old_pin.encode(), self.new_pin.encode()))
+        self.assertEqual(now["review.json"], self.new_review.read_bytes())
+        self.assertEqual(digest(now["review.json"]), self.new_review_pin)
+        self.assertEqual(now["BUS-PROTOCOL.md"], staged_protocol)
+        if self.layout == "constant":
+            self.assertEqual(before["bus.sh"].count(self.old_pin.encode()), 1)
+            self.assertEqual(now["bus.sh"], before["bus.sh"].replace(self.old_pin.encode(), self.new_pin.encode()))
+            self.assertEqual(now["bus.sh"], (self.staged / "bus.sh").read_bytes())
+        else:
+            self.assertEqual(now["bus.sh"], before["bus.sh"])
+        expected = json.loads(before["switch-state.json"])
+        expected.update(review_sha256=self.new_review_pin, manifest_sha256=digest(now["manifest.json"]))
+        for key, value in (("core_sha256", self.new_pin), ("protocol_sha256", digest(staged_protocol))):
+            if key in expected:
+                expected[key] = value
+        self.assertEqual(json.loads(now["switch-state.json"]), expected)
+        for name, path in self.pinned_paths().items():
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), self.before_modes[name], name)
+        if self.protocol_copy:
+            self.assertEqual(self.protocol_copy.read_bytes(), staged_protocol)
+
+    def test_upgrade_moves_exactly_the_pins_and_nothing_else(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                moved = {*self.pinned_paths().values(), self.protocol_copy}
+
+                def outside():
+                    return {
+                        str(folder / name): record for folder in self.tracked
+                        for name, record in snapshot_layout(folder).items()
+                        if folder / name not in moved and not name.startswith("upgrade-backup-")
+                    }
+
+                untouched = outside()
+                self.assertIn(str(self.switch_root / "kit" / "wake_check.py"), untouched)
+                self.assertIn(str(self.switch_root / "rollback-holder"), untouched)
+                self.assertIn(str(self.switch_root / "caller-0.original"), untouched)
+                result = json.loads(self.success(self.upgrade()))
+                self.assertEqual(result["status"], "upgraded")
+                self.assert_upgraded()
+                after = outside()
+                lock = after.pop(str(self.legacy_root / ".lock"))
+                self.assertEqual(after, untouched, "only the empty .lock may appear outside the pinned files")
+                self.assertEqual((lock["sha256"], lock["mode"]), (digest(b""), 0o600))
+                backup = self.backup()
+                self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o700)
+                saved = {path.name: path for path in backup.iterdir()}
+                self.assertEqual(set(saved), {*self.before, f"target-{self.new_pin}.json"})
+                for name, data in self.before.items():
+                    self.assertEqual(saved[name].read_bytes(), data, name)
+                for path in saved.values():
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
+                self.assertEqual(
+                    {name for name in snapshot_layout(self.switch_root) if name.startswith("upgrade-backup-")},
+                    {backup.name, *(f"{backup.name}/{name}" for name in saved)},
+                )
+                self.assertFalse(list(self.switch_root.glob(".currierforge-*")))
+                self.assertFalse(list(self.legacy_root.glob(".currierforge-*")))
+                self.assert_serves(pipe_refused=True)
+
+    def test_the_new_protocol_is_exactly_the_four_approved_edits(self):
+        expected = [("replace", [EXAMPLE_OLD], [EXAMPLE_NEW]), ("replace", [RULE_8_OLD], RULE_8_NEW.splitlines(True)),
+                    ("insert", [], (RULE_10 + RULE_11).splitlines(True))]
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                staged = (self.staged / "BUS-PROTOCOL.md").read_bytes()
+                self.success(self.upgrade())
+                installed = self.pinned_bytes()["BUS-PROTOCOL.md"]
+                self.assertEqual(installed, staged)
+                old, new = PROTOCOL_TEXT.splitlines(keepends=True), installed.splitlines(keepends=True)
+                edits = [(tag, old[i1:i2], new[j1:j2]) for tag, i1, i2, j1, j2
+                         in difflib.SequenceMatcher(a=old, b=new, autojunk=False).get_opcodes() if tag != "equal"]
+                self.assertEqual(edits, expected, "the protocol may change only by the three approved edits")
+                self.assertEqual(new[-len(expected[2][2]):], expected[2][2], "rules 10 and 11 must be appended at the end")
+                review = json.loads(self.pinned_bytes()["review.json"])
+                self.assertEqual(review["protocol_sha256"], digest(installed))
+
+    def test_stage_derives_the_launcher_protocol_and_review_without_touching_the_installation(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                before = self.layout_now()
+                staged = self.stage()
+                self.assertEqual(self.layout_now()[: len(before)], before)
+                self.assertEqual(stat.S_IMODE(self.staged.stat().st_mode), 0o700)
+                launcher = (self.staged / "bus.sh").read_bytes()
+                if layout == "constant":
+                    self.assertEqual(launcher, self.before["bus.sh"].replace(self.old_pin.encode(), self.new_pin.encode()))
+                else:
+                    self.assertEqual(launcher, self.before["bus.sh"])
+                self.assertEqual(staged["launcher_sha256"], digest(launcher))
+                old_review, new_review = json.loads(self.before["review.json"]), json.loads(self.new_review.read_bytes())
+                moved = {key for key in {*old_review, *new_review} if old_review.get(key) != new_review.get(key)}
+                self.assertEqual(moved, {"core_sha256", "launcher", "protocol_sha256"})
+                self.assertEqual(new_review["launcher"], {"path": str(self.staged / "bus.sh"), "sha256": digest(launcher)})
+                self.assertEqual(new_review["core_sha256"], self.new_pin)
+                self.assertEqual(new_review["protocol_sha256"], digest((self.staged / "BUS-PROTOCOL.md").read_bytes()))
+                self.assertEqual(staged["review_sha256"], digest(self.new_review.read_bytes()))
+                inside = self.switch_root / "inside"
+                other_format = self.root / "other-format" / "currierforge.py"
+                other_format.parent.mkdir()
+                other_format.write_bytes(CORE.read_bytes().replace(b"SCHEMA_VERSION = 3", b"SCHEMA_VERSION = 4", 1))
+                for label, args in (
+                    ("existing output", ("--out", self.staged)),
+                    ("inside the switch root", ("--out", inside)),
+                    ("inside the legacy root", ("--out", self.legacy_root / "inside")),
+                    ("relative output", ("--out", "relative-out")),
+                    ("another store format", ("--out", self.root / "fresh", "--core", other_format,
+                                              "--core-sha256", file_hash(other_format))),
+                    ("wrong old core", ("--out", self.root / "fresh", "--old-core-sha256", "0" * 64)),
+                    ("same old and new core", ("--out", self.root / "fresh", "--old-core-sha256", self.new_pin)),
+                ):
+                    with self.subTest(refusal=label):
+                        arguments = dict(zip(args[::2], args[1::2]))
+                        base = {"--core": self.new_core, "--core-sha256": self.new_pin, "--old-core-sha256": self.old_pin}
+                        flat = [item for pair in {**base, **arguments}.items() for item in pair]
+                        self.assert_unchanged_by(lambda flat=flat: self.switch_command("upgrade-stage", *flat))
+                        self.assertFalse((self.root / "fresh").exists())
+
+    def test_preflight_prints_the_plan_and_changes_nothing(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                before = self.layout_now()
+                result = json.loads(self.success(self.upgrade(check=True)))
+                self.assertEqual(self.layout_now(), before)
+                self.assertEqual((result["status"], result["direct_cores"]), ("ready", 0))
+                order = result["order"]
+                self.assertEqual((order[0], order[-1]), ("switch-state.json", "switch-state.json"))
+                middle = order[1:-1]
+                self.assertEqual(set(middle), set(self.before) - {"switch-state.json"})
+                self.assertLess(middle.index("bus.sh"), middle.index("currierforge.py"))
+                self.assertLess(middle.index("currierforge.py"), middle.index("manifest.json"))
+                self.assertLess(middle.index("manifest.json"), middle.index("review.json"))
+                for name, data in self.before.items():
+                    self.assertEqual(result["files"][name]["now"], digest(data), name)
+                self.assertEqual(result["files"]["currierforge.py"]["now"], self.old_pin)
+                self.assertEqual(result["files"]["currierforge.py"]["after"], self.new_pin)
+                self.assertEqual(result["files"]["review.json"]["after"], self.new_review_pin)
+                self.assertEqual(result["files"]["BUS-PROTOCOL.md"]["now"], digest(PROTOCOL_TEXT))
+                self.assertEqual(result["files"]["BUS-PROTOCOL.md"]["after"], digest((self.staged / "BUS-PROTOCOL.md").read_bytes()))
+                self.assertEqual(result["unexpected"], ["currierforge.sqlite3"])
+                self.assertEqual(result["protocol_copy"]["now"], digest(PROTOCOL_TEXT))
+                self.assertEqual(result["protocol_copy"]["after"], result["files"]["BUS-PROTOCOL.md"]["after"])
+                self.assertEqual(result["backup"], str(self.backup()))
+                self.assertFalse(self.backup().exists())
+
+    def disagreements(self, layout):
+        fake = "0" * 63 + "1"
+        paths = self.pinned_paths()
+
+        def state(**changes):
+            return lambda: self.edit_json(paths["switch-state.json"], lambda data: data.update(changes))
+
+        def review(change):
+            def run():
+                self.edit_json(paths["review.json"], change)
+                self.edit_json(paths["switch-state.json"], lambda data: data.update(review_sha256=file_hash(paths["review.json"])))
+            return run
+
+        def manifest():
+            self.edit_json(paths["manifest.json"], lambda data: data.update(core_sha256=fake))
+            self.edit_json(paths["switch-state.json"], lambda data: data.update(manifest_sha256=file_hash(paths["manifest.json"])))
+
+        def constant():
+            launcher = paths["bus.sh"]
+            launcher.write_bytes(launcher.read_bytes().replace(self.old_pin.encode(), fake.encode()))
+            review(lambda data: data["launcher"].update(sha256=file_hash(launcher)))()
+
+        cases = {
+            "core file": lambda: paths["currierforge.py"].write_bytes(self.old_core + b"\n# drift\n"),
+            "protocol file": lambda: paths["BUS-PROTOCOL.md"].write_bytes(PROTOCOL_TEXT + b"drift\n"),
+            "manifest file": lambda: paths["manifest.json"].write_bytes(paths["manifest.json"].read_bytes() + b" "),
+            "review file": lambda: paths["review.json"].write_bytes(paths["review.json"].read_bytes() + b" "),
+            "manifest pin in the state": state(manifest_sha256=fake),
+            "review pin in the state": state(review_sha256=fake),
+            "core pin in the manifest": manifest,
+            "core pin in the review": review(lambda data: data.update(core_sha256=fake)),
+            "launcher pin in the review": review(lambda data: data["launcher"].update(sha256=fake)),
+            "protocol pin in the review": review(lambda data: data.update(protocol_sha256=fake)),
+            "phase": state(phase="paused"),
+            "directory identity": state(new_directory=[0, 0]),
+        }
+        if layout == "constant":
+            cases["core constant in the launcher"] = constant
+        else:
+            cases["core pin in the state"] = state(core_sha256=fake)
+            cases["protocol pin in the state"] = state(protocol_sha256=fake)
+            cases["launcher file"] = lambda: paths["bus.sh"].write_bytes(paths["bus.sh"].read_bytes() + b"# drift\n")
+        return cases
+
+    def edit_json(self, path, change):
+        data = json.loads(path.read_bytes())
+        change(data)
+        path.write_bytes(json_text(data))
+
+    def test_preflight_and_upgrade_refuse_when_any_real_pin_disagrees_and_change_nothing(self):
+        for layout in LAYOUTS:
+            self.prepare_switched(layout)
+            self.stage()
+            for label, damage in self.disagreements(layout).items():
+                with self.subTest(layout=layout, pin=label):
+                    self.restore(self.base)
+                    damage()
+                    self.assert_unchanged_by(lambda: self.upgrade(check=True))
+                    self.assert_unchanged_by(self.upgrade)
+                    self.assertFalse(self.backup().exists())
+
+    def test_upgrade_refuses_wrong_inputs_and_changes_nothing(self):
+        for layout in LAYOUTS:
+            self.prepare_switched(layout)
+            self.stage()
+            wrong = self.root / "wrong-core" / "currierforge.py"
+            wrong.parent.mkdir()
+            wrong.write_bytes(CORE.read_bytes() + b"\n# not the pinned bytes\n")
+            other_format = self.root / "other-format" / "currierforge.py"
+            other_format.parent.mkdir()
+            other_format.write_bytes(CORE.read_bytes().replace(b"SCHEMA_VERSION = 3", b"SCHEMA_VERSION = 4", 1))
+            zone = {"placement_zone": "Etc/GMT+5"}
+
+            def repinned():
+                self.edit_json(self.staged / "review.json", lambda data: data.update(zone))
+                return {"review_pin": file_hash(self.staged / "review.json")}
+
+            cases = (
+                ("wrong new core bytes", {"core": wrong}, None),
+                ("another store format", {"core": other_format, "core_pin": file_hash(other_format)}, None),
+                ("wrong review pin", {"review_pin": "0" * 64}, None),
+                ("wrong old core pin", {"old_pin": "0" * 64}, None),
+                ("same old and new core", {"core_pin": self.old_pin}, None),
+                ("review that changes more than it may", None, repinned),
+                ("review bytes changed after staging", {}, lambda: (self.staged / "review.json").write_bytes(
+                    (self.staged / "review.json").read_bytes() + b" ")),
+                ("staged launcher differs", {}, lambda: (self.staged / "bus.sh").write_bytes(
+                    (self.staged / "bus.sh").read_bytes() + b"# drift\n")),
+                ("staged protocol differs", {}, lambda: (self.staged / "BUS-PROTOCOL.md").write_bytes(
+                    (self.staged / "BUS-PROTOCOL.md").read_bytes() + b"drift\n")),
+                ("database sidecar present", {}, lambda: (self.switch_root / "store" / "currierforge.sqlite3-journal").write_bytes(b"x")),
+                ("protocol copy is neither version", {}, lambda: self.protocol_copy.write_bytes(PROTOCOL_TEXT + b"drift\n")),
+            )
+            for label, options, damage in cases:
+                with self.subTest(layout=layout, case=label):
+                    self.restore(self.base)
+                    extra = damage() if damage else None
+                    options = options if options is not None else extra
+                    self.assert_unchanged_by(lambda options=options: self.upgrade(plan={"wait": 1}, **options))
+                    self.assertFalse(self.backup().exists())
+
+    def test_a_directly_started_core_blocks_the_upgrade_until_it_ends(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                core = self.switch_root / "currierforge.py"
+                sleeper = self.spawn((sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)", core))
+                self.assertEqual(json.loads(self.success(self.upgrade(check=True)))["direct_cores"], 1)
+                refused = self.assert_unchanged_by(lambda: self.upgrade(plan={"wait": 1}))
+                self.assertIn(b"directly started core", refused.stderr)
+                self.assertFalse(self.backup().exists())
+                sleeper.kill()
+                sleeper.wait()
+                self.restore(self.base)
+                brief = self.spawn((sys.executable, "-I", "-B", "-c", "import time; time.sleep(1.5)", core))
+                self.success(self.upgrade())
+                self.assertIsNotNone(brief.poll())
+                self.assert_upgraded()
+
+    def test_a_lock_held_by_someone_else_times_out_and_changes_nothing(self):
+        for layout in LAYOUTS:
+            self.prepare_switched(layout)
+            self.stage()
+            lock = self.switch_root / "cutover.lock"
+            for label, kind, check in (("a post holds the lock", fcntl.LOCK_SH, False),
+                                       ("another upgrade holds the lock", fcntl.LOCK_EX, True)):
+                with self.subTest(layout=layout, held=label), lock.open("rb") as held:
+                    fcntl.flock(held, kind)
+                    refused = self.assert_unchanged_by(lambda check=check: self.upgrade(check=check, plan={"wait": 1}))
+                    self.assertIn(b"retry", refused.stderr)
+                    self.assertFalse(self.backup().exists())
+                    if kind == fcntl.LOCK_SH:
+                        self.success(self.upgrade(check=True, plan={"wait": 1}))
+
+    def test_a_post_running_when_the_upgrade_starts_is_stored_and_the_upgrade_waits(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                hold = self.root / "hold-post"
+                before = self.events()
+                post = self.spawn((
+                    "/bin/bash", self.live_launcher, "post", "--from", "FIXTURE_SENDER", "--to", AUDIENCE,
+                    "--thread", THREAD, "--type", "TASK", "--body", "In flight when the upgrade starts.",
+                ), FIXTURE_HOLD=str(hold))
+                self.wait_for(Path(str(hold) + ".started"))
+                upgrade = self.spawn((
+                    sys.executable, "-I", "-B", SWITCH, "upgrade", "--legacy-root", self.legacy_root,
+                    "--root", self.switch_root, *self.core_args(), "--review", self.new_review,
+                    "--review-sha256", self.new_review_pin, *self.copy_args(),
+                ))
+                time.sleep(1.0)
+                self.assertIsNone(upgrade.poll(), "the upgrade did not wait for the running post")
+                self.assertEqual(self.pinned_bytes()["currierforge.py"], self.old_core)
+                self.assertFalse(self.backup().exists())
+                hold.touch()
+                posted = self.finish(post)
+                self.assertEqual(posted.returncode, 0, posted.stderr)
+                done = self.finish(upgrade)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(json.loads(done.stdout)["status"], "upgraded")
+                message = posted.stdout.strip().decode("ascii")
+                self.assertEqual(self.events()[: len(before)], before)
+                self.assertIn((message, "post"), self.events())
+                self.assert_upgraded()
+
+    def discover_writes(self):
+        log = self.root / "writes.log"
+        self.success(self.upgrade(plan={"log": str(log)}))
+        writes = log.read_text(encoding="utf-8").splitlines()
+        self.restore(self.base)
+        return writes
+
+    def test_posts_during_the_window_exit_75_and_nothing_is_stored(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                writes = self.discover_writes()
+                state_path = str(self.switch_root / "switch-state.json")
+                gate = writes.index(state_path) + 1
+                marker, release = self.root / "paused", self.root / "release"
+                upgrade = self.spawn((
+                    sys.executable, "-I", "-B", "-c", UPGRADE_RUNNER,
+                    json.dumps({"pause_after": gate + 1, "marker": str(marker), "release": str(release)}),
+                    SWITCH, "upgrade", "--legacy-root", self.legacy_root, "--root", self.switch_root,
+                    *self.core_args(), "--review", self.new_review, "--review-sha256", self.new_review_pin,
+                    *self.copy_args(),
+                ))
+                self.wait_for(marker)
+                self.assertEqual(json.loads((self.switch_root / "switch-state.json").read_bytes())["phase"], "upgrading")
+                self.assert_closed()
+                read = self.call_installed("read", "--open", "--to", "FIXTURE_FIRST")
+                self.refused(read, 75)
+                release.touch()
+                done = self.finish(upgrade)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assert_upgraded()
+                self.assert_serves(pipe_refused=True)
+
+    def test_an_old_launcher_resumed_after_the_upgrade_refuses(self):
+        self.prepare_switched("constant")
+        stale = self.root / "stale-launcher.sh"
+        stale.write_bytes(self.live_launcher.read_bytes())
+        stale.chmod(0o750)
+        self.stage()
+        self.success(self.upgrade())
+        store = self.switch_root / "store"
+        before = snapshot_files(store), snapshot_files(self.switch_root)
+        for args in (("post", "--from", "FIXTURE_SENDER", "--to", AUDIENCE, "--thread", THREAD, "--body", "Stale."),
+                     ("read", "--open", "--to", "FIXTURE_FIRST")):
+            result = self.invoke(("/bin/bash", stale, *args))
+            self.refused(result)
+            self.assertIn(b"pin", result.stderr)
+        self.assertEqual((snapshot_files(store), snapshot_files(self.switch_root)), before)
+
+    def test_a_kill_after_every_write_closes_the_bus_and_upgrade_and_rollback_both_finish(self):
+        for layout in LAYOUTS:
+            self.prepare_switched(layout)
+            self.stage()
+            writes = self.discover_writes()
+            state_path = str(self.switch_root / "switch-state.json")
+            gates = [index + 1 for index, name in enumerate(writes) if name == state_path]
+            self.assertEqual(len(gates), 2, writes)
+            for name in ("bus.sh", "currierforge.py", "manifest.json", "BUS-PROTOCOL.md", "review.json"):
+                inside = [i + 1 for i, path in enumerate(writes) if path == str(self.pinned_paths()[name])]
+                if layout == "state" and name == "bus.sh":
+                    self.assertEqual(inside, [])
+                else:
+                    self.assertEqual(len(inside), 1, name)
+                    self.assertTrue(gates[0] < inside[0] < gates[1], name)
+            self.assertEqual(writes[-1], str(self.protocol_copy))
+            made = writes.index(str(self.backup())) + 1
+            for point in range(1, len(writes) + 1):
+                with self.subTest(layout=layout, point=point, write=Path(writes[point - 1]).name):
+                    self.restore(self.base)
+                    killed = self.upgrade(plan={"kill_after": point})
+                    self.assertEqual(killed.returncode, 93, killed.stderr)
+                    if gates[0] <= point < gates[1]:
+                        self.assert_closed()
+                    else:
+                        self.success(self.post("Open outside the window."))
+                    stopped = self.capture()
+                    again = self.upgrade()
+                    self.assertEqual(again.returncode, 0, again.stderr)
+                    self.assert_upgraded()
+                    self.assert_serves(pipe_refused=True)
+                    self.restore(stopped)
+                    undone = self.rollback()
+                    if point < made:
+                        self.refused(undone)
+                        self.assertFalse(self.backup().exists())
+                    else:
+                        self.assertEqual(undone.returncode, 0, undone.stderr)
+                    self.assert_before()
+                    self.assert_serves(pipe_refused=False)
+
+    def test_a_file_that_is_neither_old_nor_new_stops_both_commands(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                writes = self.discover_writes()
+                gate = writes.index(str(self.switch_root / "switch-state.json")) + 1
+                self.assertEqual(self.upgrade(plan={"kill_after": gate + 1}).returncode, 93)
+                (self.switch_root / "manifest.json").write_bytes(self.before["manifest.json"] + b" ")
+                self.assert_unchanged_by(self.upgrade)
+                self.assert_unchanged_by(self.rollback)
+
+    def test_old_rollback_and_resume_refuse_after_an_upgrade(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                for command in ("rollback", "resume"):
+                    for review, pin in ((self.review, file_hash(self.review)), (self.new_review, self.new_review_pin)):
+                        with self.subTest(command=command, review=review.parent.name):
+                            before = self.layout_now()
+                            result = self.invoke((
+                                sys.executable, "-I", "-B", SWITCH, command, "--legacy-root", self.legacy_root,
+                                "--root", self.switch_root, "--review", review, "--review-sha256", pin,
+                            ))
+                            self.refused(result)
+                            self.assertEqual(self.layout_now(), before)
+                            if review == self.new_review:
+                                self.assertIn(b"upgrade-rollback", result.stderr)
+                self.assert_upgraded()
+                self.assert_serves(pipe_refused=True)
+
+    def test_after_the_upgrade_recipients_are_checked_and_older_messages_stay_usable(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                store = self.switch_root / "store"
+                before, files = self.events(), snapshot_files(store)
+                piped = self.post("Pipe must be refused.", to="FIXTURE_FIRST|FIXTURE_SECOND")
+                self.refused(piped, 2)
+                self.assertEqual(snapshot_files(store), files)
+                posted = self.success(self.post("Comma list.", to="FIXTURE_FIRST,FIXTURE_SECOND")).strip().decode("ascii")
+                for recipient in ("FIXTURE_FIRST", "FIXTURE_SECOND"):
+                    pending = self.success(self.call_installed("read", "--open", "--to", recipient))
+                    self.assertIn(f"### {posted}".encode("ascii"), pending.splitlines(), recipient)
+                self.assertIn(BODY, self.success(self.call_installed("fetch", PARENT_ID, "--to", "FIXTURE_FIRST", "--raw")))
+                after_post = self.events()
+                self.assertEqual(after_post[: len(before)], before)
+                self.assertEqual(after_post[len(before):], [(posted, "post")])
+                self.success(self.call_installed("ack", QUEUED_ID, "--from", "FIXTURE_SECOND"))
+                after_ack = self.events()
+                self.assertEqual(after_ack[: len(after_post)], after_post)
+                self.assertEqual(len(after_ack), len(after_post) + 1)
+
+    def test_rollback_restores_every_pinned_file_and_the_old_core_serves(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                written = self.success(self.post("Written by the new core.")).strip().decode("ascii")
+                result = json.loads(self.success(self.rollback()))
+                self.assertEqual(result["status"], "rolled back")
+                self.assert_before()
+                self.assertTrue(self.backup().is_dir())
+                pending = self.success(self.call_installed("read", "--open", "--to", "FIXTURE_FIRST"))
+                self.assertIn(f"### {written}".encode("ascii"), pending.splitlines())
+                self.assert_serves(pipe_refused=False)
+                again = json.loads(self.success(self.rollback()))
+                self.assertEqual(again["status"], "already rolled back")
+                self.assert_before()
+                self.success(self.upgrade())
+                self.assert_upgraded()
+
+    def test_rollback_from_a_damaged_backup_refuses_and_changes_nothing(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                for name in ("bus.sh", "currierforge.py"):
+                    damaged = self.backup() / name
+                    keep, mode = damaged.read_bytes(), stat.S_IMODE(damaged.stat().st_mode)
+                    damaged.write_bytes(keep[:-40] + b"x" * 40)
+                    try:
+                        self.assertNotEqual(damaged.read_bytes(), keep)
+                        self.assert_unchanged_by(self.rollback)
+                    finally:
+                        damaged.write_bytes(keep)
+                        damaged.chmod(mode)
+                self.success(self.rollback())
+
+    def test_an_installed_file_edited_after_the_upgrade_stops_rollback_and_a_repeat(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                for edited in (self.legacy_root / "BUS-PROTOCOL.md", self.legacy_root / "bus.sh"):
+                    keep, mode = edited.read_bytes(), stat.S_IMODE(edited.stat().st_mode)
+                    edited.write_bytes(keep + b"\n# edited by someone\n")
+                    try:
+                        for run in (self.rollback, self.upgrade):
+                            result = self.assert_unchanged_by(run)
+                            self.assertIn(edited.name.encode(), result.stderr, "the refusal must name the file")
+                    finally:
+                        edited.write_bytes(keep)
+                        edited.chmod(mode)
+                self.success(self.rollback())
+
+    def test_a_new_core_with_another_store_format_is_refused(self):
+        self.prepare_switched(LAYOUTS[0])
+        self.stage()
+        data = self.new_core.read_bytes()
+        self.assertEqual(data.count(b"\nSCHEMA_VERSION = 3\n"), 1)
+        other = self.root / "store-format-4" / "currierforge.py"
+        other.parent.mkdir()
+        other.write_bytes(data.replace(b"\nSCHEMA_VERSION = 3\n", b"\nSCHEMA_VERSION = 4\n"))
+        args = self.core_args(core=other, core_pin=digest(other.read_bytes()))
+        self.assert_unchanged_by(lambda: self.switch_command("upgrade-stage", *args, "--out", self.root / "staged-4"))
+        self.assertFalse((self.root / "staged-4").exists())
+        self.assert_unchanged_by(lambda: self.upgrade(core=other, core_pin=digest(other.read_bytes())))
+
+    def test_a_failure_in_the_middle_keeps_the_bus_closed_and_rollback_restores_every_byte(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                before, modes = self.pinned_bytes(), self.pinned_modes()
+                largest = self.root / "largest-core" / "currierforge.py"
+                largest.parent.mkdir()
+                largest.write_bytes(self.new_core.read_bytes() + b"#" * (max(map(len, before.values())) + 4096) + b"\n")
+                core = {"core": largest, "core_pin": digest(largest.read_bytes())}
+                self.stage(**core)
+                limit = len(largest.read_bytes()) - 1
+                result = self.invoke((
+                    sys.executable, "-I", "-B", "-c", SMALL_FILES_RUNNER, str(limit), SWITCH, "upgrade",
+                    "--legacy-root", self.legacy_root, "--root", self.switch_root, *self.core_args(**core),
+                    "--review", self.new_review, "--review-sha256", self.new_review_pin, *self.copy_args(),
+                ))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                stopped = self.pinned_bytes()
+                self.assertEqual(stopped["bus.sh"] != before["bus.sh"], layout == "constant",
+                                 ("the fault must hit after the launcher", result.stderr[-300:]))
+                self.assertEqual(stopped["currierforge.py"], before["currierforge.py"], "the core must still be old")
+                self.assertEqual(json.loads(stopped["switch-state.json"])["phase"], "upgrading")
+                self.assertIn(b"CLOSED FOR EVERYBODY", result.stderr)
+                self.assertIn(b"upgrade-rollback", result.stderr)
+                self.assert_closed()
+                self.success(self.rollback())
+                self.assertEqual((self.pinned_bytes(), self.pinned_modes()), (before, modes))
+
+    def test_a_core_started_on_the_legacy_folder_refuses_after_the_upgrade(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                store = self.switch_root / "store"
+                before, modes, stored = self.pinned_bytes(), self.pinned_modes(), snapshot_files(store)
+                self.success(self.upgrade())
+                legacy, stored = snapshot_files(self.legacy_root), snapshot_files(store)
+                direct = self.invoke((
+                    sys.executable, "-I", "-B", self.switch_root / "currierforge.py", "post", "--from", "FIXTURE_SENDER",
+                    "--to", AUDIENCE, "--thread", THREAD, "--type", "TASK", "--body", "Never stored in the legacy folder.",
+                ), store=self.legacy_root)
+                self.refused(direct)
+                self.assertEqual(snapshot_files(self.legacy_root), legacy)
+                self.assertEqual(snapshot_files(store), stored)
+                lock = self.legacy_root / ".lock"
+                self.assertEqual(lock.read_bytes(), b"")
+                self.success(self.rollback())
+                self.assertEqual((self.pinned_bytes(), self.pinned_modes()), (before, modes))
+                self.assertEqual(snapshot_files(store), stored)
+                self.assertEqual(lock.read_bytes(), b"", "rollback leaves the protective .lock in place")
+
+    def test_a_second_upgrade_changes_nothing(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                self.success(self.upgrade())
+                before = self.layout_now()
+                self.assertEqual(json.loads(self.success(self.upgrade()))["status"], "already upgraded")
+                self.assertEqual(self.layout_now(), before)
+
+    def test_the_guard_pin_and_the_guarded_stores_survive_the_upgrade_and_the_rollback(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout, guarded=True)
+                self.stage()
+                claim = self.switch_root / "tools" / "identity" / "claim.py"
+                guard = claim.read_bytes()
+                for step in (self.upgrade, self.rollback):
+                    self.success(step())
+                    state = json.loads((self.switch_root / "switch-state.json").read_bytes())
+                    self.assertEqual(state["guarded_stores"], [str(self.root / "guarded-store")])
+                    self.assertEqual(state.get("guard_sha256"), digest(guard) if layout == "state" else None)
+                    self.assertEqual(claim.read_bytes(), guard)
+                self.assert_before()
+
+    def test_the_protocol_copy_is_written_last_after_the_bus_is_open(self):
+        for layout in LAYOUTS:
+            with self.subTest(layout=layout):
+                self.prepare_switched(layout)
+                self.stage()
+                writes = self.discover_writes()
+                self.assertEqual(writes[-1], str(self.protocol_copy))
+                self.assertEqual(self.upgrade(plan={"kill_after": len(writes) - 1}).returncode, 93)
+                self.assertEqual(self.protocol_copy.read_bytes(), PROTOCOL_TEXT)
+                self.assertEqual(self.pinned_bytes()["currierforge.py"], CORE.read_bytes())
+                self.assert_serves(pipe_refused=True)
+                self.assertEqual(json.loads(self.success(self.upgrade()))["status"], "already upgraded")
+                self.assert_upgraded()
+                self.assertEqual(self.rollback(plan={"kill_after": 1}).returncode, 93)
+                self.assertEqual(self.protocol_copy.read_bytes(), (self.staged / "BUS-PROTOCOL.md").read_bytes())
+                self.success(self.rollback())
+                self.assert_before()
+
+    def test_the_new_core_reads_what_the_old_core_wrote_and_the_other_way_round(self):
+        old_core, new_core = self.root / "cores" / "old" / "currierforge.py", self.root / "cores" / "new" / "currierforge.py"
+        for path, data in ((old_core, old_core_bytes()), (new_core, CORE.read_bytes())):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(data)
+        stores = {"old": self.root / "store-old", "new": self.root / "store-new"}
+        cores = {"old": old_core, "new": new_core}
+        ids = {}
+        for kind, store in stores.items():
+            store.mkdir(mode=0o700)
+            written = self.success(self.invoke((sys.executable, "-I", "-B", cores[kind], "post", *POST_ARGS,
+                                                "--type", "TASK", "--body", f"Written by the {kind} core."), store=store))
+            ids[kind] = written.strip().decode("ascii")
+
+        def schema(store):
+            with sqlite3.connect((store / "currierforge.sqlite3").as_uri() + "?mode=ro", uri=True) as db:
+                return (
+                    db.execute("PRAGMA application_id").fetchone(), db.execute("PRAGMA user_version").fetchone(),
+                    db.execute("PRAGMA journal_mode").fetchone(),
+                    db.execute("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name").fetchall(),
+                )
+
+        self.assertEqual(schema(stores["old"]), schema(stores["new"]))
+        self.assertEqual(schema(stores["old"])[:2], ((0x43524647,), (3,)))
+        for reader, writer in (("new", "old"), ("old", "new")):
+            output = self.success(self.invoke((sys.executable, "-I", "-B", cores[reader], "read", "--open", "--to",
+                                               "FIXTURE_FIRST", "--thread", THREAD), store=stores[writer]))
+            self.assertIn(f"### {ids[writer]}".encode("ascii"), output.splitlines())
+            self.success(self.invoke((sys.executable, "-I", "-B", cores[reader], "post", *POST_ARGS, "--type", "TASK",
+                                      "--body", f"Added by the {reader} core."), store=stores[writer]))
+            self.assertEqual(schema(stores[writer]), schema(stores["old"]))
 
 
 if __name__ == "__main__":
