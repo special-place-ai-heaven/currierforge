@@ -930,6 +930,37 @@ class RelayTests(unittest.TestCase):
                 self.assertEqual(writes, [], "the relay wrote after its store file was swapped")
                 self.assertEqual({path: path.read_bytes() for path in watched}, before)
 
+    @unittest.skipUnless(os.name == "posix", "Windows does not let anyone replace an open store")
+    def test_r1_store_replaced_during_a_submit_is_never_reported_as_accepted(self):
+        for point, stored in (("after BEGIN", 1), ("at COMMIT", 2)):
+            with self.subTest(point=point):
+                self.path = self.area / f"swap {point}" / "relay.sqlite"
+                self.reopen()
+                self.submit(self.fixture["task"])
+                old = self.path.with_name("old.sqlite")
+                other = self.area / f"swap {point} other" / "relay.sqlite"
+                self.open_relay(other).close()
+                replacement = other.read_bytes()
+                seen = []
+
+                def swap(statement):
+                    seen.append(statement.strip().upper())
+                    ready = seen[-1].startswith("COMMIT") if point == "at COMMIT" else len(seen) == 2
+                    if ready and not old.exists():
+                        os.link(self.path, old)
+                        os.replace(other, self.path)
+
+                session = self.session(LEAD)
+                self.relay._db.set_trace_callback(swap)
+                with self.assertRaises(self.RelayError) as refused:
+                    session.submit(wire(self.fixture["next_task"]))
+                self.relay._db.set_trace_callback(None)
+                self.assertEqual(refused.exception.code, "reconcile")
+                self.assertTrue(seen[0].startswith("BEGIN"))
+                count = self.relay._db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                self.assertEqual(count, stored, "only a commit that had already started may reach the old file")
+                self.assertEqual(self.path.read_bytes(), replacement)
+
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])
         page = self.pull(BUILDER)
