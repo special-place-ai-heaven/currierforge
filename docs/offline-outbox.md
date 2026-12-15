@@ -1,0 +1,60 @@
+# Offline outbox and local mapping
+
+`outbox.py` keeps a durable record of what one actor sends and receives, and maps each relay event to one message in a local CurrierForge store. It is a library for a future client. It opens no network connection, pairs nothing and holds no credentials. The caller carries bytes to and from a relay. See the [offline contract](offline-contract.md) for the message format.
+
+## Use
+
+```python
+from outbox import Outbox
+
+with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD", store=store_directory) as box:
+    position = box.enqueue(envelope)                     # saved before anything is sent
+    for position, raw in box.pending():
+        box.accept(position, submit(raw))                # your code returns the relay's event ID
+        box.materialize(position)                        # the sender's local copy
+    box.receive(event_id, raw_event)                     # saved before any local effect
+    box.apply(event_id)                                  # posted through the core, then mapped
+    box.capture()                                        # queue local seen, ack and done
+```
+
+- **Files.** Use absolute paths. `outbox_file` needs its own private directory, under the same storage rules as the [local relay](offline-contract.md#local-sqlite-relay). `store` is an existing private core directory. On Linux its mode must be `0700`. On Windows the outbox does not check the access list of `store`.
+- **One outbox per actor.** Give each actor its own outbox file, even when several actors use one device or one core store.
+- **After a restart.** Reopen with the same values. Send everything in `pending()` again with the same bytes, then finish everything in `unfinished()`. Repeating a completed call returns the same position or local ID.
+
+## Errors
+
+`OutboxError.code` is one of these values.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid` | The value, size, path or message type is not allowed. |
+| `forbidden` | The project, sender, audience or parent does not permit this event. |
+| `gap` | An earlier step or the parent is not finished. Nothing changed. Try again later. |
+| `conflict` | Evidence contradicts itself. When it concerns one event, that event stays on hold. |
+| `reconcile` | Evidence is missing, or the core store or outbox file was replaced. Stop and investigate. |
+| `incompatible` | The core store is not schema 3, or a command line would exceed 8,192 UTF-16 units. |
+| `unavailable` | The core was busy, timed out or failed. Try the same call again. |
+
+Every call first checks the profile, both files and all retained history.
+
+**Holds.** An event goes on hold when its evidence contradicts itself. Examples are other bytes for a known event ID, or a second event ID for a known inbound message or receipt. The saved bytes are never replaced. An unfinished reply or receipt also stops while the message it refers to is on hold. Nothing later in the same direction passes either kind of stop: `pending()` ends before it, and direct calls to `accept()`, `materialize()` and `apply()` return `conflict`. New events can still be saved behind it. Work that already finished keeps its local ID. There is no call that releases a hold.
+
+Calling `enqueue()` with changed bytes under a used request key is refused with `conflict`. The original stays pending and is not put on hold.
+
+## What it accepts
+
+- **Exact bytes.** Messages go through the core's `--body-file`, and the complete raw output is compared. The limit is 1,048,576 bytes for the whole envelope. Nothing is trimmed, converted or split.
+- **Not the Debian adapter.** The adapter changes newlines in body files and limits TASK, QUESTION and ANSWER to 3,000 bytes and REVIEW to 6,000. The outbox never calls it. REVIEW is not a version 1 type and is refused.
+- **Receipts.** `capture()` takes only real `seen`, `ack` and `done` commands by this actor on imported messages. A STATUS post with a parent is not supported and is not sent. If a receipt's message is not mapped yet or is on hold, capture stops there and returns that receipt's local ID as `waiting`.
+- **Audience.** A message that names its own sender as a recipient is refused whole. Nothing is dropped from an audience.
+
+## Limits
+
+- **No automatic restore.** A copied or restored outbox file or core store normally returns `reconcile`. Do not work around this. Resuming needs independent and continuous records since the snapshot, a certain clock, intact originals and a snapshot at most 30 days old. This library cannot check those conditions and has no restore call.
+- **Rollback in place.** If both files keep their identity and are rolled back together to a consistent earlier state, the library cannot tell. The same applies if the core loses a post and its request key before the local ID was recorded, and no later history shows the loss. A retry then creates a new local ID.
+- **Altered orphan.** If the core commits a post, its request key is lost and its text also changes before the ID is recorded, a retry does not recognize the old copy.
+- **Core schema.** The outbox reads the core database directly and read-only to check keys and receipt IDs. All writes use the core's commands. A new core schema needs a review here first.
+- **Not included.** Page validation, position confirmation, the 30-day replay window, retries with delay and notifications belong to later work. Record every event on a page before confirming any of it.
+- **Cost.** Each call rereads all retained history, so long histories make it slower.
+- **Interrupted setup.** If the first open is killed, the outbox file can be incomplete and later opens return `reconcile`. Remove that file only if no call on it ever succeeded.
+- **Leftover file.** A killed post can leave a private `body-` file beside the outbox. Delete it when no client is running.

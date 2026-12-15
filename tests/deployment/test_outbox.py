@@ -1,0 +1,574 @@
+"""Offline D1 checks against disposable stores and the real CurrierForge core."""
+
+import base64
+from contextlib import closing, contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from outbox import Outbox, OutboxError
+
+
+class Interrupted(BaseException):
+    pass
+
+
+APPLY_STEPS = ("attempting", "core_committed", "checked", "mapped")
+
+ROOT = Path(__file__).resolve().parents[2]
+CORE = ROOT / "currierforge.py"
+FIXTURE = Path(__file__).with_name("fixtures") / "v1.json"
+MAX_BYTES = 1_048_576
+BODY = "\ufeffcafé / cafe\u0301 / 🧪\r\n---\n===\r\nlast\rline\n\n".encode("utf-8")
+
+
+def wire(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def message(template, body=BODY, **fields):
+    return wire(dict(template, body_b64=base64.b64encode(body).decode("ascii"), **fields))
+
+
+def sized_message(template, size):
+    groups, extra = divmod(size - len(message(template, b"")), 4)
+    body = BODY.ljust(groups * 3 - 1, b"x") + b"\n"
+    return message(template, body, thread=template["thread"] + "x" * extra), body
+
+
+class OutboxTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = json.loads(FIXTURE.read_bytes())
+        self.task = message(self.fixture["task"])
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="D1 offline "))).resolve()
+        self.fresh()
+        env = {key: str(self.root) for key in (
+            "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_STATE_HOME", "TMP", "TEMP", "TMPDIR",
+        )}
+        env["BUS_DIR"] = str(self.root / "unused store")
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+
+    def tearDown(self):
+        self.assertFalse((self.root / "unused store").exists())
+
+    def core(self, *args):
+        process = subprocess.run(
+            [sys.executable, "-IB", str(CORE), *args], cwd=self.root,
+            env=dict(os.environ, BUS_DIR=str(self.store)), stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        return process.stdout
+
+    def rows(self, sql, args=()):
+        path = self.store / "currierforge.sqlite3"
+        if not path.exists():
+            return []
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute(sql, args).fetchall()
+
+    def history(self):
+        return (
+            self.rows("SELECT * FROM events ORDER BY sequence"),
+            self.rows("SELECT * FROM post_requests ORDER BY sender, request_id"),
+        )
+
+    def assert_task_frame(self, local_id, body=BODY, thread="demo"):
+        raw = self.core("fetch", local_id, "--to", "BUILDER", "--raw")
+        header = (
+            f"### {local_id}\nFROM: LEAD\nTO: BUILDER\nTHREAD: {thread}\nTYPE: TASK\n"
+            f"PRIORITY: normal\nSTATUS: OPEN\nRE: -\nBODY-LINES: {body.count(bytes([10])) + 1}\n---\n"
+        ).encode("utf-8")
+        self.assertEqual(raw, header + body + b"\n===\n")
+
+    def fresh(self):
+        base = Path(tempfile.mkdtemp(dir=self.root))
+        # Let the store create its private directory, including its Windows ACL.
+        self.path = base / "private" / "outbox.sqlite3"
+        self.store = base / "core store"
+        self.store.mkdir(mode=0o700)
+
+    def box(self, actor="BUILDER", **changes):
+        profile = dict(relay_id="r1", project="A", actor=actor, store=self.store,
+                       device="right" if actor == "BUILDER" else "left")
+        return Outbox(self.path, **(profile | changes))
+
+    @contextmanager
+    def interrupt(self, step):
+        def stop(box, name):
+            if name == step:
+                raise Interrupted(name)
+
+        with patch.object(Outbox, "_boundary", stop), self.assertRaisesRegex(Interrupted, f"^{step}$"):
+            yield
+
+    def receipt(self, name):
+        return wire(dict(self.fixture["receipts"][name], event="event-1"))
+
+    def manual_ack(self, parent):
+        return self.core("post", "--from", "BUILDER", "--to", "@ALL", "--type", "STATUS",
+                         "--status", "ACK", "--re", parent,
+                         "--body", f"BUILDER ACK on {parent}").decode().strip()
+
+    def sent(self, box):
+        position = box.enqueue(message(self.fixture["multi_task"]))
+        box.accept(position, "event-1")
+        return box.materialize(position)
+
+    def test_lost_acceptance_retries_the_original_bytes_and_position(self):
+        with self.box("LEAD") as box, self.interrupt("enqueued"):
+            box.enqueue(self.task)
+        with self.box("LEAD") as box:
+            [(position, original)] = box.pending()
+            self.assertEqual(original, self.task)
+            self.assertEqual(box.enqueue(self.task), position)
+            with self.assertRaises(OutboxError):
+                box.materialize(position)
+            self.assertEqual(self.history(), ([], []))
+            self.assertEqual(box.pending(), [(position, self.task)])
+            with self.interrupt("accepted"):
+                box.accept(position, "event-1")
+        with self.box("LEAD") as box:
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(box.unfinished()["outgoing"], [position])
+            self.assertEqual(box.accept(position, "event-1"), "replay")
+            self.assertEqual(self.history(), ([], []))
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(position, "event-2")
+            self.assertIsNone(box.local_id("event-2"))
+
+    def test_pending_key_cannot_replace_bytes(self):
+        with self.box("LEAD") as box:
+            pos = box.enqueue(self.task)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.enqueue(message(self.fixture["task"], BODY.rstrip()))
+            self.assertEqual(box.pending(), [(pos, self.task)])
+            self.assertEqual(self.history(), ([], []))
+
+    def test_held_parent_blocks_queued_ack_and_every_later_position(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            parent = box.apply("event-1")
+            self.core("ack", parent, "--from", "BUILDER")
+            [(ack,)] = self.rows("SELECT message_id FROM events WHERE operation='ack'")
+            [first] = box.capture()["captured"]
+            question = message(self.fixture["question"])
+            later = box.enqueue(question)
+            self.assertEqual(box.pending(), [(first, self.receipt("ack")), (later, question)])
+            before = self.history()
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.receive("event-1", message(self.fixture["task"], BODY[:-1]))
+        with self.box() as box:
+            with self.subTest(operation="poll"):
+                self.assertEqual(box.pending(), [])
+            with self.subTest(operation="accept"):
+                with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                    box.accept(first, "event-2")
+        with self.box() as box:
+            self.assertIsNone(box.event_id(ack))
+            self.assertIsNone(box.local_id("event-2"))
+            self.assertEqual(box.unfinished()["outgoing"], [])
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(self.history(), before)
+
+    def test_direct_accept_cannot_jump_over_a_held_position(self):
+        with self.box("LEAD") as box:
+            first = box.enqueue(self.task)
+            second_raw = message(self.fixture["next_task"])
+            second = box.enqueue(second_raw)
+            box.accept(first, "event-1")
+            self.assertEqual(box.pending(), [(second, second_raw)])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(first, "event-2")
+            before = box.unfinished()
+        with self.box("LEAD") as box:
+            self.assertEqual(box.pending(), [])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(second, "event-3")
+        with self.box("LEAD") as box:
+            self.assertEqual(box.unfinished(), before)
+            self.assertIsNone(box.local_id("event-3"))
+            with self.assertRaises(OutboxError):
+                box.materialize(second)
+            self.assertEqual(self.history(), ([], []))
+
+    def test_second_event_for_one_incoming_request_holds_the_first_after_restart(self):
+        with self.box() as box:
+            self.assertEqual(box.receive("event-1", self.task), "recorded")
+            self.assertEqual(box.receive("event-1", self.task), "replay")
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.receive("event-2", self.task)
+        with self.box() as box:
+            self.assertEqual(box.unfinished()["incoming"], ["event-1"])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.receive("event-1", self.task)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.apply("event-1")
+            self.assertIsNone(box.local_id("event-1"))
+            self.assertIsNone(box.local_id("event-2"))
+            self.assertEqual(self.history(), ([], []))
+
+    def test_post_restart_in_both_directions(self):
+        for actor in ("BUILDER", "LEAD"):
+            inbound = actor == "BUILDER"
+            for step in (("recorded",) if inbound else ("accepted",)) + APPLY_STEPS:
+                with self.subTest(actor=actor, step=step):
+                    self.fresh()
+                    with self.box(actor) as box:
+                        if not inbound:
+                            pos = box.enqueue(self.task)
+                        with self.interrupt(step):
+                            if inbound:
+                                box.receive("event-1", self.task)
+                                box.apply("event-1")
+                            else:
+                                box.accept(pos, "event-1")
+                                box.materialize(pos)
+                    before = self.history()
+                    committed = step in ("core_committed", "checked", "mapped")
+                    self.assertEqual(len(before[0]), int(committed))
+                    with self.box(actor) as box:
+                        key = "incoming" if inbound else "outgoing"
+                        self.assertEqual(box.unfinished()[key], [] if step == "mapped" else
+                                         ["event-1" if inbound else pos])
+                        self.assertEqual(box.capture()["captured"], [])
+                        if inbound:
+                            self.assertEqual(box.receive("event-1", self.task), "replay")
+                            local = box.apply("event-1")
+                            self.assertEqual(box.apply("event-1"), local)
+                        else:
+                            local = box.materialize(pos)
+                            self.assertEqual(box.materialize(pos), local)
+                        self.assertEqual(box.local_id("event-1"), local)
+                        self.assertEqual(box.event_id(local), "event-1")
+                        self.assertEqual(box.unfinished()[key], [])
+                        self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+                        self.assertEqual(box.pending(), [])
+                        box.check()
+                    if committed:
+                        self.assertEqual(self.history(), before)
+                    self.assertEqual(self.rows("SELECT message_id FROM events"), [(local,)])
+                    expected = "cf1-" + hashlib.sha256(wire(["r1", "A", "event-1"])).hexdigest()
+                    self.assertEqual(self.rows("SELECT request_id, message_id FROM post_requests"),
+                                     [(expected, local)])
+                    self.assert_task_frame(local)
+
+    def test_returned_receipt_restart_never_echoes(self):
+        for step in ("recorded", *APPLY_STEPS):
+            with self.subTest(step=step):
+                self.fresh()
+                with self.box("LEAD") as box:
+                    parent = self.sent(box)
+                    with self.interrupt(step):
+                        box.receive("event-2", self.receipt("ack"))
+                        box.apply("event-2")
+                before = self.history()
+                with self.box("LEAD") as box:
+                    self.assertEqual(box.capture()["captured"], [])
+                    local = box.apply("event-2")
+                    self.assertEqual(box.apply("event-2"), local)
+                    self.assertEqual(box.event_id(local), "event-2")
+                    self.assertEqual(box.local_id("event-2"), local)
+                    self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+                    self.assertEqual(box.pending(), [])
+                    box.check()
+                if step not in ("attempting", "recorded"):
+                    self.assertEqual(before, self.history())
+                self.assertEqual(self.rows("SELECT message_id, operation, sender, parent FROM events "
+                                           "WHERE message_id != ?", (parent,)),
+                                 [(local, "ack", "BUILDER", parent)])
+
+    def test_one_receipt_per_recipient_and_action(self):
+        with self.box("LEAD") as box:
+            parent = self.sent(box)
+            for number, name in enumerate(("seen", "ack", "done", "peer_done"), 2):
+                event = f"event-{number}"
+                raw = self.receipt(name)
+                self.assertEqual(box.receive(event, raw), "recorded")
+                local = box.apply(event)
+                self.assertEqual(box.receive(event, raw), "replay")
+                self.assertEqual(box.apply(event), local)
+            self.assertEqual(self.rows("SELECT sender, operation FROM events WHERE parent=? "
+                                       "ORDER BY sequence", (parent,)),
+                             [("BUILDER", "seen"), ("BUILDER", "ack"),
+                              ("BUILDER", "done"), ("PEER", "done")])
+            self.assertEqual(box.capture()["captured"], [])
+            self.assertEqual(box.pending(), [])
+
+    def test_receipt_recovery_ignores_parent_linked_status_post(self):
+        with self.box("LEAD") as box:
+            parent = self.sent(box)
+            manual = self.manual_ack(parent)
+            box.receive("event-2", self.receipt("ack"))
+            with self.interrupt("core_committed"):
+                box.apply("event-2")
+        before = self.history()
+        [(real,)] = self.rows("SELECT message_id FROM events WHERE operation='ack' AND parent=?",
+                              (parent,))
+        self.assertNotEqual(real, manual)
+        with self.box("LEAD") as box:
+            self.assertEqual(box.apply("event-2"), real)
+            self.assertEqual(box.event_id(real), "event-2")
+            self.assertIsNone(box.event_id(manual))
+            self.assertEqual(box.capture()["captured"], [])
+            self.assertEqual(box.pending(), [])
+        self.assertEqual(self.history(), before)
+
+    def test_capture_distinguishes_actors_on_one_device_and_ignores_manual_ack(self):
+        with self.box() as box:
+            box.receive("event-1", message(self.fixture["multi_task"]))
+            parent = box.apply("event-1")
+            manual = self.manual_ack(parent)
+            self.core("ack", parent, "--from", "PEER")
+            self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+            self.assertEqual(box.pending(), [])
+            self.core("ack", parent, "--from", "BUILDER")
+            [(real,)] = self.rows("SELECT message_id FROM events WHERE operation='ack' "
+                                  "AND sender='BUILDER' AND parent=?", (parent,))
+            [pos] = box.capture()["captured"]
+            self.assertEqual(box.pending(), [(pos, self.receipt("ack"))])
+            box.accept(pos, "event-2")
+            self.assertEqual(box.local_id("event-2"), real)
+            self.assertIsNone(box.event_id(manual))
+            self.assertEqual(box.capture()["captured"], [])
+
+    def test_missing_receipt_evidence_blocks_poll_and_accept_independently(self):
+        for operation in ("pending", "accept"):
+            for loss in ("DELETE FROM events WHERE operation='post'", "DELETE FROM post_requests",
+                         "DELETE FROM events WHERE operation='ack'"):
+                with self.subTest(operation=operation, loss=loss):
+                    self.fresh()
+                    with self.box() as box:
+                        box.receive("event-1", self.task)
+                        parent = box.apply("event-1")
+                        self.core("ack", parent, "--from", "BUILDER")
+                        [pos] = box.capture()["captured"]
+                        self.assertEqual(box.pending(), [(pos, self.receipt("ack"))])
+                        with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as db, db:
+                            db.execute("PRAGMA foreign_keys=OFF")
+                            self.assertEqual(db.execute(loss).rowcount, 1)
+                        before = self.history()
+                        with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+                            if operation == "pending":
+                                box.pending()
+                            else:
+                                box.accept(pos, "event-2")
+                        self.assertEqual(self.history(), before)
+                    with closing(sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)) as db:
+                        self.assertEqual(db.execute("SELECT event_id FROM outgoing WHERE position=?",
+                                                    (pos,)).fetchall(), [(None,)])
+                        self.assertIsNone(db.execute("SELECT 1 FROM mappings WHERE event_id='event-2'").fetchone())
+
+    def test_local_receipts_wait_for_mapping_and_capture_once(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            with self.interrupt("core_committed"):
+                box.apply("event-1")
+        [(parent,)] = self.rows("SELECT message_id FROM events")
+        self.core("seen", parent, "--from", "BUILDER")
+        [(seen,)] = self.rows("SELECT message_id FROM events WHERE operation='seen'")
+        with self.box() as box:
+            self.assertEqual(box.capture(), {"captured": [], "waiting": seen})
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(box.apply("event-1"), parent)
+            for action in ("ack", "done", "done"):
+                self.core(action, parent, "--from", "BUILDER")
+            before = self.history()
+            with self.interrupt("captured"):
+                box.capture()
+        with self.box() as box:
+            pending = box.pending()
+            self.assertEqual([raw for _, raw in pending],
+                             [self.receipt(name) for name in ("seen", "ack", "done")])
+            self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+            self.assertEqual(box.pending(), pending)
+            ids = self.rows("SELECT message_id FROM events WHERE parent=? ORDER BY sequence", (parent,))
+            for index, ((pos, _), (local,)) in enumerate(zip(pending, ids, strict=True), 2):
+                event = f"event-{index}"
+                self.assertEqual(box.accept(pos, event), "accepted")
+                self.assertEqual(box.local_id(event), local)
+                self.assertEqual(box.event_id(local), event)
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(self.history(), before)
+            box.check()
+
+    def test_local_receipt_acceptance_restart_keeps_the_existing_row(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            parent = box.apply("event-1")
+            self.core("ack", parent, "--from", "BUILDER")
+            [(local,)] = self.rows("SELECT message_id FROM events WHERE operation='ack'")
+            before = self.history()
+            [pos] = box.capture()["captured"]
+            self.assertEqual(box.pending(), [(pos, self.receipt("ack"))])
+            with self.interrupt("accepted"):
+                box.accept(pos, "event-2")
+        with self.box() as box:
+            self.assertEqual(box.accept(pos, "event-2"), "replay")
+            self.assertEqual(box.local_id("event-2"), local)
+            self.assertEqual(box.event_id(local), "event-2")
+            self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(self.history(), before)
+
+    def test_receipt_waits_for_accepted_parent_to_be_materialized(self):
+        with self.box("LEAD") as box:
+            pos = box.enqueue(self.task)
+            box.accept(pos, "event-1")
+            box.receive("event-2", self.receipt("ack"))
+            with self.assertRaisesRegex(OutboxError, "^gap$"):
+                box.apply("event-2")
+            self.assertIsNone(box.local_id("event-2"))
+            self.assertEqual(self.history(), ([], []))
+            parent = box.materialize(pos)
+            receipt = box.apply("event-2")
+            self.assertEqual(self.rows("SELECT parent FROM events WHERE message_id=?", (receipt,)),
+                             [(parent,)])
+            with self.assertRaisesRegex(OutboxError, "^(forbidden|conflict)$"):
+                box.receive("event-3", self.receipt("peer_done"))
+                box.apply("event-3")
+            self.assertEqual(len(self.history()[0]), 2)
+
+    def test_answer_uses_the_mapped_local_reference(self):
+        raw = message(self.fixture["answer"], parent="event-1")
+        with self.box("LEAD") as box:
+            box.receive("event-2", raw)
+            with self.assertRaisesRegex(OutboxError, "^gap$"):
+                box.apply("event-2")
+            self.assertEqual(self.history(), ([], []))
+            parent = self.sent(box)
+            reply = box.apply("event-2")
+            self.assertEqual(self.rows("SELECT reference FROM events WHERE message_id=?", (reply,)),
+                             [(parent,)])
+
+    def test_profile_and_store_are_bound_before_apply(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+        other = self.root / "other"
+        other.mkdir(mode=0o700)
+        for change in (dict(actor="PEER", device="right"), dict(device="third"),
+                       dict(project="B"), dict(relay_id="r2"), dict(store=other)):
+            with self.subTest(change=change), self.assertRaises(OutboxError):
+                with self.box(**change) as box:
+                    box.apply("event-1")
+        self.assertEqual(self.history(), ([], []))
+        with self.box() as box:
+            self.assert_task_frame(box.apply("event-1"))
+
+    def test_wrong_direction_and_wrong_project_have_no_effect(self):
+        with self.box() as box:
+            with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                box.enqueue(self.task)
+            for raw in (message(self.fixture["question"]), message(self.fixture["task"], project="B")):
+                with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                    box.receive("event-1", raw)
+            self.assertEqual(box.unfinished()["incoming"], [])
+            self.assertEqual(box.pending(), [])
+            self.assertEqual(self.history(), ([], []))
+
+    def test_self_and_mixed_self_audiences_are_refused_whole(self):
+        for audience in (["LEAD"], ["BUILDER", "LEAD"], ["LEAD", "BUILDER"]):
+            with self.subTest(audience=audience):
+                self.fresh()
+                raw = message(self.fixture["task"], to=audience)
+                with self.box("LEAD") as box:
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        box.enqueue(raw)
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        box.receive("event-1", raw)
+                with self.box("LEAD") as box:
+                    self.assertIsNone(box.local_id("event-1"))
+                    self.assertEqual(box.unfinished(), {"incoming": [], "outgoing": []})
+                    self.assertEqual(box.capture(), {"captured": [], "waiting": None})
+                    self.assertEqual(box.pending(), [])
+                    self.assertEqual(self.history(), ([], []))
+                    self.assertEqual(box.receive("event-1", message(self.fixture["question"])), "recorded")
+
+    def test_event_cannot_be_rebound_to_changed_bytes(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            local = box.apply("event-1")
+            before = self.history()
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.receive("event-1", message(self.fixture["task"], BODY[:-1]))
+            self.assertEqual(self.history(), before)
+            self.assert_task_frame(local)
+        with self.box() as box:
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.receive("event-1", self.task)
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.apply("event-1")
+            self.assertEqual(self.history(), before)
+
+    def test_recovery_requires_intact_core_proof(self):
+        for step in ("core_committed", "mapped"):
+            for sql, code in (
+                ("UPDATE events SET body = rtrim(body, char(10))", "conflict"),
+                ("DELETE FROM events", "reconcile"),
+                ("DELETE FROM post_requests", "reconcile"),
+                ("UPDATE post_requests SET request_id='other'", "reconcile|conflict"),
+            ):
+                with self.subTest(step=step, sql=sql):
+                    self.fresh()
+                    with self.box() as box:
+                        box.receive("event-1", self.task)
+                        with self.interrupt(step):
+                            box.apply("event-1")
+                    with closing(sqlite3.connect(self.store / "currierforge.sqlite3")) as db, db:
+                        db.execute("PRAGMA foreign_keys=OFF")
+                        self.assertEqual(db.execute(sql).rowcount, 1)
+                    damaged = self.history()
+                    with self.assertRaisesRegex(OutboxError, f"^({code})$"):
+                        with self.box() as box:
+                            box.apply("event-1")
+                    self.assertEqual(self.history(), damaged)
+
+    def test_replaced_core_at_same_path_requires_reconciliation(self):
+        with self.box() as box:
+            box.receive("event-1", self.task)
+            box.apply("event-1")
+        self.store.rename(self.root / "original")
+        self.store.mkdir(mode=0o700)
+        self.core("archive")
+        with self.assertRaisesRegex(OutboxError, "^reconcile$"):
+            with self.box() as box:
+                box.check()
+        self.assertEqual(self.history(), ([], []))
+
+    def test_core_preserves_bytes_beyond_adapter_limit_up_to_wire_limit(self):
+        template = self.fixture["task"]
+        large = BODY.ljust(3000, b"x") + b"\n"
+        maximum, body = sized_message(template, MAX_BYTES)
+        over, _ = sized_message(template, MAX_BYTES + 1)
+        self.assertEqual((len(maximum), len(over)), (MAX_BYTES, MAX_BYTES + 1))
+        for actor in ("BUILDER", "LEAD"):
+            for raw, expected in ((message(template, large), large), (maximum, body)):
+                with self.subTest(actor=actor, size=len(raw)):
+                    self.fresh()
+                    with self.box(actor) as box:
+                        with self.assertRaisesRegex(OutboxError, "^(invalid|incompatible)$"):
+                            if actor == "LEAD":
+                                box.enqueue(over)
+                            else:
+                                box.receive("event-1", over)
+                        self.assertEqual(box.pending(), [])
+                        self.assertEqual(box.unfinished()["incoming"], [])
+                        self.assertEqual(self.history(), ([], []))
+                        if actor == "LEAD":
+                            pos = box.enqueue(raw)
+                            self.assertEqual(box.pending(), [(pos, raw)])
+                            box.accept(pos, "event-1")
+                            local = box.materialize(pos)
+                        else:
+                            box.receive("event-1", raw)
+                            local = box.apply("event-1")
+                        self.assert_task_frame(local, expected, json.loads(raw)["thread"])
