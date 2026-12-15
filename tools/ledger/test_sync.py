@@ -204,6 +204,61 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(ledger.writes, [])
                 self.assertEqual(ledger.data, data)
 
+    def test_prose_that_names_the_marker_does_not_stop_the_write(self):
+        before = MANUAL + ("The rows between the `ledger-sync:` lines are automatic.\r\n"
+                           "Search for ledger-sync:start to find them. ledger-sync: is not a marker here.\r\n").encode()
+        after = b"\r\nSee `ledger-sync:end` above. Text after ledger-sync: stays as written.  \r\n"
+        ledger = Ledger(before + START + b"\n" + END + b"\n" + after)
+        self.assertEqual(sync(event(), ledger), "updated")
+        self.assertTrue(ledger.data.startswith(before + START + b"\n"))
+        self.assertTrue(ledger.data.endswith(b"\n" + END + b"\n" + after))
+        self.assertEqual(len(rows(ledger)), 1)
+        self.assertEqual((ledger.data.count(START), ledger.data.count(END)), (1, 1))
+        self.assert_no_write(ledger, event())
+        self.assertEqual(sync(event(run_id=102, sha=SECOND), ledger), "updated")
+        self.assertTrue(ledger.data.startswith(before + START + b"\n"))
+        self.assertTrue(ledger.data.endswith(b"\n" + END + b"\n" + after))
+        self.assertEqual((len(rows(ledger)), len(rows(ledger, SECOND))), (1, 1))
+
+    def test_complete_marker_quoted_inside_a_prose_line_does_not_stop_the_write(self):
+        before = MANUAL + (b"Keep `" + START + b"` and " + END + b" on their own lines.\r\n"
+                           b"A line such as: " + START + b"\r\n")
+        after = b"\r\nThe rows end at `" + END + b"`.\r\n"
+        ledger = Ledger(before + START + b"\n" + END + b"\n" + after)
+        self.assertEqual(sync(event(), ledger), "updated")
+        self.assertTrue(ledger.data.startswith(before + START + b"\n"))
+        self.assertTrue(ledger.data.endswith(b"\n" + END + b"\n" + after))
+        self.assertEqual(len(rows(ledger)), 1)
+        self.assertEqual((ledger.data.count(START), ledger.data.count(END)), (3, 3))
+        self.assert_no_write(ledger, event())
+
+    def test_malformed_or_extra_marker_comment_still_refuses_the_write(self):
+        pair = START + b"\n" + END + b"\n"
+        for name, data in (
+            ("no space, with a valid pair", MANUAL + b"<!--ledger-sync:start-->\n" + pair),
+            ("no space, as the only start", MANUAL + b"<!--ledger-sync:start-->\n" + END + b"\n"),
+            ("indented copy of the start", MANUAL + b"  " + START + b"\n" + pair),
+            ("indented copy of the end", MANUAL + pair + b"\t" + END + b"\r\n"),
+            ("indented, as the only start", MANUAL + b"    " + START + b"\n" + END + b"\n"),
+            ("space after the only start", MANUAL + START + b" \n" + END + b"\n"),
+            ("marker in a fenced block", MANUAL + b"```html\n" + START + b"\n```\n" + pair),
+            ("other name in a fenced block", MANUAL + pair + b"```\n<!-- ledger-sync:example -->\n```\n"),
+            ("wrong name before", MANUAL + b"<!-- ledger-sync:begin -->\n" + pair),
+            ("misspelled name after", MANUAL + pair + b"<!-- ledger-sync:strat -->\n"),
+            ("no name", MANUAL + b"<!-- ledger-sync: -->\r\n" + pair),
+            ("extra words", MANUAL + pair + b"<!-- ledger-sync:end of rows -->\n"),
+            ("second start", MANUAL + START + b"\n" + pair),
+            ("second end", MANUAL + pair + END + b"\n"),
+            ("misspelled start only", MANUAL + b"<!-- ledger-sync:star -->\n" + END + b"\n"),
+            ("misspelled end only", MANUAL + START + b"\n<!-- ledger-sync:ends -->\n"),
+        ):
+            with self.subTest(case=name):
+                ledger = Ledger(data)
+                with self.assertRaises(LedgerError):
+                    sync(event(run_id=102, sha=SECOND), ledger)
+                self.assertEqual(ledger.writes, [])
+                self.assertEqual(ledger.data, data)
+
     def assert_records(self, ledger, expected, sha=FIRST):
         actual = rows(ledger, sha)
         self.assertEqual(len(actual), len(expected))

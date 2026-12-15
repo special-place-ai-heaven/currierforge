@@ -16,6 +16,8 @@ The ledger needs these two lines once, each alone on its line and outside any co
 <!-- ledger-sync:end -->
 ```
 
+A line counts as a marker only if it holds nothing but one HTML comment that starts with `ledger-sync:`, so a sentence may mention or quote a marker. If such a line is extra, misspelled, indented or inside a code block, the tool writes nothing.
+
 The last line of a filled section is a SHA-256 digest of everything above it. The tool checks it each time it reads the page, also after a conflict. If a marker is missing, repeated or misplaced, or the section was edited in any way, the job fails and writes nothing. This catches accidental edits. It does not prove who wrote the section, because anyone who can edit the page can also compute a new digest.
 
 To recover, compare the section with the page's Git history and restore the last automatic version. If you delete everything between the markers instead, the rows on the page are lost and later events start a new table.
