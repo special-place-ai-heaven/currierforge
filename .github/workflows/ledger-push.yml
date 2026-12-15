@@ -1,0 +1,17 @@
+name: Ledger push
+
+on:
+  push:
+    branches-ignore: [wiki-ledger]
+    tags: ["**"]
+
+permissions: {}
+
+jobs:
+  signal:
+    if: github.repository == 'special-place-ai-heaven/currierforge'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Signal that a push happened
+        run: exit 0

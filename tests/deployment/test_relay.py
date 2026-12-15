@@ -2,7 +2,7 @@
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir, closing
+from contextlib import ExitStack, chdir, closing
 import csv
 from copy import deepcopy
 import hashlib
@@ -14,6 +14,7 @@ import re
 import secrets
 import sqlite3
 import subprocess
+import sys
 import tempfile
 from threading import Barrier
 import time
@@ -739,6 +740,95 @@ class RelayTests(unittest.TestCase):
         self.assertEqual([(item["event_id"], wire(item["payload"])) for item in page["entries"]], [(event, raw)])
         self.reopen()
         self.reject("forbidden", lambda: lead.lookup(raw))
+
+    RIVAL = (
+        "import sqlite3, sys\n"
+        "db = sqlite3.connect(sys.argv[1], timeout=0, isolation_level=None)\n"
+        "try:\n"
+        "    db.execute('BEGIN IMMEDIATE')\n"
+        "    db.execute('CREATE TABLE IF NOT EXISTS rival_rows(id INTEGER PRIMARY KEY)')\n"
+        "    db.executemany('INSERT INTO rival_rows VALUES (?)', [(None,)] * 3)\n"
+        "    db.commit()\n"
+        "    print('wrote 3 rows')\n"
+        "except sqlite3.OperationalError:\n"
+        "    print('locked out')\n"
+    )
+
+    def rival_process(self):
+        """Another process tries once, without waiting, to take the write lock and commit three rows."""
+        done = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", self.RIVAL, str(self.path)], stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return (done.stdout + done.stderr).strip()
+
+    def lock_trial(self, point, kind):
+        """Admit one event. At `point` of its write transaction, touch the store again in this process.
+
+        `clock` is inside BEGIN IMMEDIATE before any row change. `commit` is just before COMMIT, with the
+        event and its deliveries written and not yet committed. Return what the rival and the store show.
+        """
+        self.path = self.area / f"lock {point} {kind}" / "relay.sqlite"
+        handles = ExitStack()
+        self.addCleanup(handles.close)
+        seen = {}
+
+        def touch():
+            if seen:
+                return
+            seen["touch"] = "done"
+            try:
+                if kind == "second relay":
+                    self.open_relay(self.path).close()
+                elif kind == "prepare_store":
+                    importlib.import_module("_relay_store").prepare_store(
+                        os.fsdecode(self.path), importlib.import_module("relay")._SCHEMA_VERSION, handles)
+            except Exception as error:  # the outcome of the second touch is not what these tests judge
+                seen["touch"] = repr(error)
+            seen["rival during"] = self.rival_process()
+
+        plain = self.ClockedRelay
+
+        class Touched(plain):
+            def _utc_seconds(self):
+                if point == "clock":
+                    touch()
+                return super()._utc_seconds()
+
+        self.ClockedRelay = Touched
+        try:
+            self.reopen()
+        finally:
+            self.ClockedRelay = plain
+        if point == "commit":
+            self.relay._db.set_trace_callback(
+                lambda statement: statement.strip().upper().startswith("COMMIT") and touch())
+        try:
+            seen["admission"] = "admitted" if self.submit_raw(LEAD, wire(self.fixture["task"]), now=10) else "empty"
+        except self.RelayError as error:
+            seen["admission"] = f"refused {error.code}"
+        seen["rival after"] = self.rival_process()
+        self.close_relay()
+        with closing(sqlite3.connect(self.path)) as db:
+            seen["events"] = db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            seen["rival rows"] = db.execute("SELECT COUNT(*) FROM rival_rows").fetchone()[0]
+            seen["integrity"] = db.execute("PRAGMA integrity_check").fetchone()[0]
+        return seen
+
+    LOCK_KEPT = {"rival during": "locked out", "admission": "admitted", "rival after": "wrote 3 rows",
+                 "events": 1, "rival rows": 3, "integrity": "ok"}
+
+    def test_r1_second_open_or_store_check_keeps_another_process_locked_out(self):
+        for kind in ("nothing", "second relay", "prepare_store"):
+            with self.subTest(touch=kind):
+                seen = self.lock_trial("clock", kind)
+                self.assertEqual({key: seen.get(key) for key in self.LOCK_KEPT}, self.LOCK_KEPT, seen)
+
+    def test_r1_uncommitted_admission_is_never_mixed_with_another_writer(self):
+        for kind in ("nothing", "second relay", "prepare_store"):
+            with self.subTest(touch=kind):
+                seen = self.lock_trial("commit", kind)
+                self.assertEqual({key: seen.get(key) for key in self.LOCK_KEPT}, self.LOCK_KEPT, seen)
 
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])
