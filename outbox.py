@@ -73,6 +73,17 @@ class _Contradiction(OutboxError):
         super().__init__("conflict")
 
 
+class _CallerError(Exception):
+    """Carries an error out of send, lookup or authorize, so that nothing here takes it for its own."""
+
+
+def _ask(call, *arguments):
+    try:
+        return call(*arguments)
+    except Exception as error:
+        raise _CallerError(error) from None
+
+
 def _sqlite_failure(error):
     if isinstance(error, sqlite3.IntegrityError):
         return OutboxError("conflict")
@@ -379,6 +390,9 @@ class Outbox:
         """Persist a hold on each contradicted event after its transaction has rolled back."""
         try:
             yield
+        except _CallerError as wrapped:
+            [error] = wrapped.args
+            raise error from error.__cause__
         except _Contradiction as error:
             target = error.target or target
             if target:
@@ -630,7 +644,7 @@ class Outbox:
             raise OutboxError("invalid")
         with self._session():
             item = self._outgoing(position)
-            if item["event_id"] is not None:
+            if item["event_id"] is not None and not item["held"]:
                 return item["event_id"]
             self._require_open("outgoing", "out", position)
             self._db.execute("UPDATE outgoing SET submitted = 1 WHERE position = ?", (position,))
@@ -648,11 +662,11 @@ class Outbox:
             with self._core() as core:
                 self._verify(core)
             item = self._outgoing(position)
-            if item["event_id"] is not None:
+            if item["event_id"] is not None and not (sending and item["held"]):
                 return item["event_id"]
             if sending:
                 self._require_open("outgoing", "out", position)
-            event_id = call(item["payload"])
+            event_id = _ask(call, item["payload"])
             if event_id is None and not sending:
                 return None
             if item["kind"] == "receipt":
@@ -702,36 +716,36 @@ class Outbox:
             raise OutboxError("invalid")
         return self._effect("incoming", "in", "event_id", event_id, authorize)
 
-    @staticmethod
-    def _refusal(authorize, event_id, raw):
-        """Return the error that keeps an event out of the core, or None when authority is confirmed."""
-        try:
-            return None if authorize(event_id, raw) is True else OutboxError("forbidden")
-        except Exception as error:
-            return error
-
     def _effect(self, table, direction, column, value, authorize=None):
         with self._holding(table, column, value):
-            with self._session() as core:
-                item = self._row(table, column, value)
-                if item is None:
-                    raise OutboxError("invalid" if direction == "out" else "gap")
-                if item["held"]:
-                    raise OutboxError("conflict")
-                event_id = item["event_id"]
-                if event_id is None:
-                    raise OutboxError("gap")
-                if item["applied"]:
-                    return self._row("mappings", "event_id", event_id)["local_id"]
-                self._require_open(table, direction, item["position"])
-                payload = self._intact(item)
-                parent_id, parent = self._parent(item["kind"], payload, direction)
-                expected = _local_row(item["kind"], payload, parent)
-                observed = item["observed_id"]
-                if item["attempted_after"] is None:
-                    observed = self._check_existing(core, item, expected, {})
+            with self._transaction():
+                with self._core() as core:
+                    self._verify(core)
+                    item = self._row(table, column, value)
+                    if item is None:
+                        raise OutboxError("invalid" if direction == "out" else "gap")
+                    if item["held"]:
+                        raise OutboxError("conflict")
+                    event_id = item["event_id"]
+                    if event_id is None:
+                        raise OutboxError("gap")
+                    if item["applied"]:
+                        return self._row("mappings", "event_id", event_id)["local_id"]
+                    self._require_open(table, direction, item["position"])
+                    payload = self._intact(item)
+                    parent_id, parent = self._parent(item["kind"], payload, direction)
+                    expected = _local_row(item["kind"], payload, parent)
+                    existing = self._check_existing(core, item, expected, self._intents())
+                    last = self._last(core)
+                # A saved mark means that authority was granted to this outbox. A core row alone can be another actor's.
+                marked = item["attempted_after"] is not None
+                recovering = marked and existing is not None
+                if authorize is not None and not recovering and _ask(authorize, event_id, item["payload"]) is not True:
+                    raise OutboxError("forbidden")
+                observed = item["observed_id"] if marked else existing
+                if not marked:
                     self._db.execute(f"UPDATE {table} SET attempted_after = ?, observed_id = ? WHERE event_id = ?",
-                                     (self._last(core), observed, event_id))
+                                     (last, observed, event_id))
             self._boundary("attempting")
             message = item["kind"] == "message"
             with self._transaction():
@@ -743,25 +757,16 @@ class Outbox:
                         raise OutboxError("reconcile")
                     attempt = self._row(table, "event_id", event_id)
                     intents = self._intents()
-                    exists = self._check_existing(core, attempt, expected, intents) is not None
-                refusal = None
-                if authorize is not None and not exists:
-                    refusal = self._refusal(authorize, event_id, item["payload"])
 
                 def evidence(core):
                     if parent_id is not None:
                         other = ("outgoing", "out") if direction == "in" else ("incoming", "in")
                         self._prove(core, *other, self._row(other[0], "event_id", parent_id), {})
-                    if self._check_existing(core, attempt, expected, intents) is None and exists:
+                    if self._check_existing(core, attempt, expected, intents) is None and recovering:
                         raise OutboxError("reconcile")
 
-                if refusal is None:
-                    local_id = (self._post(event_id, payload, expected, evidence) if message
-                                else self._acknowledge(expected, evidence))
-                elif item["attempted_after"] is None:
-                    self._db.execute("UPDATE incoming SET attempted_after = NULL WHERE event_id = ?", (event_id,))
-            if refusal is not None:
-                raise refusal
+                local_id = (self._post(event_id, payload, expected, evidence) if message
+                            else self._acknowledge(expected, evidence))
             self._boundary("core_committed")
             if message:
                 self._check_frame(local_id, payload, expected)

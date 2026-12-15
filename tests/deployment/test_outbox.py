@@ -1109,6 +1109,187 @@ class OutboxTests(unittest.TestCase):
                     operation()
             self.assertEqual(self.history(), before)
 
+    def other_path(self, name):
+        return self.path.parent.parent / name / "outbox.sqlite3"
+
+    def other_box(self, name, actor, device="third"):
+        """Another actor's outbox in its own file, on the same core store."""
+        return Outbox(self.other_path(name), relay_id="r1", project="A", actor=actor, store=self.store, device=device)
+
+    def holds(self, path):
+        with closing(sqlite3.connect(path)) as db:
+            return db.execute("SELECT 'in', position, held FROM incoming WHERE held IS NOT NULL UNION ALL "
+                              "SELECT 'out', position, held FROM outgoing WHERE held IS NOT NULL").fetchall()
+
+    def test_apply_asks_authority_when_another_outbox_already_wrote_the_copy(self):
+        def refuse(event_id, given):
+            calls.append((event_id, given))
+            return False
+
+        for kind in ("message", "receipt"):
+            with self.subTest(kind=kind):
+                self.fresh()
+                calls = []
+                if kind == "message":
+                    raw, name = message(self.fixture["multi_task"]), "peer"
+                    first, second = self.box("BUILDER"), self.other_box(name, "PEER")
+                else:
+                    raw, name = self.receipt("done"), "lead on another device"
+                    first, second = self.box("LEAD"), self.other_box(name, "LEAD")
+                with first, second:
+                    for box in (first, second):
+                        if kind == "receipt":
+                            self.sent(box)
+                        box.receive("current", raw)
+                    local = applied(first, "current")
+                    written = self.history()
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        second.apply("current", refuse)
+                    self.assertEqual(calls, [("current", raw)], "a core row written by another outbox is no authority")
+                    self.assertIsNone(second.local_id("current"))
+                    self.assertEqual(second.unfinished()["incoming"], ["current"])
+                    self.assertEqual(self.holds(self.other_path(name)), [])
+                    self.assertEqual(self.history(), written)
+                    self.assertEqual(applied(second, "current"), local)
+                    self.assertEqual(self.history(), written)
+
+    def foreign_conflict(self, name, damaged):
+        """Return a call that raises OutboxError conflict from another outbox, about that outbox's own event."""
+        other = self.enterContext(self.other_box(name, "BUILDER", device="right"))
+        other.receive("foreign", message(self.fixture["next_task"]))
+        if damaged:
+            with closing(sqlite3.connect(self.other_path(name))) as db, db:
+                db.execute("UPDATE incoming SET digest = ?", ("0" * 64,))
+            return other.check
+        return lambda: other.receive("foreign", self.task)
+
+    def test_conflict_raised_by_another_outbox_sets_no_hold_here(self):
+        for damaged in (False, True):
+            with self.subTest(inside="authorize", damaged=damaged):
+                self.fresh()
+                with self.box() as box:
+                    box.receive("current", self.task)
+                    raiser = self.foreign_conflict("other", damaged)
+                    with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                        box.apply("current", lambda event_id, given: raiser())
+                    self.assertEqual(self.holds(self.path), [])
+                    self.assertEqual(self.history(), ([], []))
+                    local = applied(box, "current")
+                    self.assertEqual(box.event_id(local), "current")
+            with self.subTest(inside="send", damaged=damaged):
+                self.fresh()
+                with self.box("LEAD") as box:
+                    self.incoming(box, "receipt")
+                    applied(box, "current")
+                    position = box.enqueue(message(self.fixture["next_task"]))
+                    raiser = self.foreign_conflict("other", damaged)
+                    with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                        box.submit(position, lambda raw: raiser())
+                    self.assertEqual(self.holds(self.path), [], "the finished incoming position 1 must not be held")
+                    self.assertEqual(box.submit(position, lambda raw: "event-2"), "event-2")
+
+    def test_restart_order_materializes_own_events_first_and_pulls_every_page(self):
+        relay, (lead, builder) = self.relay("LEAD", "BUILDER")
+        task = wire(self.fixture["task"])
+        with self.box("LEAD") as box:
+            position = box.enqueue(task)
+            event_id = box.submit(position, lead.submit)
+        questions = [builder.submit(wire(dict(self.fixture["question"], request_id=f"question-{number}")))
+                     for number in range(60)]
+        page = json.loads(builder.pull())
+        with self.other_box("builder", "BUILDER", device="right") as other:
+            other.receive(event_id, task)
+            parent = applied(other, event_id)
+            builder.apply(scope=page["scope"], position=page["entries"][0]["position"])
+            self.core("ack", parent, "--from", "BUILDER")
+            [receipt] = other.capture()["captured"]
+            [(receipt, ack_raw)] = other.pending()
+            ack_id = other.submit(receipt, builder.submit)
+        with self.box("LEAD") as box:
+            box.receive(ack_id, ack_raw)
+            with self.assertRaisesRegex(OutboxError, "^gap$"):
+                box.apply(ack_id, lambda event_id, given: True)
+            for uncertain, _ in box.uncertain():
+                box.recover(uncertain, lead.lookup)
+            self.assertEqual(box.unfinished()["outgoing"], [position])
+            for own in box.unfinished()["outgoing"]:
+                box.materialize(own)
+            seen, cursor, pages = [], None, 0
+            while True:
+                page = json.loads(lead.pull() if cursor is None else lead.pull(cursor=cursor))
+                if not page["entries"]:
+                    break
+                pages += 1
+                for entry in page["entries"]:
+                    box.receive(entry["event_id"], wire(entry["payload"]))
+                    applied(box, entry["event_id"])
+                    lead.apply(scope=page["scope"], position=entry["position"])
+                    seen.append(entry["event_id"])
+                cursor = page["cursor"]
+            self.assertEqual(seen, [*questions, ack_id])
+            self.assertEqual(pages, 2)
+            self.assertEqual(box.unfinished(), {"outgoing": [], "incoming": []})
+            box.check()
+
+    def test_submit_on_a_held_admitted_position_is_a_conflict(self):
+        sent = []
+        with self.box("LEAD") as box:
+            position = box.enqueue(self.task)
+            self.assertEqual(box.submit(position, lambda raw: "event-1"), "event-1")
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.accept(position, "another event")
+            self.assertEqual([row[:2] for row in self.holds(self.path)], [("out", position)])
+            with self.assertRaisesRegex(OutboxError, "^conflict$"):
+                box.submit(position, lambda raw: sent.append(raw) or "never")
+        self.assertEqual(sent, [])
+
+    def test_a_refused_call_keeps_the_attempt_mark_another_call_relies_on(self):
+        def mark():
+            with closing(sqlite3.connect(self.path)) as db:
+                return db.execute("SELECT attempted_after FROM incoming WHERE event_id = 'current'").fetchone()[0]
+
+        reached, resume, seen = threading.Event(), threading.Event(), {}
+
+        def other_client():
+            """A second client of the same file. It stops after its own checks, before its core write."""
+            try:
+                with self.box() as second:
+                    boundary = second._boundary
+
+                    def between(name):
+                        if name == "attempting":
+                            reached.set()
+                            resume.wait(30)
+                        if name == "core_committed":
+                            seen["mark at core commit"] = mark()
+                        return boundary(name)
+
+                    second._boundary = between
+                    seen["local"] = applied(second, "current")
+            except BaseException as error:
+                seen["error"] = error
+                reached.set()
+
+        worker = threading.Thread(target=other_client)
+        with self.box() as first:
+            first.receive("current", self.task)
+            worker.start()
+            try:
+                self.assertTrue(reached.wait(30))
+                self.assertNotIn("error", seen)
+                seen["mark"] = mark()
+                with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                    first.apply("current", lambda event_id, given: False)
+            finally:
+                resume.set()
+                worker.join(30)
+            self.assertFalse(worker.is_alive())
+            self.assertNotIn("error", seen)
+            self.assertIsNotNone(seen["mark"])
+            self.assertEqual(seen["mark at core commit"], seen["mark"], "the core write went ahead without a mark")
+            self.assertEqual(first.local_id("current"), seen["local"])
+        self.assertEqual(self.rows("SELECT message_id FROM events"), [(seen["local"],)])
+
     def test_post_restart_in_both_directions(self):
         for actor in ("BUILDER", "LEAD"):
             inbound = actor == "BUILDER"

@@ -21,14 +21,15 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 - **One outbox per actor.** Give each actor its own outbox file, even when several actors use one device or one core store.
 - **After a restart.** Reopen with the same values, then work in this order. Repeating a completed call returns the same position or local ID.
   1. Call `box.recover(position, session.lookup)` for everything in `uncertain()`.
-  2. With the local relay, call `session.pull()` without a cursor. It returns the deliveries after the last confirmed one. Repeat `box.receive(...)`, `box.apply(...)` and `session.apply(...)` for each, in order. `unfinished()` is not enough here, because it no longer lists a delivery that the outbox finished just before the stop.
-  3. Submit what is left in `pending()`.
-  4. Finish everything in `unfinished()`.
+  2. Call `box.materialize(position)` for every position in `unfinished()["outgoing"]`. Until your own message has its local copy, applying a receipt or answer to it returns `gap`.
+  3. With the local relay, call `session.pull()` without a cursor. It returns the first deliveries after the last confirmed one, at most 50 unless you set `limit`. Repeat `box.receive(...)`, `box.apply(...)` and `session.apply(...)` for each, in order. Then pull again with the `cursor` of that page, until a page has no entries. `unfinished()` is not enough here, because it no longer lists a delivery that the outbox finished just before the stop.
+  4. Submit what is left in `pending()`, and materialize each one.
+  5. Finish what is left in `unfinished()`.
 - **With the local relay.** The [local relay](offline-contract.md#local-sqlite-relay) keeps its own record of what was applied. After `box.apply(...)` succeeds, call `session.apply(scope=..., position=...)` for the same delivery before you submit a reply or receipt to it. Otherwise the relay answers `gap`.
 
 ### Checking authority before a local effect
 
-`apply(event_id, authorize)` needs a function that answers whether this actor may still receive the event. The outbox calls `authorize(event_id, raw)` once with the exact saved bytes, after its own checks and directly before the core write.
+`apply(event_id, authorize)` needs a function that answers whether this actor may still receive the event. The outbox calls `authorize(event_id, raw)` once with the exact saved bytes, after its own checks. Only after `True` does it record that it starts, check the files, the history and all holds again, and write to the core.
 
 | Answer | Result |
 | --- | --- |
@@ -36,7 +37,9 @@ with Outbox(outbox_file, relay_id="r1", project="A", device="left", actor="LEAD"
 | Any other value | `forbidden` |
 | An error | The same error reaches you. |
 
-After a refusal the core is unchanged, the event is not on hold and it stays in `unfinished()`. Call `apply()` again when authority is back. The outbox does not ask when the local copy already exists, because then nothing new is written. That is the case for a finished event, and after an interruption between the core write and the mapping.
+After a refusal the core is unchanged, no attempt is recorded, the event is not on hold and it stays in `unfinished()`. Call `apply()` again when authority is back.
+
+A copy in the core is not enough to skip the question, because another actor's outbox may have written it. The outbox skips it in only two cases: the event is already finished, or an earlier `apply()` on this outbox got `True` and was interrupted, and the copy now exists.
 
 With the local relay, read the delivery again. The relay checks the current routes and raises `RelayError` with the code `forbidden` if the assignment was withdrawn. `before` is the cursor that ends just before this delivery, or `None` for the first one after the last confirmation:
 
@@ -46,15 +49,18 @@ def still_assigned(event_id, raw):
     return (entry["event_id"], entry["payload"]) == (event_id, json.loads(raw))
 ```
 
-The function runs while the outbox is locked, so give it a timeout and do not call the same outbox from inside it. Authority can still be withdrawn in the moment between the answer and the core write. `materialize()` writes the sender's own copy and does not ask.
+`materialize()` writes the sender's own copy and does not ask. Two limits remain:
+
+- Authority can be withdrawn between the answer and the core write. This is normally a moment. If another client of the same outbox takes the lock in between, it can be about 10 seconds.
+- Several outboxes can share one core store. If this outbox got `True` and stopped before its write, another actor's outbox then wrote the copy, and authority was withdrawn after that, the next `apply()` finishes without asking.
 
 ### Sending and recovering
 
 - **`submit(position, send)`** is the way to send. It first saves a mark that the event may have been sent. Then it locks the outbox, checks the files, the history and all holds again, calls `send(raw)` once and saves the returned event ID. While it runs, no other client can add a hold. If the position is on hold, is behind a hold or refers to a message on hold, it returns `conflict` and does not call `send`.
 - **`uncertain()`** lists the positions that were marked but have no event ID, with their exact bytes. It ignores holds, so nothing that may have been sent disappears from view.
-- **`recover(position, lookup)`** asks the relay whether the exact original bytes were already accepted, and saves the event ID if so. It never sends, so it also works on and behind holds. It does not release a hold. A position that is itself on hold still blocks later ones. A receipt is finished once its event ID is saved. If it waited only because the message it refers to is on hold, later positions can then be sent, as if the interruption had not happened. `None` means that the relay did not accept the event. The position then stays listed, and you can submit it once nothing is on hold.
+- **`recover(position, lookup)`** asks the relay whether the exact original bytes were already accepted, and saves the event ID if so. It never sends, so it also works on and behind holds. It does not release a hold. A position that is itself on hold still blocks later ones. A receipt is finished once its event ID is saved. If it waited only because the message it refers to is on hold, later positions can then be sent, as if the interruption had not happened. `None` means that the relay did not accept the event. The position then stays listed, and you can submit it once nothing is on hold. After a device was replaced, the relay's lookup answers `forbidden` for events of the old device, and the position stays in `uncertain()`.
 - If `lookup` is unavailable or fails, keep the position as it is and report it. Do not send it again past a hold.
-- `send` and `lookup` run while the outbox is locked. The outbox does not limit how long they take, so each needs its own timeout. Do not call the same outbox from inside them. Their own errors reach you unchanged.
+- **`send`, `lookup` and `authorize` must return or raise within a bounded time.** The outbox has no timeout for them. You set the bound, for example on the relay session or the socket. While one of them runs, the outbox stays locked for every other client. Do not call the same outbox from inside them. Their own errors reach you unchanged. An error from another outbox puts nothing on hold here.
 - If the relay refuses a send, the mark stays and the position remains in `uncertain()`. No call clears it. Only a saved event ID removes the position from that list.
 - **`pending()` with `accept()`** does not protect against a hold that is added between reading and sending. Because it hands out bytes that can be sent, `pending()` marks every position it returns as possibly sent before it returns. If the relay accepted one and a hold then blocks `accept()`, the position stays in `uncertain()`, and `recover()` can save its event ID. So `uncertain()` can also list positions that were only read. Use `accept()` only to record an event ID that you already have.
 
