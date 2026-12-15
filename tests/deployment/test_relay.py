@@ -162,7 +162,13 @@ class RelayTests(unittest.TestCase):
                     self.tokens[key] = secrets.token_bytes(32)
                 credentials[key] = hashlib.sha256(self.tokens[key]).digest()
         relay_type = self.ClockedRelay if clocked else self.Relay
-        return relay_type(path, relay_id=RELAY_ID, routes=deepcopy(roster), credentials=credentials)
+        try:
+            return relay_type(path, relay_id=RELAY_ID, routes=deepcopy(roster), credentials=credentials)
+        except self.RelayError as error:
+            # The relay answers "reconcile" for any storage error. A failed test must show which one it was.
+            if error.__context__ is not None:
+                error.add_note(f"hidden cause: {error.__context__!r}")
+            raise
 
     def session(self, principal, relay=None):
         host = self.relay if relay is None else relay
@@ -628,6 +634,19 @@ class RelayTests(unittest.TestCase):
                     expected = "reconcile" if phase == "damaged proof" else "gap"
                     self.assertEqual((result, self.saved() == before), (expected, True))
 
+    def test_answer_reaches_only_the_original_sender_in_the_same_thread(self):
+        parent = self.submit(self.fixture["multi_task"])
+        for principal in (BUILDER, PEER):
+            page = self.pull(principal)
+            self.apply(principal, page, page["entries"][0])
+        answer = dict(self.fixture["answer"], parent=parent)
+        for wrong in ({"thread": "other"}, {"to": ["PEER"]}, {"to": ["LEAD", "PEER"]}):
+            with self.subTest(**wrong):
+                self.reject("forbidden", lambda: self.submit_raw(BUILDER, wire(dict(answer, **wrong)), now=20))
+        event = self.submit(answer, BUILDER, now=20)
+        self.assertEqual([entry["event_id"] for entry in self.pull(LEAD)["entries"]], [event])
+        self.assertEqual([entry["event_id"] for entry in self.pull(PEER)["entries"]], [parent])
+
     def test_c2_linked_returns_work_after_application_before_parent_confirmation(self):
         parent = self.submit(self.fixture["multi_task"])
         builder = self.pull(BUILDER)
@@ -880,6 +899,73 @@ class RelayTests(unittest.TestCase):
     def test_r1_confirm_keeps_another_process_locked_out(self):
         for point in ("begin", "commit"):
             self.assert_lock_kept("confirm", point)
+
+    def test_r1_store_replaced_or_renamed_while_open_takes_no_submit(self):
+        for change in ("replaced", "renamed away"):
+            with self.subTest(change=change):
+                self.path = self.area / f"swap {change}" / "relay.sqlite"
+                self.reopen()
+                self.submit(self.fixture["task"])
+                moved = self.path.with_name("moved away.sqlite")
+                later = wire(dict(self.fixture["task"], request_id=f"after {change}"))
+                try:
+                    if change == "replaced":
+                        other = self.area / f"swap {change} other" / "relay.sqlite"
+                        self.open_relay(other).close()
+                        if os.name != "nt":
+                            os.link(self.path, moved)
+                        os.replace(other, self.path)
+                    else:
+                        os.rename(self.path, moved)
+                except PermissionError:
+                    # Windows does not let anyone replace or rename a store file that the relay holds open.
+                    self.assertEqual(os.name, "nt")
+                    self.assertTrue(self.submit_raw(LEAD, later, now=11))
+                    continue
+                watched = [path for path in (self.path, Path(f"{self.path}-wal"), moved) if path.exists()]
+                before = {path: path.read_bytes() for path in watched}
+                writes = []
+                self.relay._db.set_trace_callback(lambda statement: writes.append(statement) if statement.lstrip()
+                                                  .upper().startswith(("INSERT", "UPDATE", "DELETE", "REPLACE")) else None)
+                try:
+                    with self.assertRaises(self.RelayError) as refused:
+                        self.submit_raw(LEAD, later, now=11)
+                finally:
+                    self.relay._db.set_trace_callback(None)
+                self.assertEqual(refused.exception.code, "reconcile")
+                self.assertEqual(writes, [], "the relay wrote after its store file was swapped")
+                self.assertEqual({path: path.read_bytes() for path in watched}, before)
+
+    @unittest.skipUnless(os.name == "posix", "Windows does not let anyone replace an open store")
+    def test_r1_store_replaced_during_a_submit_is_never_reported_as_accepted(self):
+        for point, stored in (("after BEGIN", 1), ("at COMMIT", 2)):
+            with self.subTest(point=point):
+                self.path = self.area / f"swap {point}" / "relay.sqlite"
+                self.reopen()
+                self.submit(self.fixture["task"])
+                old = self.path.with_name("old.sqlite")
+                other = self.area / f"swap {point} other" / "relay.sqlite"
+                self.open_relay(other).close()
+                replacement = other.read_bytes()
+                seen = []
+
+                def swap(statement):
+                    seen.append(statement.strip().upper())
+                    ready = seen[-1].startswith("COMMIT") if point == "at COMMIT" else len(seen) == 2
+                    if ready and not old.exists():
+                        os.link(self.path, old)
+                        os.replace(other, self.path)
+
+                session = self.session(LEAD)
+                self.relay._db.set_trace_callback(swap)
+                with self.assertRaises(self.RelayError) as refused:
+                    session.submit(wire(self.fixture["next_task"]))
+                self.relay._db.set_trace_callback(None)
+                self.assertEqual(refused.exception.code, "reconcile")
+                self.assertTrue(seen[0].startswith("BEGIN"))
+                count = self.relay._db.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+                self.assertEqual(count, stored, "only a commit that had already started may reach the old file")
+                self.assertEqual(self.path.read_bytes(), replacement)
 
     def test_local_application_is_atomic_exact_and_idempotent(self):
         event = self.submit(self.fixture["task"])

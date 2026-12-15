@@ -175,7 +175,7 @@ class WriterOverlap(unittest.TestCase):
                 if reader.returncode:
                     self.assertEqual(reader.returncode, 1)
                     self.assertEqual(read_out, b"")
-                    self.assertTrue(read_err)
+                    self.assertRegex(read_err, rb"\Awake_check: [^\r\n]+\r?\n\Z")
                 else:
                     self.assertEqual(read_err, b"")
                     self.assertIn(json.loads(read_out)["status"], ("idle", "work"))

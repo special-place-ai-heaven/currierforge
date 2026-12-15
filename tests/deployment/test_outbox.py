@@ -1244,51 +1244,94 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(sent, [])
 
     def test_a_refused_call_keeps_the_attempt_mark_another_call_relies_on(self):
+        """Two clients apply one event. One is refused, the other approved, and either can start first."""
         def mark():
             with closing(sqlite3.connect(self.path)) as db:
                 return db.execute("SELECT attempted_after FROM incoming WHERE event_id = 'current'").fetchone()[0]
 
-        reached, resume, seen = threading.Event(), threading.Event(), {}
+        for refused_first in (True, False):
+            with self.subTest(refused_first=refused_first):
+                self.fresh()
+                with self.box() as box:
+                    box.receive("current", self.task)
+                started, resume, seen = threading.Event(), threading.Event(), {}
 
-        def other_client():
-            """A second client of the same file. It stops after its own checks, before its core write."""
-            try:
-                with self.box() as second:
-                    boundary = second._boundary
+                def early_client():
+                    """Stop at the first saved attempt, if this call saves one, until the other client has passed it."""
+                    try:
+                        with self.box() as early:
+                            boundary = early._boundary
 
-                    def between(name):
-                        if name == "attempting":
-                            reached.set()
-                            resume.wait(30)
-                        if name == "core_committed":
-                            seen["mark at core commit"] = mark()
-                        return boundary(name)
+                            def pause(name):
+                                if name == "attempting":
+                                    started.set()
+                                    resume.wait(30)
+                                if name == "core_committed":
+                                    seen["mark at core commit"] = mark()
+                                return boundary(name)
 
-                    second._boundary = between
-                    seen["local"] = applied(second, "current")
-            except BaseException as error:
-                seen["error"] = error
-                reached.set()
+                            early._boundary = pause
+                            seen["early"] = early.apply("current", lambda event_id, given: not refused_first)
+                    except Exception as error:
+                        seen["early"] = error
+                    finally:
+                        started.set()
 
-        worker = threading.Thread(target=other_client)
-        with self.box() as first:
-            first.receive("current", self.task)
-            worker.start()
-            try:
-                self.assertTrue(reached.wait(30))
-                self.assertNotIn("error", seen)
-                seen["mark"] = mark()
-                with self.assertRaisesRegex(OutboxError, "^forbidden$"):
-                    first.apply("current", lambda event_id, given: False)
-            finally:
-                resume.set()
-                worker.join(30)
-            self.assertFalse(worker.is_alive())
-            self.assertNotIn("error", seen)
-            self.assertIsNotNone(seen["mark"])
-            self.assertEqual(seen["mark at core commit"], seen["mark"], "the core write went ahead without a mark")
-            self.assertEqual(first.local_id("current"), seen["local"])
-        self.assertEqual(self.rows("SELECT message_id FROM events"), [(seen["local"],)])
+                worker = threading.Thread(target=early_client)
+                worker.start()
+                try:
+                    self.assertTrue(started.wait(30))
+                    with self.box() as late:
+                        boundary = late._boundary
+
+                        def let_the_early_call_finish(name):
+                            if name == "attempting":
+                                resume.set()
+                                worker.join(30)
+                            if name == "core_committed":
+                                seen["mark at core commit"] = mark()
+                            return boundary(name)
+
+                        late._boundary = let_the_early_call_finish
+                        try:
+                            seen["late"] = late.apply("current", lambda event_id, given: refused_first)
+                        except Exception as error:
+                            seen["late"] = error
+                finally:
+                    resume.set()
+                    worker.join(30)
+                self.assertFalse(worker.is_alive())
+                refused, approved = ("early", "late") if refused_first else ("late", "early")
+                self.assertIsInstance(seen[refused], OutboxError)
+                self.assertEqual(str(seen[refused]), "forbidden")
+                self.assertIsNotNone(seen["mark at core commit"], "the core write went ahead without a mark")
+                self.assertEqual(self.rows("SELECT message_id FROM events"), [(seen[approved],)])
+                with self.box() as box:
+                    self.assertEqual(box.local_id("current"), seen[approved])
+
+    def test_answer_goes_only_to_the_original_sender_in_the_same_thread(self):
+        answer = dict(self.fixture["answer"], parent="task")
+        for wrong in ({"thread": "other"}, {"to": ["LEAD", "PEER"]}):
+            with self.subTest(side="sender", **wrong):
+                self.fresh()
+                with self.box("BUILDER") as box:
+                    box.receive("task", self.task)
+                    applied(box, "task")
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        box.enqueue(wire(dict(answer, **wrong)))
+                    self.assertEqual(box.pending(), [])
+                    self.assertEqual(box.enqueue(wire(answer)), 1)
+            with self.subTest(side="recipient", **wrong):
+                self.fresh()
+                with self.box("LEAD") as box:
+                    position = box.enqueue(self.task)
+                    box.submit(position, lambda raw: "task")
+                    box.materialize(position)
+                    before = self.history()
+                    box.receive("answer", wire(dict(answer, **wrong)))
+                    with self.assertRaisesRegex(OutboxError, "^forbidden$"):
+                        applied(box, "answer")
+                    self.assertEqual(self.history(), before)
 
     def test_post_restart_in_both_directions(self):
         for actor in ("BUILDER", "LEAD"):
