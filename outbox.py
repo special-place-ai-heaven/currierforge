@@ -338,6 +338,7 @@ class Outbox:
                 core.guard = guard
                 result = add_event(core, parsed, None)
         except (BusError, OSError, UnicodeError, sqlite3.Error):
+            self._require_files()
             raise OutboxError("unavailable") from None
         self._require_files()
         return result
@@ -480,14 +481,18 @@ class Outbox:
                 raise OutboxError("reconcile")
             for item in self._db.execute(f"SELECT * FROM {table} ORDER BY position"):
                 applied += item["applied"]
-                try:
-                    self._verify_item(core, item, direction, intents)
-                except OutboxError as error:
-                    if error.code in ("gap", "reconcile"):
-                        raise OutboxError("reconcile") from None
-                    raise _Contradiction(table, "position", item["position"]) from None
+                self._prove(core, table, direction, item, intents)
         if self._db.execute("SELECT COUNT(*) FROM mappings").fetchone()[0] != applied:
             raise OutboxError("reconcile")
+
+    def _prove(self, core, table, direction, item, intents):
+        """Verify one saved event and name it if its evidence contradicts itself."""
+        try:
+            self._verify_item(core, item, direction, intents)
+        except OutboxError as error:
+            if error.code in ("gap", "reconcile"):
+                raise OutboxError("reconcile") from None
+            raise _Contradiction(table, "position", item["position"]) from None
 
     def _intents(self):
         """Index the content of every saved, unmapped message by its request key."""
@@ -650,6 +655,10 @@ class Outbox:
             event_id = call(item["payload"])
             if event_id is None and not sending:
                 return None
+            if item["kind"] == "receipt":
+                # Another program can change the captured receipt while call() runs.
+                with self._core() as core:
+                    self._prove(core, "outgoing", "out", item, {})
             self._check_unused(item, event_id)
             self._admit(position, event_id)
         self._boundary("accepted")
@@ -687,13 +696,21 @@ class Outbox:
         self._boundary("recorded")
         return "recorded"
 
-    def apply(self, event_id):
-        """Create or recover the local copy of a recorded inbound event."""
-        if not _text(event_id):
+    def apply(self, event_id, authorize):
+        """Create a recorded inbound event's local copy if authorize(event_id, raw) is True, or recover it."""
+        if not _text(event_id) or not callable(authorize):
             raise OutboxError("invalid")
-        return self._effect("incoming", "in", "event_id", event_id)
+        return self._effect("incoming", "in", "event_id", event_id, authorize)
 
-    def _effect(self, table, direction, column, value):
+    @staticmethod
+    def _refusal(authorize, event_id, raw):
+        """Return the error that keeps an event out of the core, or None when authority is confirmed."""
+        try:
+            return None if authorize(event_id, raw) is True else OutboxError("forbidden")
+        except Exception as error:
+            return error
+
+    def _effect(self, table, direction, column, value, authorize=None):
         with self._holding(table, column, value):
             with self._session() as core:
                 item = self._row(table, column, value)
@@ -725,12 +742,26 @@ class Outbox:
                     if self._parent(item["kind"], payload, direction) != (parent_id, parent):
                         raise OutboxError("reconcile")
                     attempt = self._row(table, "event_id", event_id)
+                    intents = self._intents()
+                    exists = self._check_existing(core, attempt, expected, intents) is not None
+                refusal = None
+                if authorize is not None and not exists:
+                    refusal = self._refusal(authorize, event_id, item["payload"])
 
                 def evidence(core):
-                    self._check_existing(core, attempt, expected, self._intents())
+                    if parent_id is not None:
+                        other = ("outgoing", "out") if direction == "in" else ("incoming", "in")
+                        self._prove(core, *other, self._row(other[0], "event_id", parent_id), {})
+                    if self._check_existing(core, attempt, expected, intents) is None and exists:
+                        raise OutboxError("reconcile")
 
-                local_id = (self._post(event_id, payload, expected, evidence) if message
-                            else self._acknowledge(expected, evidence))
+                if refusal is None:
+                    local_id = (self._post(event_id, payload, expected, evidence) if message
+                                else self._acknowledge(expected, evidence))
+                elif item["attempted_after"] is None:
+                    self._db.execute("UPDATE incoming SET attempted_after = NULL WHERE event_id = ?", (event_id,))
+            if refusal is not None:
+                raise refusal
             self._boundary("core_committed")
             if message:
                 self._check_frame(local_id, payload, expected)
