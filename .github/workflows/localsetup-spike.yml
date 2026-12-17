@@ -1,0 +1,335 @@
+name: LOCALSETUP spike
+
+# Evidence for a comparison only. Nothing here adopts a language, and this branch is never merged.
+on:
+  push:
+    branches: [spike/localsetup-comparison]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DEBIAN_IMAGE: debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+  ALPINE_IMAGE: alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+
+jobs:
+  linux:
+    if: github.ref == 'refs/heads/spike/localsetup-comparison'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-latest
+            goarch: amd64
+            triple: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            goarch: arm64
+            triple: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      GOARCH: ${{ matrix.goarch }}
+      TRIPLE: ${{ matrix.triple }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - name: Build each prototype twice, in two folders, on this CPU
+        shell: bash
+        run: |
+          set -euo pipefail
+          uname -m
+          out="$RUNNER_TEMP/cf"
+          mkdir -p "$out/results"
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends musl-tools
+          for n in 1 2; do cp -r spike/localsetup "$RUNNER_TEMP/src$n"; done
+
+          # The toolchain line in go.mod is only a minimum, so the Go version is fixed here.
+          # -E main.entry selects the assembly entry point that refuses a closed standard output on Linux.
+          export GOTOOLCHAIN=go1.26.1
+          for n in 1 2; do
+            (cd "$RUNNER_TEMP/src$n/go" && CGO_ENABLED=0 GOOS=linux GOFLAGS=-mod=readonly \
+              go build -trimpath -buildvcs=false -ldflags "-s -w -E main.entry" -o "$out/go-$n" .)
+          done
+          go_version=$(cd "$RUNNER_TEMP/src1/go" && go version)
+
+          # The Rust version comes from rust/rust-toolchain.toml, channel 1.99.1.
+          cd "$RUNNER_TEMP/src1/rust"
+          rustup toolchain install || rustup show
+          rust_version=$(rustc --version)
+          variable=$(echo "$TRIPLE" | tr 'a-z-' 'A-Z_')
+          export "CC_$(echo "$TRIPLE" | tr '-' '_')=musl-gcc" "CARGO_TARGET_${variable}_LINKER=musl-gcc"
+          for kind in plain remapped; do
+            for n in 1 2; do
+              flags=""
+              if [ "$kind" = remapped ]; then
+                flags="--remap-path-prefix=$RUNNER_TEMP/src$n=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+                flags="$flags --remap-path-prefix=$RUNNER_TEMP/target-$kind$n=/target"
+                flags="$flags --remap-path-prefix=$(rustc --print sysroot)/lib/rustlib/src/rust=/rustc/$(rustc -vV | sed -n 's/^commit-hash: //p')"
+              fi
+              (cd "$RUNNER_TEMP/src$n/rust" && rustup target add "$TRIPLE" && \
+                CARGO_TARGET_DIR="$RUNNER_TEMP/target-$kind$n" RUSTFLAGS="$flags" \
+                cargo build --release --locked --target "$TRIPLE")
+              cp "$RUNNER_TEMP/target-$kind$n/$TRIPLE/release/currierforge-spike" "$out/rust-$kind$n"
+            done
+          done
+
+          table="$GITHUB_WORKSPACE/spike/localsetup/harness/table.py"
+          for row in debian13 alpine; do
+            python3 -I -B "$table" build --row "$row-$ARCH" --language go --toolchain "$go_version" \
+              --first "$out/go-1" --second "$out/go-2" --home "$HOME" --out "$out/results/build-$row-$ARCH-go.json"
+            python3 -I -B "$table" build --row "$row-$ARCH" --language rust --toolchain "$rust_version" \
+              --first "$out/rust-plain1" --second "$out/rust-plain2" \
+              --remapped "$out/rust-remapped1" "$out/rust-remapped2" --home "$HOME" --out "$out/results/build-$row-$ARCH-rust.json"
+          done
+          sha256sum "$out"/go-* "$out"/rust-*
+      - name: Sections A and B in Debian 13 and Alpine, offline, as a user without a profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/cf"
+          harness="$GITHUB_WORKSPACE/spike/localsetup/harness/compare.py"
+          docker=$(command -v docker)
+          python=$(command -v python3)
+          for row in debian13 alpine; do
+            image="$DEBIAN_IMAGE"
+            if [ "$row" = alpine ]; then image="$ALPINE_IMAGE"; fi
+            name="$row-$ARCH"
+            work="$RUNNER_TEMP/row-$name"
+            mkdir -p "$work/bin" "$work/results"
+            cp "$out/go-1" "$work/bin/cf-go"
+            cp "$out/rust-remapped1" "$work/bin/cf-rust"
+            chmod 0755 "$work/bin/cf-go" "$work/bin/cf-rust"
+            # A clean image, no network, nothing installed. The test user is this runner's numeric user,
+            # so the harness outside the container and the prototype inside it own the same files.
+            docker run -d --name "cf-$name" --network none --user "$(id -u):$(id -g)" -v "$work:$work" "$image" \
+              sleep infinity
+            docker exec "cf-$name" sh -c 'id; cat /etc/os-release; echo PATH=$PATH' | tee "$work/results/host-$name.txt"
+            printf '{"name": "reference", "command": ["%s", "-I", "-B", "%s/currierforge.py"]}\n' \
+              "$python" "$GITHUB_WORKSPACE" > "$work/reference.json"
+            for language in go rust; do
+              printf '{"name": "%s-%s", "artifact": "%s", "prefix": ["%s", "exec", "-e", "HOME", "-e", "XDG_STATE_HOME", "-e", "BUS_DIR", "-e", "TMPDIR", "-e", "CF_SPIKE_TRACE", "-e", "CF_SPIKE_STOP", "cf-%s"], "command": ["{artifact}"], "setup": ["{artifact}", "setup"], "store": "$HOME/.local/state/currierforge"}\n' \
+                "$language" "$name" "$work/bin/cf-$language" "$docker" "$name" > "$work/$language.json"
+              for label in A1 A2; do
+                home="$work/home-$language-$label"
+                mkdir "$home"
+                env -u XDG_STATE_HOME -u BUS_DIR HOME="$home" DOCKER_CONFIG="$RUNNER_TEMP/docker-config" \
+                  "$python" -I -B "$harness" a --target "$work/$language.json" --label "$label" \
+                  --out "$work/results/result-$language-$name-$label.json" \
+                  || echo "::notice::$language $name $label has a criterion that did not pass"
+              done
+              "$python" -I -B "$harness" b --target "$work/$language.json" --reference "$work/reference.json" \
+                --work "$work/b-$language" --out "$work/results/result-$language-$name-B.json" \
+                || echo "::notice::$language $name B has a criterion that did not pass"
+            done
+            docker rm -f "cf-$name"
+            cp -r "$work/results/." "$out/results/"
+          done
+          ls -l "$out/results"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/cf/results
+          if-no-files-found: error
+
+  windows:
+    if: github.ref == 'refs/heads/spike/localsetup-comparison'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Build each prototype twice, in two folders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shared = 'C:\cf-shared'
+          New-Item -ItemType Directory -Path "$shared\bin", "$shared\results", 'C:\cf-build' | Out-Null
+          foreach ($n in 1, 2) { Copy-Item -Recurse spike\localsetup "C:\cf-src$n" }
+
+          # The toolchain line in go.mod is only a minimum, so the Go version is fixed here.
+          $env:GOTOOLCHAIN = 'go1.26.1'
+          $env:CGO_ENABLED = '0'; $env:GOFLAGS = '-mod=readonly'
+          foreach ($n in 1, 2) {
+            Push-Location "C:\cf-src$n\go"
+            go build -trimpath -buildvcs=false -ldflags '-s -w' -o "C:\cf-build\go-$n.exe" .
+            if ($LASTEXITCODE -ne 0) { throw 'the Go build failed' }
+            Pop-Location
+          }
+          Push-Location C:\cf-src1\go; $goVersion = go version; Pop-Location
+
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { "$env:USERPROFILE\.cargo" }
+          foreach ($kind in 'plain', 'remapped') {
+            foreach ($n in 1, 2) {
+              Push-Location "C:\cf-src$n\rust"
+              rustup toolchain install
+              $env:CARGO_TARGET_DIR = "C:\cf-target-$kind$n"
+              if ($kind -eq 'remapped') {
+                # RUSTFLAGS replaces the flags of .cargo/config.toml, so the static C runtime and /Brepro are repeated here.
+                $commit = (rustc -vV | Select-String '^commit-hash: (.+)$').Matches[0].Groups[1].Value
+                $std = "$(rustc --print sysroot)\lib/rustlib/src/rust"
+                $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/Brepro --remap-path-prefix=C:\cf-src$n=C:\src " +
+                  "--remap-path-prefix=$cargoHome=C:\cargo --remap-path-prefix=C:\cf-target-$kind$n=C:\target " +
+                  "--remap-path-prefix=$std=/rustc/$commit"
+              } else {
+                Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+              }
+              cargo build --release --locked
+              if ($LASTEXITCODE -ne 0) { throw 'the Rust build failed' }
+              $rustVersion = rustc --version
+              Pop-Location
+              Copy-Item "C:\cf-target-$kind$n\release\currierforge-spike.exe" "C:\cf-build\rust-$kind$n.exe"
+            }
+          }
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+
+          $table = "$env:GITHUB_WORKSPACE\spike\localsetup\harness\table.py"
+          python -I -B $table build --row windows-x64 --language go --toolchain "$goVersion" `
+            --first C:\cf-build\go-1.exe --second C:\cf-build\go-2.exe --home $env:USERPROFILE --out "$shared\results\build-windows-x64-go.json"
+          if ($LASTEXITCODE -ne 0) { throw 'the Go build record was not written' }
+          python -I -B $table build --row windows-x64 --language rust --toolchain "$rustVersion" `
+            --first C:\cf-build\rust-plain1.exe --second C:\cf-build\rust-plain2.exe `
+            --remapped C:\cf-build\rust-remapped1.exe C:\cf-build\rust-remapped2.exe `
+            --home $env:USERPROFILE --out "$shared\results\build-windows-x64-rust.json"
+          if ($LASTEXITCODE -ne 0) { throw 'the Rust build record was not written' }
+          Copy-Item C:\cf-build\go-1.exe "$shared\bin\cf-go.exe"
+          Copy-Item C:\cf-build\rust-remapped1.exe "$shared\bin\cf-rust.exe"
+          Get-FileHash C:\cf-build\*.exe | Format-Table Hash, Path -AutoSize
+      # The runner account is an elevated administrator. Each start runs under a new standard account with its
+      # own fresh profile: two accounts for each prototype, one for A1 and one for A2 and B.
+      - name: Sections A and B under fresh standard accounts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+          $harness = "$env:GITHUB_WORKSPACE\spike\localsetup\harness\compare.py"
+          $shared = 'C:\cf-shared'
+          # The accounts may read the code, the interpreter and the two programs, and may write results.
+          icacls $shared /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          icacls "$shared\results" /grant '*S-1-5-32-545:(OI)(CI)M' /Q | Out-Null
+          icacls $env:GITHUB_WORKSPACE /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          icacls (Split-Path $python) /grant '*S-1-5-32-545:(OI)(CI)RX' /T /Q | Out-Null
+          Set-Content -LiteralPath "$shared\where.py" -Value 'import os; print("USERPROFILE", os.environ.get("USERPROFILE"))'
+
+          $names = 'cfgo1', 'cfgo2', 'cfrust1', 'cfrust2'
+          $accounts = @{}; $folders = @{}
+          foreach ($name in $names) {
+            $password = -join ((48..57 + 65..90 + 97..122 | Get-Random -Count 28 | ForEach-Object { [char]$_ }) + 'aA1!')
+            # /y answers the question that net user asks for a password longer than 14 characters.
+            net user $name $password /add /y | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "account $name was not created" }
+            $accounts[$name] = [pscredential]::new($name, (ConvertTo-SecureString $password -AsPlainText -Force))
+          }
+          if ((net localgroup Administrators) -match '^cf(go|rust)[12]$') { throw 'a test account is an administrator' }
+          foreach ($name in $names) {
+            # The first sign-in creates the profile. Its folder is read from the registry, not guessed.
+            Start-Process -FilePath $python -ArgumentList '-I', '-B', "$shared\where.py" -Credential $accounts[$name] `
+              -LoadUserProfile -WorkingDirectory $shared -WindowStyle Hidden -Wait `
+              -RedirectStandardOutput "$shared\results\where-$name.out" -RedirectStandardError "$shared\results\where-$name.log"
+            $sid = ([System.Security.Principal.NTAccount]"$env:COMPUTERNAME\$name").Translate(
+              [System.Security.Principal.SecurityIdentifier]).Value
+            $folder = (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$sid").ProfileImagePath
+            if (-not (Test-Path -LiteralPath "$folder\AppData\Local\Temp")) { throw "account $name has no profile at $folder" }
+            if (Test-Path -LiteralPath "$folder\AppData\Local\CurrierForge") { throw "the profile of $name is not fresh" }
+            Write-Output "profile of ${name}: $folder"
+            $folders[$name] = $folder
+          }
+
+          function Invoke-As([string]$Name, [string]$Log, [string[]]$Arguments) {
+            $folder = $folders[$Name]
+            # The account's own profile paths, and a PATH that holds Windows only: no Python, Git or compiler.
+            $own = @{
+              USERNAME = $Name; USERPROFILE = $folder; HOMEDRIVE = $folder.Substring(0, 2); HOMEPATH = $folder.Substring(2)
+              APPDATA = "$folder\AppData\Roaming"; LOCALAPPDATA = "$folder\AppData\Local"
+              TEMP = "$folder\AppData\Local\Temp"; TMP = "$folder\AppData\Local\Temp"
+              PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            }
+            # Start-Process -Environment appends the machine and user PATH to the given one (run 49551008988),
+            # so the process is started through .NET, which passes the environment block unchanged.
+            $info = [System.Diagnostics.ProcessStartInfo]::new($python)
+            foreach ($argument in @('-I', '-B', $harness) + $Arguments) { $info.ArgumentList.Add($argument) }
+            $info.UserName = $Name; $info.Domain = '.'; $info.Password = $accounts[$Name].Password
+            $info.LoadUserProfile = $true; $info.UseShellExecute = $false; $info.WorkingDirectory = $shared
+            $info.WindowStyle = 'Hidden'; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+            foreach ($key in $own.Keys) { $info.Environment[$key] = $own[$key] }
+            $process = [System.Diagnostics.Process]::Start($info)
+            $out = $process.StandardOutput.ReadToEndAsync(); $err = $process.StandardError.ReadToEndAsync()
+            $process.WaitForExit()
+            [System.IO.File]::WriteAllText("$shared\results\$Log.out", $out.Result)
+            [System.IO.File]::WriteAllText("$shared\results\$Log.log", $err.Result)
+            Write-Output "--- $Log as $Name, exit code $($process.ExitCode)"
+            Get-Content "$shared\results\$Log.out", "$shared\results\$Log.log"
+          }
+
+          @{ name = 'reference'; command = @($python, '-I', '-B', "$env:GITHUB_WORKSPACE\currierforge.py") } |
+            ConvertTo-Json | Set-Content -LiteralPath "$shared\reference.json"
+          foreach ($language in 'go', 'rust') {
+            foreach ($number in 1, 2) {
+              $account = "cf$language$number"
+              @{
+                name = "$language-windows-x64"; artifact = "$shared\bin\cf-$language.exe"
+                command = @('{artifact}'); setup = @('{artifact}', 'setup')
+                store = "$($folders[$account])\AppData\Local\CurrierForge"
+              } | ConvertTo-Json | Set-Content -LiteralPath "$shared\$account.json"
+              Invoke-As $account "run-$language-A$number" @('a', '--target', "$shared\$account.json", '--label', "A$number",
+                '--out', "$shared\results\result-$language-windows-x64-A$number.json")
+            }
+            Invoke-As "cf${language}2" "run-$language-B" @('b', '--target', "$shared\cf${language}2.json",
+              '--reference', "$shared\reference.json", '--work', "$($folders["cf${language}2"])\AppData\Local\Temp\cf-b",
+              '--out', "$shared\results\result-$language-windows-x64-B.json")
+          }
+          Get-ChildItem "$shared\results" | Format-Table Name, Length -AutoSize
+      - name: Remove the accounts
+        if: always()
+        shell: pwsh
+        run: foreach ($name in 'cfgo1', 'cfgo2', 'cfrust1', 'cfrust2') { net user $name /delete }; exit 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-windows-x64
+          path: C:\cf-shared\results
+          if-no-files-found: error
+
+  table:
+    if: always() && github.ref == 'refs/heads/spike/localsetup-comparison'
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+      - name: One table, five targets, the same criteria
+        shell: bash
+        run: |
+          set -uo pipefail
+          local=spike/localsetup/harness/local-checksums.json
+          python3 -I -B spike/localsetup/harness/table.py merge results $( [ -f "$local" ] && echo --local "$local" ) > table.md
+          missing=$?
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+          cat table.md
+          # A result that the plan needs and that did not appear fails the run. It is never shown as a pass.
+          exit "$missing"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: localsetup-table
+          path: |
+            table.md
+            results
+          if-no-files-found: error
